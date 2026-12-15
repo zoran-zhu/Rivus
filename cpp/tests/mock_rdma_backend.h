@@ -1,0 +1,222 @@
+#pragma once
+
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "rivus/rdma_backend.h"
+
+namespace rivus::testing {
+
+// In-memory RdmaBackend that executes WRITE/READ via memcpy on process
+// virtual addresses, with deterministic batch lifecycle tracking and fault injection.
+class MockRdmaBackend final : public RdmaBackend {
+public:
+    explicit MockRdmaBackend(std::string local_endpoint = "127.0.0.1:15000")
+        : local_endpoint_(std::move(local_endpoint)) {}
+
+    std::string LocalEndpoint() const override { return local_endpoint_; }
+
+    Status RegisterMemory(
+        void* ptr, size_t bytes, const std::string& location, bool remote_accessible) override {
+        (void)location;
+        (void)remote_accessible;
+        if (!ptr || bytes == 0) {
+            return Status::Error(ErrorCode::kInvalidArgument, "invalid memory region");
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        registered_mrs_[reinterpret_cast<uint64_t>(ptr)] = bytes;
+        return Status::Ok();
+    }
+
+    Status UnregisterMemory(void* ptr) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        registered_mrs_.erase(reinterpret_cast<uint64_t>(ptr));
+        return Status::Ok();
+    }
+
+    Expected<SegmentHandle> OpenSegment(const std::string& endpoint) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (endpoint.empty()) {
+            return Expected<SegmentHandle>(ErrorCode::kInvalidArgument, "empty endpoint");
+        }
+        const SegmentHandle h = next_segment_++;
+        open_segments_[h] = endpoint;
+        return h;
+    }
+
+    Status CloseSegment(SegmentHandle handle) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        open_segments_.erase(handle);
+        return Status::Ok();
+    }
+
+    void InvalidatePeer(const std::string& endpoint) override {
+        if (endpoint == local_endpoint_) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        invalidated_peers_.push_back(endpoint);
+    }
+
+    Expected<BatchHandle> SubmitTransfers(std::span<const TransferOp> ops) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (fail_next_submit_) {
+            fail_next_submit_ = false;
+            return Expected<BatchHandle>(ErrorCode::kTransferFailed, "injected submit failure");
+        }
+        if (ops.empty()) {
+            return Expected<BatchHandle>(ErrorCode::kInvalidArgument, "empty ops");
+        }
+        const bool inject_fail = fail_next_poll_;
+        if (fail_next_poll_) fail_next_poll_ = false;
+
+        if (!inject_fail) {
+            for (const auto& op : ops) {
+                if (op.opcode == TransferOpCode::kWrite) {
+                    if (op.length_bytes == sizeof(uint64_t) &&
+                        (op.remote_addr % alignof(uint64_t)) == 0) {
+                        uint64_t val = 0;
+                        std::memcpy(&val, op.local_addr, sizeof(val));
+                        __atomic_store_n(
+                            reinterpret_cast<uint64_t*>(op.remote_addr), val, __ATOMIC_RELEASE);
+                    } else {
+                        std::memcpy(reinterpret_cast<void*>(op.remote_addr), op.local_addr,
+                            op.length_bytes);
+                    }
+                    ++write_count_;
+                    write_bytes_ += op.length_bytes;
+                } else {
+                    if (op.length_bytes % sizeof(uint64_t) == 0 &&
+                        (op.remote_addr % alignof(uint64_t)) == 0) {
+                        const size_t n = op.length_bytes / sizeof(uint64_t);
+                        auto* dst = static_cast<uint64_t*>(op.local_addr);
+                        const auto* src = reinterpret_cast<const uint64_t*>(op.remote_addr);
+                        for (size_t i = 0; i < n; ++i) {
+                            dst[i] = __atomic_load_n(src + i, __ATOMIC_ACQUIRE);
+                        }
+                    } else {
+                        std::memcpy(op.local_addr, reinterpret_cast<const void*>(op.remote_addr),
+                            op.length_bytes);
+                    }
+                    ++read_count_;
+                }
+            }
+        }
+        const BatchHandle batch = next_batch_++;
+        batches_[batch] = BatchState{
+            pending_polls_before_complete_,
+            inject_fail ? TransferPollState::kFailed : TransferPollState::kCompleted,
+        };
+        return batch;
+    }
+
+    Expected<TransferPollState> PollBatch(BatchHandle batch) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = batches_.find(batch);
+        if (it == batches_.end()) {
+            return Expected<TransferPollState>(ErrorCode::kNotFound, "unknown batch");
+        }
+        if (it->second.remaining_pending > 0) {
+            --it->second.remaining_pending;
+            return TransferPollState::kPending;
+        }
+        return it->second.terminal_state;
+    }
+
+    Status FreeBatch(BatchHandle batch) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (batches_.erase(batch) == 0) {
+            return Status::Error(ErrorCode::kNotFound, "batch already freed");
+        }
+        return Status::Ok();
+    }
+
+    std::vector<NicDeviceInfo> ListLocalNics() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return nics_;
+    }
+
+    std::vector<RegisteredRegion> ListLocalMemoryRegions() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return local_regions_;
+    }
+
+    // --- Test helpers ---
+    void AddNic(NicDeviceInfo nic) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        nics_.push_back(std::move(nic));
+    }
+
+    void AddLocalRegion(uint64_t base_addr, uint64_t size_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        local_regions_.push_back(RegisteredRegion{base_addr, size_bytes});
+    }
+
+    void InjectNextSubmitFailure() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fail_next_submit_ = true;
+    }
+
+    void InjectNextPollFailure() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fail_next_poll_ = true;
+    }
+
+    void SetPendingPolls(int count) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_polls_before_complete_ = count;
+    }
+
+    size_t active_batches() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return batches_.size();
+    }
+
+    size_t registered_mr_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return registered_mrs_.size();
+    }
+
+    uint64_t write_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return write_count_;
+    }
+
+    uint64_t write_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return write_bytes_;
+    }
+
+    std::vector<std::string> invalidated_peers() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return invalidated_peers_;
+    }
+
+private:
+    struct BatchState {
+        int remaining_pending = 0;
+        TransferPollState terminal_state = TransferPollState::kCompleted;
+    };
+
+    std::string local_endpoint_;
+    mutable std::mutex mutex_;
+    std::vector<NicDeviceInfo> nics_;
+    std::vector<RegisteredRegion> local_regions_;
+    std::unordered_map<uint64_t, size_t> registered_mrs_;
+    std::unordered_map<SegmentHandle, std::string> open_segments_;
+    std::unordered_map<BatchHandle, BatchState> batches_;
+    std::vector<std::string> invalidated_peers_;
+    SegmentHandle next_segment_ = 1;
+    BatchHandle next_batch_ = 1;
+    uint64_t write_count_ = 0;
+    uint64_t read_count_ = 0;
+    uint64_t write_bytes_ = 0;
+    int pending_polls_before_complete_ = 0;
+    bool fail_next_submit_ = false;
+    bool fail_next_poll_ = false;
+};
+
+}  // namespace rivus::testing
