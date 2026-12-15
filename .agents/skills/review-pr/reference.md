@@ -3,10 +3,10 @@
 Domain-specific review lenses for Rivus PRs:
 
 ## 1. C++ Data Plane (`cpp/`)
-- **Source bounds validation**: every `[addr, addr + object_bytes)` in `SourceBatch` is checked against local `RegisteredRegion` / `SegmentDesc::buffers` before gather workers read it.
+- **Source bounds validation**: every `[addr, addr + object_bytes)` in `SourcePages` is checked against local `RegisteredRegion` / `SegmentDesc::buffers` before gather workers read it.
 - **Session & DMA drain**: `EndSession`, cancellation, and error paths wait for all gather tasks, RDMA data batches, doorbell WRITEs, and credit READs to complete before releasing staging blocks or returning.
 - **Gather buffer pool & rail scheduling**: `GatherBufferPool` per-rail multi-session block counts stay balanced on rate changes, `TrimTail`, and cancellation; `RateController` never starves foreground Prefix/PD traffic under heavy background offload.
-- **No Mooncake patches**: `MooncakeTransferBackend` uses only official `TransferEngine` APIs and skips `InvalidatePeer` on the local endpoint.
+- **No Mooncake patches**: `MooncakeRdmaBackend` uses only official `TransferEngine` APIs and skips `InvalidatePeer` on the local endpoint.
 
 ## 2. CUDA Kernels (`kernels/`)
 - **Layer-agnostic & standalone**: pure PyTorch CUDA extension, no `sgl_kernel` or `tvm::ffi`.
@@ -20,3 +20,6 @@ Domain-specific review lenses for Rivus PRs:
 ## 4. Docs & Examples (`docs/`, `examples/`)
 - Public API names, struct fields, and data flows stay consistent with the actual code.
 - Inference-engine-specific code stays under `examples/`, never inside `python/rivus/`.
+
+## 5. Code Aesthetics & Modularity
+- Apply [code-aesthetic-review](../code-aesthetic-review/SKILL.md) during the design pass: check module depth (shallow wrappers, information leakage, pass-through variables, special-case overload), domain/unit naming consistency, and redundant or drifting parallel logic.

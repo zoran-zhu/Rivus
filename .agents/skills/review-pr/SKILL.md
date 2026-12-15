@@ -46,7 +46,7 @@ Run C++ unit tests (`ctest`), Python tests (`pytest`), and any affected microben
 
 1. **Contract & consumer graph**: `git grep` the entire repo for every renamed/removed API, struct field, env var, or kernel symbol to catch broken untouched consumers or stale docs.
 2. **DMA, CUDA stream & memory lifecycle**: trace allocation, registration, transfer, drain, cancellation, and error paths. Verify no buffer is freed or reused before gather workers, RDMA batches, and CUDA kernels finish.
-3. **Hostile inputs & failure paths**: test boundary inputs (0 pages, misaligned sizes, epoch mismatch, remote abort, out-of-bounds `SourceBatch` address, `tp_group=None` vs `tp_sharded`).
+3. **Hostile inputs & failure paths**: test boundary inputs (0 pages, misaligned sizes, epoch mismatch, remote abort, out-of-bounds `SourcePages` address, `tp_group=None` vs `tp_sharded`).
 4. **Symmetry across parallel paths**: verify `RivusTransport` / `RivusStore`, Prefix / PD, `tp_sharded` / `replicated`, and C++ / Python bindings agree on layout and error handling.
 5. **Non-vacuous checks**: verify area scripts actually matched the changed files and tests fail without the fix.
 

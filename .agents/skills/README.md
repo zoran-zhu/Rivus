@@ -17,6 +17,7 @@ A workflow skill acts on a pull request and uses the area skills.
 |---|---|
 | [create-pr](create-pr/SKILL.md) | writes and lints a PR title and description after the area checks pass |
 | [review-pr](review-pr/SKILL.md) | reviews a PR, runs the check of every area it touches, and optionally posts a GitHub review |
+| [code-aesthetic-review](code-aesthetic-review/SKILL.md) | audits code style, naming consistency, redundant logic, and module boundaries against classic standards and Rivus patterns |
 
 ## The area skill contract
 
