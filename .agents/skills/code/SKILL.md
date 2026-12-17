@@ -5,6 +5,7 @@ paths:
   - cpp/**
   - kernels/**
   - python/**
+  - tests/**
   - examples/**
   - tools/**
   - .github/**
@@ -23,7 +24,7 @@ Rivus's core design invariants and implementation patterns live in [patterns.md]
    - `cpp/` and `kernels/` are pure data-plane modules with no inference-engine or Mooncake-Store coupling.
    - `python/rivus/` never imports `sglang`, `vllm`, or `tvm::ffi`; inference-engine integration code belongs in `examples/`.
    - Depend on unmodified upstream Mooncake (`mooncake-transfer-engine` and `mooncake-store`) without requiring upstream patches.
-3. Add or update unit tests (`cpp/tests/` for C++, `pytest` for Python/CUDA) for every behavioral change.
+3. Add or update unit tests (`tests/cpp/` for C++, `tests/` with `pytest` for Python/CUDA) for every behavioral change.
 4. Run the check below and relevant tests before finishing.
 
 ## Check

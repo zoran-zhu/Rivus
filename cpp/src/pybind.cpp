@@ -20,10 +20,15 @@ namespace py = pybind11;
 
 namespace {
 
+struct RivusCppError : std::runtime_error {
+    rivus::ErrorCode code;
+    RivusCppError(rivus::ErrorCode c, const std::string& msg)
+        : std::runtime_error(std::string(rivus::ErrorCodeToString(c)) + ": " + msg), code(c) {}
+};
+
 void ThrowIfError(const rivus::Status& status) {
     if (!status.ok()) {
-        throw std::runtime_error(
-            std::string(rivus::ErrorCodeToString(status.code())) + ": " + status.message());
+        throw RivusCppError(status.code(), status.message());
     }
 }
 
@@ -64,6 +69,23 @@ PYBIND11_MODULE(_C, m) {
         .value("TIMEOUT", rivus::ErrorCode::kTimeout)
         .value("RPC_ERROR", rivus::ErrorCode::kRpcError)
         .value("INTERNAL", rivus::ErrorCode::kInternal);
+
+    static PyObject* rivus_error_type = nullptr;
+    rivus_error_type = PyErr_NewException("rivus._C.RivusError", PyExc_RuntimeError, nullptr);
+    if (!rivus_error_type) {
+        throw py::error_already_set();
+    }
+    m.attr("RivusError") = py::reinterpret_steal<py::object>(rivus_error_type);
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const RivusCppError& e) {
+            py::object exc_cls = py::reinterpret_borrow<py::object>(rivus_error_type);
+            py::object exc = exc_cls(e.what());
+            exc.attr("code") = py::cast(e.code);
+            PyErr_SetObject(rivus_error_type, exc.ptr());
+        }
+    });
 
     py::enum_<rivus::TrafficPriority>(m, "TrafficPriority")
         .value("FOREGROUND", rivus::TrafficPriority::kForeground)

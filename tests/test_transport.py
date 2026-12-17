@@ -1,0 +1,1055 @@
+"""GPU end-to-end tests for PagePacker, PDReceivePool, PrefixReceiver, and RivusTransport."""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from rivus.kv_spec import KVBuffer, KVPoolSpec, compute_shard_bytes
+from rivus.page_packer import PagePacker
+from rivus.pd_transfer import PDLayerSignal, PDReceivePool
+from rivus.policy import UNLIMITED_RATE, ForwardBatchMeta
+from rivus.prefix_load import (
+    DOORBELL_ERROR,
+    PrefixReceiver,
+    PrefixRingConfig,
+    PrefixSource,
+)
+from rivus.transport import RivusTransport
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA device required for Rivus GPU data-plane tests",
+)
+
+_CUDART = None
+
+
+def _get_cudart():
+    global _CUDART
+    if _CUDART is None:
+        _CUDART = ctypes.CDLL("libcudart.so")
+        _CUDART.cudaMemcpy.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        _CUDART.cudaMemcpy.restype = ctypes.c_int
+    return _CUDART
+
+
+def _cuda_memcpy_h2d(dst_gpu_addr: int, src_bytes: bytes) -> None:
+    if not src_bytes:
+        return
+    buf = ctypes.create_string_buffer(src_bytes)
+    rc = _get_cudart().cudaMemcpy(
+        ctypes.c_void_p(dst_gpu_addr),
+        ctypes.cast(buf, ctypes.c_void_p),
+        ctypes.c_size_t(len(src_bytes)),
+        ctypes.c_int(1),  # cudaMemcpyHostToDevice
+    )
+    assert rc == 0, f"cudaMemcpy(H2D) failed with rc={rc}"
+
+
+def _cuda_memcpy_d2d(dst_gpu_addr: int, src_gpu_addr: int, size_bytes: int) -> None:
+    if size_bytes == 0:
+        return
+    rc = _get_cudart().cudaMemcpy(
+        ctypes.c_void_p(dst_gpu_addr),
+        ctypes.c_void_p(src_gpu_addr),
+        ctypes.c_size_t(size_bytes),
+        ctypes.c_int(3),  # cudaMemcpyDeviceToDevice
+    )
+    assert rc == 0, f"cudaMemcpy(D2D) failed with rc={rc}"
+
+
+def _copy_packed_pages(ptrs: list[int], sizes: list[int], device: torch.device) -> torch.Tensor:
+    """Copy packed GPU objects directly via their exported (ptrs, sizes)."""
+    assert ptrs and len(set(sizes)) == 1
+    out = torch.empty((len(ptrs), sizes[0]), dtype=torch.uint8, device=device)
+    for idx, (ptr, sz) in enumerate(zip(ptrs, sizes)):
+        _cuda_memcpy_d2d(out[idx].data_ptr(), ptr, sz)
+    torch.cuda.synchronize()
+    return out
+
+
+def _read_u64(addr: int) -> int:
+    return ctypes.c_uint64.from_address(addr).value
+
+
+def _write_u64(addr: int, value: int) -> None:
+    ctypes.c_uint64.from_address(addr).value = value
+
+
+def _make_rivus_error(code: Any, message: str):
+    from rivus import _C
+
+    exc = _C.RivusError(message)
+    exc.code = code
+    return exc
+
+
+def _make_pool(
+    name: str,
+    num_layers: int,
+    total_pages: int,
+    page_tokens: int,
+    row_bytes: int,
+    *,
+    random_fill: bool = False,
+    rank_replicated: bool = False,
+    sharding_mode: str = "auto",
+    layer_mapping: dict[int, int] | None = None,
+) -> tuple[KVPoolSpec, list[torch.Tensor]]:
+    device = torch.device("cuda")
+    phys_layers = len(layer_mapping) if layer_mapping is not None else num_layers
+    mapping = layer_mapping if layer_mapping is not None else {i: i for i in range(num_layers)}
+    if random_fill:
+        layers = [
+            torch.randint(
+                0, 256, (total_pages * page_tokens, row_bytes), dtype=torch.uint8, device=device
+            )
+            for _ in range(phys_layers)
+        ]
+    else:
+        layers = [
+            torch.zeros((total_pages * page_tokens, row_bytes), dtype=torch.uint8, device=device)
+            for _ in range(phys_layers)
+        ]
+    pool = KVPoolSpec(
+        name=name,
+        buffers=[KVBuffer(layers, mapping, page_tokens)],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+        rank_replicated=rank_replicated,
+        sharding_mode=sharding_mode,  # type: ignore[arg-type]
+    )
+    return pool, layers
+
+
+@dataclass
+class _FakeEpoch:
+    hi: int = 1
+    lo: int = 2
+
+
+@dataclass
+class _FakeReply:
+    session_id: int
+
+
+class _SimulatedGatherRuntime:
+    """In-process gather-push & direct-push runtime backed by real cudaMemcpy(H2D/D2D)."""
+
+    def __init__(
+        self,
+        *,
+        abort_at_layer: int | None = None,
+        end_session_error_code: Any = None,
+        remaining_bytes_per_sec: int = 12_500_000_000,
+        layer_delay_s: float = 0.0,
+    ) -> None:
+        self.source_epoch = _FakeEpoch()
+        self.abort_at_layer = abort_at_layer
+        self.end_session_error_code = end_session_error_code
+        self.remaining_bytes_per_sec = remaining_bytes_per_sec
+        self.layer_delay_s = layer_delay_s
+        self._lock = threading.Lock()
+        self._next_sid = 1
+        self._sessions: dict[int, tuple[threading.Event, threading.Thread, list[Any]]] = {}
+        self._direct_cancelled: dict[int, threading.Event] = {}
+        self._direct_peers: dict[int, str] = {}
+        self.ended_sessions: list[int] = []
+        self.rate_updates: list[tuple[int, int]] = []
+        self.pd_pushes: list[tuple[str, list[int], list[int], list[int]]] = []
+
+    def remaining_bandwidth(self, rail_hint: str = "") -> int:
+        return self.remaining_bytes_per_sec
+
+    def start_gather_push_session(self, request: Any) -> _FakeReply:
+        with self._lock:
+            sid = self._next_sid
+            self._next_sid += 1
+        cancel_ev = threading.Event()
+        terminal_code: list[Any] = [None]
+        thread = threading.Thread(
+            target=self._run_gather_session,
+            args=(request, cancel_ev, terminal_code),
+            daemon=True,
+        )
+        with self._lock:
+            self._sessions[sid] = (cancel_ev, thread, terminal_code)
+        thread.start()
+        return _FakeReply(session_id=sid)
+
+    def _run_gather_session(
+        self, request: Any, cancel_ev: threading.Event, terminal_code: list[Any]
+    ) -> None:
+        from rivus import _C
+
+        layout = request.source.layout
+        ring = request.target_ring
+        num_layers = layout.num_layers
+        ring_slots = ring.ring_slots
+        credited_layers = ring_slots
+
+        for layer in range(num_layers):
+            if cancel_ev.is_set():
+                terminal_code[0] = _C.ErrorCode.CANCELLED
+                return
+            if self.abort_at_layer is not None and layer == self.abort_at_layer:
+                terminal_code[0] = _C.ErrorCode.TRANSFER_FAILED
+                _write_u64(
+                    ring.doorbell_base_addr + (num_layers - 1) * 8,
+                    DOORBELL_ERROR,
+                )
+                return
+
+            while layer >= credited_layers:
+                if cancel_ev.is_set():
+                    terminal_code[0] = _C.ErrorCode.CANCELLED
+                    return
+                slot = credited_layers % ring_slots
+                credit = _read_u64(ring.doorbell_base_addr + (num_layers + slot) * 8)
+                if credit == DOORBELL_ERROR:
+                    terminal_code[0] = _C.ErrorCode.CANCELLED
+                    return
+                if credit >= credited_layers - ring_slots + 1:
+                    credited_layers += 1
+                else:
+                    time.sleep(0.0005)
+
+            if self.layer_delay_s > 0:
+                time.sleep(self.layer_delay_s)
+
+            payload = bytearray()
+            for slc in layout.layer_layouts[layer].slices:
+                for base_addr in layout.components[slc.component].addrs:
+                    raw = ctypes.string_at(base_addr + slc.source_offset_bytes, slc.slice_bytes)
+                    payload.extend(raw)
+
+            slot = layer % ring_slots
+            dst_addr = ring.ring_base_addr + slot * ring.slot_bytes + ring.layer_offsets[layer]
+            _cuda_memcpy_h2d(dst_addr, bytes(payload))
+            _write_u64(ring.doorbell_base_addr + layer * 8, layer + 1)
+
+    def set_session_rate(self, session_id: int, rate_bytes_per_sec: int) -> None:
+        with self._lock:
+            self.rate_updates.append((session_id, rate_bytes_per_sec))
+
+    def end_session(self, session_id: int) -> None:
+        with self._lock:
+            entry = self._sessions.pop(session_id, None)
+            direct_ev = self._direct_cancelled.get(session_id)
+        if direct_ev is not None:
+            direct_ev.set()
+            return
+        terminal = None
+        if entry is not None:
+            cancel_ev, thread, terminal_code = entry
+            cancel_ev.set()
+            thread.join(timeout=5.0)
+            terminal = terminal_code[0]
+        self.ended_sessions.append(session_id)
+        if self.end_session_error_code is not None:
+            raise _make_rivus_error(self.end_session_error_code, "simulated EndSession error")
+        if terminal is not None:
+            raise _make_rivus_error(terminal, "drained session terminal failure")
+
+    def start_direct_push_session(self, config: Any) -> _FakeReply:
+        with self._lock:
+            sid = self._next_sid
+            self._next_sid += 1
+            self._direct_cancelled[sid] = threading.Event()
+            self._direct_peers[sid] = config.peer_endpoint
+        return _FakeReply(session_id=sid)
+
+    def push_ranges(
+        self,
+        session_id: int,
+        src_addrs: list[int],
+        dst_addrs: list[int],
+        sizes: list[int],
+        timeout_ms: int = 0,
+    ) -> None:
+        with self._lock:
+            cancel_ev = self._direct_cancelled[session_id]
+            peer = self._direct_peers[session_id]
+        if cancel_ev.is_set():
+            raise RuntimeError("direct push cancelled")
+        for s, d, n in zip(src_addrs, dst_addrs, sizes):
+            _cuda_memcpy_d2d(d, s, n)
+        self.pd_pushes.append((peer, list(src_addrs), list(dst_addrs), list(sizes)))
+
+    def drain_all_sessions(self) -> None:
+        with self._lock:
+            sids = list(self._sessions.keys())
+        for sid in sids:
+            try:
+                self.end_session(sid)
+            except Exception:
+                pass
+
+
+def _make_source_pages(
+    source_rpc_addr: str,
+    comp_objects: list[list[torch.Tensor]],
+    layer_slices: list[list[tuple[int, int, int]]],
+):
+    from rivus import _C
+
+    layout = _C.GatherLayout()
+    components = []
+    for objects in comp_objects:
+        cp = _C.ComponentPages()
+        cp.addrs = [obj.data_ptr() for obj in objects]
+        cp.object_bytes = objects[0].numel() if objects else 0
+        components.append(cp)
+    layout.components = components
+
+    layer_layouts = []
+    for slices in layer_slices:
+        ll = _C.KVLayerLayout()
+        cs_list = []
+        for comp_idx, offset_bytes, slice_bytes in slices:
+            cs = _C.ComponentSlice()
+            cs.component = comp_idx
+            cs.source_offset_bytes = offset_bytes
+            cs.slice_bytes = slice_bytes
+            cs.row_bytes = slice_bytes
+            cs.source_stride_bytes = slice_bytes
+            cs_list.append(cs)
+        ll.slices = cs_list
+        layer_layouts.append(ll)
+    layout.layer_layouts = layer_layouts
+
+    sp = _C.SourcePages()
+    sp.source_rpc_addr = source_rpc_addr
+    sp.expected_epoch = _C.Epoch(1, 2)
+    sp.layout = layout
+    return sp
+
+
+def test_cpp_rivus_error_carries_error_code():
+    _C = pytest.importorskip("rivus._C")
+    assert issubclass(_C.RivusError, RuntimeError)
+    with pytest.raises(_C.RivusError) as exc_info:
+        _C.load_hardware_profile("/nonexistent/rivus_profile_does_not_exist.yaml")
+    assert exc_info.value.code == _C.ErrorCode.NOT_FOUND
+
+
+def test_page_packer_single_sharded_multi_buffer_and_lazy():
+    device = torch.device("cuda")
+    num_layers, total_pages, page_tokens, row_bytes = 4, 12, 4, 40
+    full_page_bytes = page_tokens * row_bytes  # 160B -> 48B/shard for 4 shards
+    pool, layers = _make_pool(
+        "mla",
+        num_layers,
+        total_pages,
+        page_tokens,
+        row_bytes,
+        random_fill=True,
+        rank_replicated=True,
+        sharding_mode="tp_sharded",
+    )
+
+    page_ids = torch.tensor([9, 2, 7, 0, 11], dtype=torch.int64, device=device)
+    shard_bytes = compute_shard_bytes(full_page_bytes, 4)
+    assert shard_bytes == 48
+
+    reg_events: list[tuple[str, int]] = []
+    packed_shards = []
+    for rank in range(4):
+        with PagePacker(
+            [pool],
+            tp_size=4,
+            tp_rank=rank,
+            max_pages=8,
+            register_memory=lambda ptr, sz: reg_events.append(("reg", ptr)),
+            unregister_memory=lambda ptr: reg_events.append(("unreg", ptr)),
+        ) as packer:
+            # Read-only query and empty pack_pages must NOT allocate staging or register MR.
+            assert packer.page_object_bytes("mla") == num_layers * shard_bytes
+            assert packer.pack_pages("mla", torch.empty(0, dtype=torch.int64)) == ([], [])
+            assert len(reg_events) == rank * 2
+
+            ready = torch.cuda.Event()
+            ready.record()
+            ptrs, sizes = packer.pack_pages("mla", page_ids.cpu(), ready)
+            assert len(ptrs) == len(page_ids)
+            assert all(s == num_layers * shard_bytes for s in sizes)
+            packed = _copy_packed_pages(ptrs, sizes, device).view(
+                len(page_ids), num_layers, shard_bytes
+            )
+            packed_shards.append(packed)
+
+    assert [e[0] for e in reg_events] == ["reg", "unreg"] * 4
+
+    rebuilt = torch.stack(packed_shards, dim=0)  # [4, num_pages, num_layers, shard_bytes]
+    for p_idx, pid in enumerate(page_ids.tolist()):
+        for layer in range(num_layers):
+            expected = layers[layer][pid * page_tokens : (pid + 1) * page_tokens].reshape(-1)
+            got = rebuilt[:, p_idx, layer, :].reshape(-1)[:full_page_bytes]
+            assert torch.equal(got, expected)
+
+    # Multi-buffer pool (separate K and V tensors) packs into one contiguous object per page.
+    k_layers = [
+        torch.randint(0, 256, (8 * 4, 16), dtype=torch.uint8, device=device) for _ in range(2)
+    ]
+    v_layers = [
+        torch.randint(0, 256, (8 * 4, 32), dtype=torch.uint8, device=device) for _ in range(2)
+    ]
+    kv_pool = KVPoolSpec(
+        name="kv",
+        buffers=[
+            KVBuffer(k_layers, {0: 0, 1: 1}, rows_per_page=4),
+            KVBuffer(v_layers, {0: 0, 1: 1}, rows_per_page=4),
+        ],
+        page_tokens=4,
+        num_layers=2,
+    )
+    with PagePacker([kv_pool], max_pages=4) as packer:
+        ids = torch.tensor([5, 1], dtype=torch.int64, device=device)
+        ptrs, sizes = packer.pack_pages("kv", ids)
+        k_obj_bytes, v_obj_bytes = 2 * 64, 2 * 128
+        assert sizes == [k_obj_bytes + v_obj_bytes] * 2
+        unified = _copy_packed_pages(ptrs, sizes, device)
+        for idx, pid in enumerate(ids.tolist()):
+            exp_k = torch.cat(
+                [k_layers[layer][pid * 4 : (pid + 1) * 4].reshape(-1) for layer in range(2)]
+            )
+            exp_v = torch.cat(
+                [v_layers[layer][pid * 4 : (pid + 1) * 4].reshape(-1) for layer in range(2)]
+            )
+            assert torch.equal(unified[idx, :k_obj_bytes], exp_k)
+            assert torch.equal(unified[idx, k_obj_bytes:], exp_v)
+
+
+def test_pd_layer_signal_stream_ordered():
+    signal = PDLayerSignal(num_layers=6)
+    assert signal.completed_layers() == 0
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        x = torch.ones((256, 256), device="cuda")
+        for layer in range(6):
+            x = x + 1.0
+            signal.publish(layer, stream=stream)
+
+    signal.wait_layer(5, timeout_s=5.0)
+    assert signal.completed_layers() == 6
+
+    signal.reset()
+    assert signal.completed_layers() == 0
+    with pytest.raises(ValueError):
+        signal.publish(6)
+
+
+def test_pd_receive_pool_reserve_coalesce_and_restore():
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes, total_pages = 4, 4, 32, 16
+    src_pool, src_layers = _make_pool(
+        "kv", num_layers, total_pages, page_tokens, row_bytes, random_fill=True
+    )
+    dst_pool, dst_layers = _make_pool("kv", num_layers, total_pages, page_tokens, row_bytes)
+
+    mr_log: list[str] = []
+    with (
+        PagePacker([src_pool], max_pages=10) as packer,
+        PDReceivePool(
+            [dst_pool],
+            capacity_pages={"kv": 10},
+            register_memory=lambda ptr, sz: mr_log.append("reg"),
+            unregister_memory=lambda ptr: mr_log.append("unreg"),
+        ) as recv_pool,
+    ):
+        assert recv_pool.free_pages("kv") == 10
+
+        recv_pool.reserve("r1", {"kv": 3})
+        recv_pool.reserve("r2", {"kv": 4})
+        recv_pool.reserve("r3", {"kv": 3})
+        assert recv_pool.free_pages("kv") == 0
+        with pytest.raises(RuntimeError, match="out of contiguous capacity"):
+            recv_pool.reserve("oom", {"kv": 1})
+
+        recv_pool.release("r2")
+        recv_pool.release("r1")
+        recv_pool.release("r3")
+        assert recv_pool.free_pages("kv") == 10
+        full_res = recv_pool.reserve("full", {"kv": 10})
+        assert full_res.slices["kv"].start_page == 0
+        # PDReservation must be immutable.
+        with pytest.raises(AttributeError):
+            full_res.request_id = "mutated"  # type: ignore[misc]
+        recv_pool.release("full")
+
+        src_ids = torch.tensor([12, 3, 9, 1], dtype=torch.int64, device=device)
+        dst_ids = torch.tensor([14, 0, 5, 8], dtype=torch.int64, device=device)
+        ptrs, sizes = packer.pack_pages("kv", src_ids)
+
+        res = recv_pool.reserve("req-pd", {"kv": len(src_ids)})
+        recv_slice = res.slices["kv"]
+        assert recv_slice.size_bytes == sum(sizes)
+        offset = 0
+        for p, sz in zip(ptrs, sizes):
+            _cuda_memcpy_d2d(recv_slice.addr + offset, p, sz)
+            offset += sz
+
+        recv_pool.bind_pages("req-pd", {"kv": dst_ids.cpu()})
+        fwd_stream = torch.cuda.Stream()
+        ev = recv_pool.restore("req-pd", forward_stream=fwd_stream)
+        ev.synchronize()
+        recv_pool.release("req-pd")
+        assert recv_pool.free_pages("kv") == 10
+
+        for s_id, d_id in zip(src_ids.tolist(), dst_ids.tolist()):
+            for layer in range(num_layers):
+                expected = src_layers[layer][s_id * page_tokens : (s_id + 1) * page_tokens]
+                got = dst_layers[layer][d_id * page_tokens : (d_id + 1) * page_tokens]
+                assert torch.equal(got, expected)
+
+    assert mr_log == ["reg", "unreg"]
+
+
+def test_pd_receive_pool_tp_sharded_allgather_contiguous_scratch():
+    """Verify restore with num_pages < capacity_pages passes contiguous scratch across streams."""
+    device = torch.device("cuda")
+    num_shards, num_layers, page_tokens, row_bytes, total_pages = 4, 4, 4, 40, 12
+    src_pool, src_layers = _make_pool(
+        "mla",
+        num_layers,
+        total_pages,
+        page_tokens,
+        row_bytes,
+        random_fill=True,
+        rank_replicated=True,
+        sharding_mode="tp_sharded",
+    )
+    dst_pool, dst_layers = _make_pool(
+        "mla",
+        num_layers,
+        total_pages,
+        page_tokens,
+        row_bytes,
+        rank_replicated=True,
+        sharding_mode="tp_sharded",
+    )
+
+    src_ids = torch.tensor([10, 2, 7], dtype=torch.int64, device=device)
+    dst_ids = torch.tensor([5, 11, 0], dtype=torch.int64, device=device)
+    shard_bytes = compute_shard_bytes(page_tokens * row_bytes, num_shards)
+
+    shard_tensors = []
+    for rank in range(num_shards):
+        with PagePacker([src_pool], tp_size=num_shards, tp_rank=rank, max_pages=8) as packer:
+            ptrs, sizes = packer.pack_pages("mla", src_ids)
+            shard_tensors.append(
+                _copy_packed_pages(ptrs, sizes, device).view(
+                    len(src_ids), num_layers, shard_bytes
+                )
+            )
+
+    def fake_all_gather(output_tensor, input_tensor, group=None):
+        assert output_tensor.is_contiguous(), "all_gather_into_tensor output must be contiguous"
+        assert input_tensor.is_contiguous()
+        for r in range(num_shards):
+            output_tensor[r].copy_(shard_tensors[r])
+
+    fake_group = object()
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_all_gather),
+        PDReceivePool([dst_pool], capacity_pages={"mla": 10}, tp_group=fake_group) as recv_pool,
+    ):
+        res = recv_pool.reserve("sharded-req", {"mla": len(src_ids)})
+        _cuda_memcpy_d2d(
+            res.slices["mla"].addr,
+            shard_tensors[0].data_ptr(),
+            shard_tensors[0].numel(),
+        )
+        recv_pool.bind_pages("sharded-req", {"mla": dst_ids})
+        recv_pool.restore("sharded-req", forward_stream=torch.cuda.Stream()).synchronize()
+        recv_pool.release("sharded-req")
+
+    for s_id, d_id in zip(src_ids.tolist(), dst_ids.tolist()):
+        for layer in range(num_layers):
+            expected = src_layers[layer][s_id * page_tokens : (s_id + 1) * page_tokens]
+            got = dst_layers[layer][d_id * page_tokens : (d_id + 1) * page_tokens]
+            assert torch.equal(got, expected)
+
+
+def test_prefix_receiver_multi_source_hybrid_and_credit_wraparound():
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, ring_slots, page_tokens, total_pages = 8, 2, 4, 16
+    full_row_bytes, swa_row_bytes = 64, 32
+    full_pool, full_layers = _make_pool(
+        "full", num_layers, total_pages, page_tokens, full_row_bytes
+    )
+    swa_pool, swa_phys_layers = _make_pool(
+        "swa",
+        num_layers,
+        total_pages,
+        page_tokens,
+        swa_row_bytes,
+        layer_mapping={2 * i: i for i in range(num_layers // 2)},
+    )
+
+    full_page_bytes = page_tokens * full_row_bytes
+    swa_page_bytes = page_tokens * swa_row_bytes
+    full_host_pages = [
+        torch.randint(0, 256, (num_layers * full_page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(6)
+    ]
+    swa_host_pages = [
+        torch.randint(
+            0, 256, ((num_layers // 2) * swa_page_bytes,), dtype=torch.uint8, pin_memory=True
+        )
+        for _ in range(4)
+    ]
+
+    slices = [
+        [(0, layer * full_page_bytes, full_page_bytes)]
+        + ([(1, (layer // 2) * swa_page_bytes, swa_page_bytes)] if layer % 2 == 0 else [])
+        for layer in range(num_layers)
+    ]
+    src0 = _make_source_pages(
+        "local",
+        [[full_host_pages[0], full_host_pages[2], full_host_pages[4]], swa_host_pages[:2]],
+        slices,
+    )
+    src1 = _make_source_pages(
+        "local",
+        [[full_host_pages[1], full_host_pages[3], full_host_pages[5]], swa_host_pages[2:]],
+        slices,
+    )
+
+    full_dst_pages = [13, 2, 10, 0, 7, 15]
+    swa_dst_pages = [11, 4, 1, 9]
+    full_dst_tokens = torch.tensor(
+        [p * page_tokens + t for p in full_dst_pages for t in range(page_tokens)],
+        dtype=torch.int64,
+        device=device,
+    )
+    swa_dst_tokens = torch.tensor(
+        [p * page_tokens + t for p in swa_dst_pages for t in range(page_tokens)],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    sim_runtime = _SimulatedGatherRuntime()
+    with PrefixReceiver(
+        [full_pool, swa_pool],
+        receiver_endpoint="test-recv",
+        local_runtime=sim_runtime,
+        ring_config=PrefixRingConfig(
+            ring_bytes=64 * 1024,
+            ring_slots=ring_slots,
+            max_sources=4,
+            max_pages=32,
+        ),
+    ) as receiver:
+        handle = receiver.start_load(
+            [
+                PrefixSource(src0, {0: [0, 2, 4], 1: [0, 1]}),
+                PrefixSource(src1, {0: [1, 3, 5], 1: [2, 3]}),
+            ],
+            {"full": full_dst_tokens, "swa": swa_dst_tokens},
+        )
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        torch.cuda.synchronize()
+        assert len(sim_runtime.ended_sessions) == 2
+        assert not receiver.quarantined
+
+    for pos, dst_page in enumerate(full_dst_pages):
+        for layer in range(num_layers):
+            expected = full_host_pages[pos][
+                layer * full_page_bytes : (layer + 1) * full_page_bytes
+            ].to(device)
+            got = full_layers[layer][
+                dst_page * page_tokens : (dst_page + 1) * page_tokens
+            ].reshape(-1)
+            assert torch.equal(got, expected)
+
+    for pos, dst_page in enumerate(swa_dst_pages):
+        for phys_layer in range(num_layers // 2):
+            expected = swa_host_pages[pos][
+                phys_layer * swa_page_bytes : (phys_layer + 1) * swa_page_bytes
+            ].to(device)
+            got = swa_phys_layers[phys_layer][
+                dst_page * page_tokens : (dst_page + 1) * page_tokens
+            ].reshape(-1)
+            assert torch.equal(got, expected)
+
+
+def test_prefix_receiver_tp_sharded_allgather_and_mid_layer_cancel():
+    """End-to-end coverage of PrefixReceiver's tp_sharded (num_shards=4) path and cancellation."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_shards, num_layers, page_tokens, row_bytes, total_pages = 4, 6, 4, 40, 10
+    full_page_bytes = page_tokens * row_bytes  # 160B
+    shard_bytes = compute_shard_bytes(full_page_bytes, num_shards)  # 48B
+    num_pages = 3
+
+    pool, dst_layers = _make_pool(
+        "mla",
+        num_layers,
+        total_pages,
+        page_tokens,
+        row_bytes,
+        rank_replicated=True,
+        sharding_mode="tp_sharded",
+    )
+
+    # Ground-truth full pages and their 4 sharded host representations.
+    truth_pages = [
+        torch.randint(0, 256, (num_layers, full_page_bytes), dtype=torch.uint8)
+        for _ in range(num_pages)
+    ]
+    shard_host_pages: list[list[torch.Tensor]] = [[] for _ in range(num_shards)]
+    for p in range(num_pages):
+        for s in range(num_shards):
+            buf = torch.zeros((num_layers, shard_bytes), dtype=torch.uint8, pin_memory=True)
+            begin = s * shard_bytes
+            end = min(full_page_bytes, begin + shard_bytes)
+            if end > begin:
+                buf[:, : end - begin].copy_(truth_pages[p][:, begin:end])
+            shard_host_pages[s].append(buf.reshape(-1))
+
+    # Pre-pack each layer's gathered [num_shards, num_pages * shard_bytes] payload for mock NCCL.
+    layer_gathered = []
+    for layer in range(num_layers):
+        per_shard = []
+        for s in range(num_shards):
+            chunks = [
+                shard_host_pages[s][p][layer * shard_bytes : (layer + 1) * shard_bytes]
+                for p in range(num_pages)
+            ]
+            per_shard.append(torch.cat(chunks))
+        layer_gathered.append(torch.stack(per_shard, dim=0).to(device))
+
+    call_layer = [0]
+
+    def fake_all_gather(output_tensor, input_tensor, group=None):
+        assert output_tensor.is_contiguous()
+        assert input_tensor.is_contiguous()
+        cur = call_layer[0]
+        call_layer[0] += 1
+        # Verify rank 0's received slice matches what the sender wrote to the GPU ring.
+        assert torch.equal(input_tensor, layer_gathered[cur][0])
+        output_tensor.copy_(layer_gathered[cur].reshape(-1))
+
+    src = _make_source_pages(
+        "local",
+        [shard_host_pages[0]],
+        [[(0, layer * shard_bytes, shard_bytes)] for layer in range(num_layers)],
+    )
+    dst_pages = [7, 1, 4]
+    dst_tokens = torch.tensor(
+        [p * page_tokens + t for p in dst_pages for t in range(page_tokens)],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    sim_runtime = _SimulatedGatherRuntime()
+    fake_group = object()
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_all_gather),
+        PrefixReceiver(
+            [pool],
+            receiver_endpoint="sharded-recv",
+            local_runtime=sim_runtime,
+            tp_group=fake_group,
+            ring_config=PrefixRingConfig(
+                ring_bytes=32 * 1024,
+                ring_slots=2,
+                max_sources=2,
+                max_pages=8,
+            ),
+        ) as receiver,
+    ):
+        assert receiver.num_shards == num_shards
+        handle = receiver.start_load([src], {"mla": dst_tokens})
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        torch.cuda.synchronize()
+
+        for pos, dst_page in enumerate(dst_pages):
+            for layer in range(num_layers):
+                expected = truth_pages[pos][layer].to(device)
+                got = dst_layers[layer][
+                    dst_page * page_tokens : (dst_page + 1) * page_tokens
+                ].reshape(-1)
+                assert torch.equal(got, expected)
+
+        # Mid-layer early finish_load must cancel cleanly without deadlocking or quarantining.
+        call_layer[0] = 0
+        handle2 = receiver.start_load([src], {"mla": dst_tokens})
+        receiver.wait_layer(handle2, 1)
+        receiver.finish_load(handle2)
+        assert not receiver.quarantined
+
+
+def test_prefix_receiver_custom_rate_policy_callback():
+    """Verify on_first_layer_begin/end passes first_layer_ms to RatePolicy and updates rate."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 6, 4, 32
+    page_bytes = page_tokens * row_bytes
+    pool, _ = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    host_page = torch.randint(
+        0, 256, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True
+    )
+    src = _make_source_pages(
+        "local",
+        [[host_page]],
+        [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)],
+    )
+    dst_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
+
+    observed: dict[str, Any] = {}
+
+    class _RecordingRatePolicy:
+        def initial_bytes_per_sec(self) -> int:
+            return 5_000_000_000
+
+        def compute_prefix_rates(
+            self,
+            batch_meta: ForwardBatchMeta,
+            remaining_bytes_per_source: list[list[int]],
+            first_layer_ms: float,
+            startup_wait_ms: float,
+            ring_slots: int,
+            restore_ms: float,
+        ) -> list[int] | None:
+            observed["batch_meta"] = batch_meta
+            observed["remaining"] = remaining_bytes_per_source
+            observed["first_layer_ms"] = first_layer_ms
+            observed["ring_slots"] = ring_slots
+            return [2_500_000_000]
+
+        def compute_pd_rate(
+            self,
+            ready_ms: list[float],
+            transfer_bytes: list[int],
+            deadline_ms: float,
+            max_bytes_per_sec: int,
+        ) -> int:
+            return max_bytes_per_sec
+
+    sim = _SimulatedGatherRuntime(layer_delay_s=0.005)
+    with PrefixReceiver(
+        [pool],
+        receiver_endpoint="rate-recv",
+        local_runtime=sim,
+        rate_policy=_RecordingRatePolicy(),
+        ring_config=PrefixRingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2),
+    ) as receiver:
+        meta = ForwardBatchMeta(prefix_tokens=(64,), extend_tokens=(16,), total_tokens=80)
+        handle = receiver.start_load([src], {"kv": dst_tokens}, batch_meta=meta)
+        receiver.wait_layer(handle, 0)
+        receiver.on_first_layer_begin(handle, meta)
+        time.sleep(0.002)
+        receiver.on_first_layer_end(handle)
+        for layer in range(1, num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+
+    assert observed["batch_meta"] == meta
+    assert observed["first_layer_ms"] >= 1.0
+    assert observed["ring_slots"] == 2
+    assert sim.rate_updates == [(1, 2_500_000_000)]
+
+
+def test_prefix_receiver_abort_drained_vs_quarantine_and_page_validation():
+    _C = pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 4, 4, 32
+    page_bytes = page_tokens * row_bytes
+    pool, layers = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    host_page = torch.randint(
+        0, 256, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True
+    )
+    src = _make_source_pages(
+        "local",
+        [[host_page]],
+        [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)],
+    )
+    dst_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
+    small_ring = PrefixRingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2, max_pages=8)
+
+    # 1) Final-layer abort: drained TRANSFER_FAILED must NOT quarantine.
+    sim = _SimulatedGatherRuntime(abort_at_layer=num_layers - 1)
+    with PrefixReceiver(
+        [pool], receiver_endpoint="recv", local_runtime=sim, ring_config=small_ring
+    ) as receiver:
+        handle = receiver.start_load([src], {"kv": dst_tokens})
+        with pytest.raises(RuntimeError, match="aborted"):
+            for layer in range(num_layers):
+                receiver.wait_layer(handle, layer)
+        with pytest.raises(RuntimeError, match="aborted"):
+            receiver.finish_load(handle)
+        assert not receiver.quarantined
+
+        # Incomplete destination page coverage rejected before kernel launch.
+        two_page_tokens = torch.arange(2 * page_tokens, dtype=torch.int64, device=device)
+        sim.abort_at_layer = None
+        bad_handle = receiver.start_load([src], {"kv": two_page_tokens})
+        with pytest.raises(ValueError, match="missing 1 destination page"):
+            receiver.finish_load(bad_handle)
+        assert not receiver.quarantined
+
+        # Next valid load succeeds cleanly.
+        handle2 = receiver.start_load([src], {"kv": dst_tokens})
+        for layer in range(num_layers):
+            receiver.wait_layer(handle2, layer)
+        receiver.finish_load(handle2)
+        torch.cuda.synchronize()
+        for layer in range(num_layers):
+            expected = host_page[layer * page_bytes : (layer + 1) * page_bytes].to(device)
+            assert torch.equal(layers[layer][:page_tokens].reshape(-1), expected)
+
+    # 2) Undrained EndSession (TIMEOUT) must quarantine the ring and skip MR unregister on close.
+    unreg_calls: list[int] = []
+    timeout_sim = _SimulatedGatherRuntime(end_session_error_code=_C.ErrorCode.TIMEOUT)
+    receiver = PrefixReceiver(
+        [pool],
+        receiver_endpoint="recv",
+        local_runtime=timeout_sim,
+        ring_config=small_ring,
+        unregister_gpu_memory=lambda ptr: unreg_calls.append(ptr),
+        unregister_host_memory=lambda ptr: unreg_calls.append(ptr),
+    )
+    handle = receiver.start_load([src], {"kv": dst_tokens})
+    with pytest.raises(RuntimeError, match="quarantined"):
+        receiver.finish_load(handle)
+    assert receiver.quarantined
+    with pytest.raises(RuntimeError, match="quarantined"):
+        receiver.start_load([src], {"kv": dst_tokens})
+    with pytest.raises(RuntimeError, match="undrained"):
+        receiver.close()
+    assert unreg_calls == []
+
+
+def test_rivus_transport_facade_and_strided_lazy_packer():
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 4, 4, 32
+    page_bytes = page_tokens * row_bytes
+    pool, layers = _make_pool("kv", num_layers, 8, page_tokens, row_bytes, random_fill=True)
+    dst_pd_pool, dst_pd_layers = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+
+    strided_backing = [
+        torch.zeros((8 * page_tokens, 64), dtype=torch.uint8, device=device)
+        for _ in range(num_layers)
+    ]
+    strided_layers = [t[:, :32] for t in strided_backing]
+    strided_pool = KVPoolSpec(
+        name="strided",
+        buffers=[KVBuffer(strided_layers, {i: i for i in range(num_layers)}, page_tokens)],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+    )
+
+    sim = _SimulatedGatherRuntime(remaining_bytes_per_sec=25_000_000_000)
+    with RivusTransport(
+        [pool, strided_pool],
+        nic="mlx5_0",
+        runtime=sim,
+        start_rpc_server=False,
+        ring_config=PrefixRingConfig(ring_bytes=64 * 1024, ring_slots=2, max_sources=2),
+        packer_max_pages=8,
+    ) as transport:
+        assert transport.available_background_bytes_per_sec() == 25_000_000_000
+
+        with pytest.raises(ValueError, match="tightly packed"):
+            transport.pack_pages("strided", torch.tensor([0], dtype=torch.int64, device=device))
+
+        with transport.create_pd_receive_pool({"kv": 4}) as own_pd_pool:
+            assert own_pd_pool.target_names == ("kv",)
+            assert own_pd_pool.free_pages("kv") == 4
+        with pytest.raises(KeyError, match="unknown pool"):
+            transport.create_pd_receive_pool({"missing": 4})
+
+        with PDReceivePool([dst_pd_pool], capacity_pages={"kv": 8}) as pd_pool:
+            src_ids = torch.tensor([6, 2], dtype=torch.int64, device=device)
+            dst_ids = torch.tensor([3, 7], dtype=torch.int64, device=device)
+            ptrs, sizes = transport.pack_pages("kv", src_ids)
+
+            res = pd_pool.reserve("pd-1", {"kv": 2})
+            dst_addrs = [res.slices["kv"].addr, res.slices["kv"].addr + sizes[0]]
+            transport.send_pd(
+                peer_endpoint="decode-0",
+                src_addrs=ptrs,
+                dst_addrs=dst_addrs,
+                sizes=sizes,
+                request_id="pd-1",
+                rate_bytes_per_sec=UNLIMITED_RATE,
+            )
+            assert len(sim.pd_pushes) == 1
+            assert sim.pd_pushes[0][0] == "decode-0"
+
+            pd_pool.bind_pages("pd-1", {"kv": dst_ids})
+            pd_pool.restore("pd-1").synchronize()
+            pd_pool.release("pd-1")
+
+            for s_id, d_id in zip(src_ids.tolist(), dst_ids.tolist()):
+                for layer in range(num_layers):
+                    assert torch.equal(
+                        dst_pd_layers[layer][d_id * page_tokens : (d_id + 1) * page_tokens],
+                        layers[layer][s_id * page_tokens : (s_id + 1) * page_tokens],
+                    )
+
+        transport.cancel_pd("pd-cancelled")
+        with pytest.raises(RuntimeError, match="cancelled"):
+            transport.send_pd("decode-0", [], [], [], request_id="pd-cancelled")
+
+        sig = transport.create_pd_layer_signal(num_layers)
+        sig.publish(0)
+        sig.wait_layer(0)
+        assert sig.completed_layers() == 1
+
+        host_kv = torch.randint(
+            0, 256, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True
+        )
+        host_strided = torch.randint(
+            0, 256, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True
+        )
+        src = _make_source_pages(
+            "local",
+            [[host_kv], [host_strided]],
+            [
+                [(0, layer * page_bytes, page_bytes), (1, layer * page_bytes, page_bytes)]
+                for layer in range(num_layers)
+            ],
+        )
+        dst_tokens = torch.arange(page_tokens, 2 * page_tokens, dtype=torch.int64, device=device)
+        handle = transport.start_load([src], {"kv": dst_tokens, "strided": dst_tokens})
+        for layer in range(num_layers):
+            transport.wait_layer(handle, layer)
+        transport.finish_load(handle)
+        torch.cuda.synchronize()
+        for layer in range(num_layers):
+            exp_kv = host_kv[layer * page_bytes : (layer + 1) * page_bytes].to(device)
+            exp_st = host_strided[layer * page_bytes : (layer + 1) * page_bytes].to(device)
+            assert torch.equal(layers[layer][page_tokens : 2 * page_tokens].reshape(-1), exp_kv)
+            assert torch.equal(
+                strided_layers[layer][page_tokens : 2 * page_tokens].reshape(-1), exp_st
+            )
