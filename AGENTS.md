@@ -38,3 +38,4 @@ python3 .agents/skills/route.py check
 - **Distributed-safe defaults**: avoid hardcoded colliding ports or unroutable wildcard/loopback addresses by default; isolate per-rank state/keys whenever ranks do not hold identical data.
 - **Review the whole affected surface**: after any structural refactor, re-verify sibling consistency, exception-safety, and lifecycle invariants rather than checking only the new lines.
 - **Concise, high-signal comments**: document public contracts, invariants, ownership, and *why* — never narrate *what* or use decorative section banners.
+- **Concise Conventional Commits**: use `<type>(<scope>): <description>` (imperative, lowercase, ≤50-char description / ≤72-char subject, no trailing period) as a single line by default, and always sign off with `git commit -s` (`Signed-off-by:`); only add a brief body paragraph to explain a non-obvious *why* — never a bullet-point changelog of files or edits.
