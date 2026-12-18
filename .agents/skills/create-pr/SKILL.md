@@ -9,7 +9,7 @@ Write the title and description, then **run the linter before posting**:
 
 ```bash
 python3 .agents/skills/create-pr/lint_pr.py lint \
-    --title "feat(cpp): add bounds check for source addresses" \
+    --title "feat(csrc): add bounds check for source addresses" \
     --body-file /tmp/pr-body.md
 ```
 
@@ -37,7 +37,7 @@ python3 .agents/skills/route.py check
 ```
 
 - **type**: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `perf`, `build`, `ci`, `revert`.
-- **scope**: component touched — e.g. `cpp`, `kernels`, `transport`, `store`, `policy`, `pd`, `examples`, `docs`, `build`. Optional; drop it rather than inventing a vague one.
+- **scope**: component touched — e.g. `csrc`, `transport`, `store`, `rate-policy`, `pd`, `examples`, `docs`, `build`. Optional; drop it rather than inventing a vague one.
 - **description**: ≤ 50 characters, imperative, lowercase start, plain ASCII, no trailing period.
 
 ## 3. Body

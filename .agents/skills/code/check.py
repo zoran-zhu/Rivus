@@ -21,6 +21,10 @@ import route  # noqa: E402
 
 PY_FORBIDDEN_RE = re.compile(r"^\s*(?:from|import)\s+(?:sglang|vllm)\b")
 CPP_FORBIDDEN_RE = re.compile(r'#\s*include\s*[<"](?:sgl_kernel|tvm/ffi)/')
+CPP_CORE_CUDA_TORCH_RE = re.compile(
+    r'#\s*include\s*[<"](?:torch/|ATen/|c10/|cuda(?:_runtime(?:_api)?|_fp16|_bf16)?\.h)'
+)
+CUDA_EXTS = {".cu", ".cuh"}
 CPP_EXTS = {".h", ".hpp", ".c", ".cc", ".cpp", ".cu", ".cuh"}
 
 
@@ -111,9 +115,19 @@ def check_boundaries(paths: list[str]) -> list[route.Finding]:
                             "core python/rivus/ must not import inference engines (move integration to examples/)",
                         )
                     )
-        elif (path.startswith("cpp/") or path.startswith("kernels/")) and (
-            Path(path).suffix in CPP_EXTS
-        ):
+        elif path.startswith("csrc/") and Path(path).suffix in CPP_EXTS:
+            p = Path(path)
+            is_cuda_kernel = p.parent == Path("csrc") and p.suffix in CUDA_EXTS
+            if p.suffix in CUDA_EXTS and not is_cuda_kernel:
+                findings.append(
+                    route.Finding(
+                        "critical",
+                        path,
+                        None,
+                        "code/boundary",
+                        "CUDA sources under csrc/ must live at top-level csrc/*.cu (never inside csrc/include/ or csrc/runtime/)",
+                    )
+                )
             lines = (route.REPO_ROOT / path).read_text(encoding="utf-8").splitlines()
             for lineno, line in enumerate(lines, 1):
                 if CPP_FORBIDDEN_RE.search(line):
@@ -123,7 +137,17 @@ def check_boundaries(paths: list[str]) -> list[route.Finding]:
                             path,
                             lineno,
                             "code/boundary",
-                            "cpp/ and kernels/ must not include sgl_kernel or tvm/ffi headers",
+                            "csrc/ must not include sgl_kernel or tvm/ffi headers",
+                        )
+                    )
+                elif not is_cuda_kernel and CPP_CORE_CUDA_TORCH_RE.search(line):
+                    findings.append(
+                        route.Finding(
+                            "critical",
+                            path,
+                            lineno,
+                            "code/boundary",
+                            "non-CUDA csrc/ must remain pure C++20 (keep PyTorch/CUDA includes in top-level csrc/*.cu)",
                         )
                     )
     return findings

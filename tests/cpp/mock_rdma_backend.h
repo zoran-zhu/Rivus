@@ -70,6 +70,12 @@ public:
         if (ops.empty()) {
             return Expected<BatchHandle>(ErrorCode::kInvalidArgument, "empty ops");
         }
+        for (const auto& op : ops) {
+            if (open_segments_.find(op.target_segment) == open_segments_.end()) {
+                return Expected<BatchHandle>(
+                    ErrorCode::kInvalidArgument, "submit on closed or unknown segment handle");
+            }
+        }
         const bool inject_fail = fail_next_poll_;
         if (fail_next_poll_) fail_next_poll_ = false;
 

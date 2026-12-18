@@ -122,6 +122,10 @@ Expected<TransportRuntime::Rail*> TransportRuntime::GetOrCreateRail(const std::s
     if (gather.chunk_bytes == 0 || gather.chunk_bytes > kMaxChunkBytes) {
         return Status::Error(ErrorCode::kInvalidArgument, "gather chunk_bytes out of valid range");
     }
+    if (rate.rail_bandwidth_bytes_per_sec == 0) {
+        return Status::Error(
+            ErrorCode::kInvalidArgument, "rail_bandwidth_bytes_per_sec must be non-zero");
+    }
 
     auto rail = std::make_unique<Rail>();
     rail->name = name;
@@ -183,13 +187,13 @@ Status TransportRuntime::EnsureGatherResources(Rail& rail) {
         pool_chunks * rail.chunk_bytes + scratch_stride * config_.max_sessions_per_rail;
 
     RailArena arena = AllocArena(total_arena_bytes, rail.numa_node);
-    if (!arena.ptr) {
+    if (!arena) {
         return Status::Error(ErrorCode::kResourceExhausted,
             "failed to allocate gather buffer arena for " + rail.name);
     }
 
-    if (Status reg =
-            backend_->RegisterMemory(arena.ptr, arena.size_bytes, "*", /*remote_accessible=*/false);
+    if (Status reg = backend_->RegisterMemory(
+            arena.data(), arena.size_bytes(), "*", /*remote_accessible=*/false);
         !reg.ok()) {
         return reg;
     }
@@ -200,7 +204,7 @@ Status TransportRuntime::EnsureGatherResources(Rail& rail) {
     rail.scratch_stride_bytes = scratch_stride;
     rail.arena = std::move(arena);
     rail.buffer_pool = std::make_unique<GatherBufferPool>(
-        PoolGeometry{rail.pool_chunks, chunks_per_block, rail.chunk_bytes}, rail.arena.ptr);
+        PoolGeometry{rail.pool_chunks, chunks_per_block, rail.chunk_bytes}, rail.arena.data());
     rail.max_chunks_per_write =
         std::min(std::max<size_t>(1, config_.max_chunks_per_write), rail.pool_chunks);
     rail.chunks_per_worker_task = std::min(std::max<size_t>(1, gather.chunks_per_worker_task),
@@ -244,7 +248,7 @@ void TransportRuntime::StartRail(Rail& rail) {
     rail.runner = std::thread([this, &rail] { RunRail(rail); });
 }
 
-void TransportRuntime::StopRail(Rail& rail) {
+void TransportRuntime::StopRailThreads(Rail& rail) {
     {
         // Lock control_mutex before setting shutdown so RunRail's rail.cv.wait cannot lose the
         // wakeup and deadlock on runner.join().
@@ -261,8 +265,12 @@ void TransportRuntime::StopRail(Rail& rail) {
     for (auto& worker : rail.workers) {
         if (worker->thread.joinable()) worker->thread.join();
     }
+}
+
+void TransportRuntime::ReleaseRailResources(Rail& rail) {
+    if (!rail.gather_ready) return;
     assert(rail.buffer_pool->free_blocks() == rail.buffer_pool->total_blocks());
-    (void)backend_->UnregisterMemory(rail.arena.ptr);
+    (void)backend_->UnregisterMemory(rail.arena.data());
     rail.arena.Reset();
     rail.gather_ready = false;
 }
@@ -319,7 +327,6 @@ void TransportRuntime::AllocateRateShares(Rail& rail, uint64_t now_ns) {
         auto& state = *session.transfer_state;
         const uint64_t requested = session.rate_status.requested_bytes_per_sec;
         state.effective_bytes_per_sec = rail.rate_shares[i].effective_bytes_per_sec;
-        if (requested == 0) state.credit_wait_ns = 0;
         const uint64_t burst_bytes = requested == kUnlimitedRate
             ? rail.chunk_bytes * rail.max_chunks_per_write
             : rail.burst_bytes;

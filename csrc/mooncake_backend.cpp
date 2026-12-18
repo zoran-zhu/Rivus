@@ -1,5 +1,6 @@
 #include "rivus/mooncake_backend.h"
 
+#include <cstdint>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -8,7 +9,6 @@
 #include <vector>
 
 #include "transfer_engine.h"
-#include "transport/rdma_transport/rdma_transport.h"
 
 namespace rivus {
 namespace {
@@ -39,11 +39,22 @@ public:
             return Status::Error(ErrorCode::kTransferFailed,
                 "mooncake registerLocalMemory failed with code " + std::to_string(rc));
         }
+        std::lock_guard<std::mutex> lock(mutex_);
+        mr_remote_flags_[ptr] = remote_accessible;
         return Status::Ok();
     }
 
     Status UnregisterMemory(void* ptr) override {
-        const int rc = engine_->unregisterLocalMemory(ptr, /*update_metadata=*/false);
+        bool update_metadata = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = mr_remote_flags_.find(ptr);
+            if (it != mr_remote_flags_.end()) {
+                update_metadata = it->second;
+                mr_remote_flags_.erase(it);
+            }
+        }
+        const int rc = engine_->unregisterLocalMemory(ptr, update_metadata);
         if (rc != 0) {
             return Status::Error(ErrorCode::kTransferFailed,
                 "mooncake unregisterLocalMemory failed with code " + std::to_string(rc));
@@ -53,7 +64,7 @@ public:
 
     Expected<SegmentHandle> OpenSegment(const std::string& endpoint) override {
         const auto handle = engine_->openSegment(endpoint);
-        if (handle == static_cast<mooncake::SegmentHandle>(ERR_INVALID_ARGUMENT)) {
+        if (static_cast<intptr_t>(handle) < 0) {
             return Status::Error(
                 ErrorCode::kTransferFailed, "mooncake openSegment failed for " + endpoint);
         }
@@ -71,15 +82,7 @@ public:
     void InvalidatePeer(const std::string& endpoint) override {
         // Guard local segment so unmodified upstream Mooncake never evicts LOCAL_SEGMENT_ID.
         if (endpoint == LocalEndpoint()) return;
-        // Upstream TransferEngine has no public invalidatePeer() API yet; evict cached
-        // metadata and tear down broken RDMA endpoints via existing TransferEngine accessors.
-        if (auto* meta = engine_->getMetadata()) {
-            meta->evictSegmentDescCache(endpoint);
-        }
-        auto* rdma = dynamic_cast<mooncake::RdmaTransport*>(engine_->getTransport("rdma"));
-        if (rdma) {
-            (void)rdma->deleteEndpointsForServer(endpoint);
-        }
+        (void)engine_->syncSegmentCache(endpoint);
     }
 
     Expected<BatchHandle> SubmitTransfers(std::span<const TransferOp> ops) override {
@@ -103,7 +106,6 @@ public:
             req.target_id = static_cast<mooncake::SegmentHandle>(op.target_segment);
             req.target_offset = op.remote_addr;
             req.length = op.length_bytes;
-            req.local_device_hint = op.local_device_hint;
             reqs.push_back(req);
         }
         const auto status = engine_->submitTransfer(batch, reqs);
@@ -114,7 +116,7 @@ public:
         }
         const auto handle = static_cast<BatchHandle>(batch);
         {
-            std::lock_guard<std::mutex> lock(batch_mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             batch_sizes_[handle] = ops.size();
         }
         return handle;
@@ -123,7 +125,7 @@ public:
     Expected<TransferPollState> PollBatch(BatchHandle batch) override {
         size_t op_count = 0;
         {
-            std::lock_guard<std::mutex> lock(batch_mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             auto it = batch_sizes_.find(batch);
             if (it == batch_sizes_.end()) {
                 return Status::Error(ErrorCode::kInvalidArgument, "unknown mooncake batch handle");
@@ -160,7 +162,7 @@ public:
             return Status::Error(ErrorCode::kTransferFailed,
                 "mooncake freeBatchID busy/failed: " + status.message());
         }
-        std::lock_guard<std::mutex> lock(batch_mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         batch_sizes_.erase(batch);
         return Status::Ok();
     }
@@ -199,8 +201,9 @@ public:
 
 private:
     std::shared_ptr<mooncake::TransferEngine> engine_;
-    std::mutex batch_mutex_;
+    std::mutex mutex_;
     std::unordered_map<BatchHandle, size_t> batch_sizes_;
+    std::unordered_map<void*, bool> mr_remote_flags_;
 };
 
 }  // namespace

@@ -9,24 +9,21 @@ import torch
 
 from rivus.kernels import load_kernels
 from rivus.kv_spec import (
-    SHARD_ALIGNMENT_BYTES,
     KVPoolSpec,
     RegisterFn,
     UnregisterFn,
     compute_shard_bytes,
+    validate_packed_buffer,
 )
 
 
-@dataclass
-class _KVPoolStaging:
-    device: torch.device
-    shard_index: int
-    buf_ptrs: list[torch.Tensor]  # [num_buffers], each int64 CUDA [num_phys_layers]
-    full_page_bytes: list[int]
-    buf_staging: list[torch.Tensor]  # each uint8 CUDA [max_pages, num_phys_layers, shard_bytes]
-    unified_staging: torch.Tensor | None  # non-None when len(buffers) > 1
+@dataclass(frozen=True)
+class PackedPageLayout:
+    """Byte layout of one packed page object produced by ``PagePacker``."""
+
     page_object_bytes: int
-    registered_ptr: int
+    # Per logical layer: tuple of (source_offset_bytes, slice_bytes) in buffer order.
+    layer_slices: tuple[tuple[tuple[int, int], ...], ...]
 
 
 class PagePacker:
@@ -76,80 +73,8 @@ class PagePacker:
         self._closed = False
         self._staging: dict[str, _KVPoolStaging] = {}
 
-    def _allocate_pool_staging(self, pool: KVPoolSpec) -> _KVPoolStaging:
-        is_sharded, num_shards = pool.resolve_sharding(self._tp_size)
-        shard_index = self._tp_rank if is_sharded else 0
-
-        buf_ptrs: list[torch.Tensor] = []
-        full_page_bytes_list: list[int] = []
-        buf_staging: list[torch.Tensor] = []
-        page_object_bytes = 0
-
-        for idx, buf in enumerate(pool.buffers):
-            if not buf.is_packed_contiguous:
-                raise ValueError(
-                    f"pool {pool.name!r} buffer {idx} must be tightly packed "
-                    f"(row_stride_bytes == row_bytes) for PagePacker"
-                )
-            full_bytes = buf.full_page_bytes
-            if full_bytes % SHARD_ALIGNMENT_BYTES != 0:
-                raise ValueError(
-                    f"pool {pool.name!r} buffer {idx} full_page_bytes ({full_bytes}) "
-                    f"must be a multiple of {SHARD_ALIGNMENT_BYTES}"
-                )
-            shard_bytes = compute_shard_bytes(full_bytes, num_shards)
-            ptrs = torch.tensor(
-                [t.data_ptr() for t in buf.layer_tensors],
-                dtype=torch.int64,
-                device=pool.device,
-            )
-            staging = torch.empty(
-                (self._max_pages, buf.num_physical_layers, shard_bytes),
-                dtype=torch.uint8,
-                device=pool.device,
-            )
-            buf_ptrs.append(ptrs)
-            full_page_bytes_list.append(full_bytes)
-            buf_staging.append(staging)
-            page_object_bytes += buf.num_physical_layers * shard_bytes
-
-        if len(pool.buffers) == 1:
-            unified_staging = None
-            export_tensor = buf_staging[0]
-        else:
-            unified_staging = torch.empty(
-                (self._max_pages, page_object_bytes),
-                dtype=torch.uint8,
-                device=pool.device,
-            )
-            export_tensor = unified_staging
-
-        registered_ptr = export_tensor.data_ptr()
-        if self._register_memory is not None:
-            self._register_memory(registered_ptr, export_tensor.numel())
-
-        return _KVPoolStaging(
-            device=pool.device,
-            shard_index=shard_index,
-            buf_ptrs=buf_ptrs,
-            full_page_bytes=full_page_bytes_list,
-            buf_staging=buf_staging,
-            unified_staging=unified_staging,
-            page_object_bytes=page_object_bytes,
-            registered_ptr=registered_ptr,
-        )
-
-    def _get_or_allocate_staging(self, pool_name: str) -> _KVPoolStaging:
-        """Requires ``self._lock``."""
-        state = self._staging.get(pool_name)
-        if state is None:
-            state = self._allocate_pool_staging(self._pool_specs[pool_name])
-            self._staging[pool_name] = state
-        return state
-
-    def max_pages(self, pool_name: str) -> int:
-        if pool_name not in self._pool_specs:
-            raise KeyError(f"unknown pool {pool_name!r}")
+    @property
+    def max_pages(self) -> int:
         return self._max_pages
 
     def page_object_bytes(self, pool_name: str) -> int:
@@ -157,11 +82,7 @@ class PagePacker:
         pool = self._pool_specs.get(pool_name)
         if pool is None:
             raise KeyError(f"unknown pool {pool_name!r}")
-        _, num_shards = pool.resolve_sharding(self._tp_size)
-        return sum(
-            buf.num_physical_layers * compute_shard_bytes(buf.full_page_bytes, num_shards)
-            for buf in pool.buffers
-        )
+        return compute_packed_page_layout(pool, self._tp_size).page_object_bytes
 
     def pack_pages(
         self,
@@ -189,14 +110,16 @@ class PagePacker:
 
             state = self._get_or_allocate_staging(pool_name)
             kernels = load_kernels()
+            caller_stream = torch.cuda.current_stream(self._device)
             with torch.cuda.stream(self._stream):
                 if ready_event is not None:
                     self._stream.wait_event(ready_event)
+                else:
+                    self._stream.wait_stream(caller_stream)
                 page_ids = (
                     src_page_ids
-                    if src_page_ids.device == state.device and src_page_ids.is_contiguous()
-                    else src_page_ids.to(device=state.device, dtype=torch.int64, non_blocking=True)
-                    .contiguous()
+                    if src_page_ids.device == self._device and src_page_ids.is_contiguous()
+                    else src_page_ids.to(device=self._device, non_blocking=True).contiguous()
                 )
                 for ptrs, full_bytes, staging in zip(
                     state.buf_ptrs, state.full_page_bytes, state.buf_staging
@@ -230,15 +153,18 @@ class PagePacker:
 
     def close(self) -> None:
         """Drain pack stream and unregister all allocated GPU staging memory regions."""
+        first_error: Exception | None = None
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             allocated = list(self._staging.values())
             self._staging.clear()
-            self._stream.synchronize()
+            try:
+                self._stream.synchronize()
+            except Exception as exc:
+                first_error = exc
 
-        first_error: Exception | None = None
         if self._unregister_memory is not None:
             for state in allocated:
                 try:
@@ -254,3 +180,101 @@ class PagePacker:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+    def _get_or_allocate_staging(self, pool_name: str) -> _KVPoolStaging:
+        """Requires ``self._lock``."""
+        state = self._staging.get(pool_name)
+        if state is None:
+            state = self._allocate_pool_staging(self._pool_specs[pool_name])
+            self._staging[pool_name] = state
+        return state
+
+    def _allocate_pool_staging(self, pool: KVPoolSpec) -> _KVPoolStaging:
+        is_sharded, num_shards = pool.resolve_sharding(self._tp_size)
+        shard_index = self._tp_rank if is_sharded else 0
+
+        buf_ptrs: list[torch.Tensor] = []
+        full_page_bytes_list: list[int] = []
+        buf_staging: list[torch.Tensor] = []
+        page_object_bytes = 0
+
+        for idx, buf in enumerate(pool.buffers):
+            validate_packed_buffer(pool.name, idx, buf, "PagePacker")
+            full_bytes = buf.full_page_bytes
+            shard_bytes = compute_shard_bytes(full_bytes, num_shards)
+            ptrs = torch.tensor(
+                [t.data_ptr() for t in buf.layer_tensors],
+                dtype=torch.int64,
+                device=self._device,
+            )
+            staging = torch.empty(
+                (self._max_pages, buf.num_physical_layers, shard_bytes),
+                dtype=torch.uint8,
+                device=self._device,
+            )
+            buf_ptrs.append(ptrs)
+            full_page_bytes_list.append(full_bytes)
+            buf_staging.append(staging)
+            page_object_bytes += buf.num_physical_layers * shard_bytes
+
+        if len(pool.buffers) == 1:
+            unified_staging = None
+            export_tensor = buf_staging[0]
+        else:
+            unified_staging = torch.empty(
+                (self._max_pages, page_object_bytes),
+                dtype=torch.uint8,
+                device=self._device,
+            )
+            export_tensor = unified_staging
+
+        registered_ptr = export_tensor.data_ptr()
+        if self._register_memory is not None:
+            self._register_memory(registered_ptr, export_tensor.numel())
+
+        return _KVPoolStaging(
+            shard_index=shard_index,
+            buf_ptrs=buf_ptrs,
+            full_page_bytes=full_page_bytes_list,
+            buf_staging=buf_staging,
+            unified_staging=unified_staging,
+            page_object_bytes=page_object_bytes,
+            registered_ptr=registered_ptr,
+        )
+
+
+def compute_packed_page_layout(pool: KVPoolSpec, tp_size: int) -> PackedPageLayout:
+    """Compute per-layer byte offsets inside one packed page object (matches ``PagePacker``)."""
+    _, num_shards = pool.resolve_sharding(tp_size)
+
+    buf_offsets: list[int] = []
+    buf_shard_bytes: list[int] = []
+    offset = 0
+    for buf in pool.buffers:
+        sb = compute_shard_bytes(buf.full_page_bytes, num_shards)
+        buf_offsets.append(offset)
+        buf_shard_bytes.append(sb)
+        offset += buf.num_physical_layers * sb
+
+    layer_slices: list[tuple[tuple[int, int], ...]] = []
+    for layer in range(pool.num_layers):
+        slices = []
+        for b_idx, buf in enumerate(pool.buffers):
+            phys = buf.layer_mapping.get(layer)
+            if phys is not None:
+                sb = buf_shard_bytes[b_idx]
+                slices.append((buf_offsets[b_idx] + phys * sb, sb))
+        layer_slices.append(tuple(slices))
+
+    return PackedPageLayout(page_object_bytes=offset, layer_slices=tuple(layer_slices))
+
+
+@dataclass
+class _KVPoolStaging:
+    shard_index: int
+    buf_ptrs: list[torch.Tensor]  # [num_buffers], each int64 CUDA [num_phys_layers]
+    full_page_bytes: list[int]
+    buf_staging: list[torch.Tensor]  # each uint8 CUDA [max_pages, num_phys_layers, shard_bytes]
+    unified_staging: torch.Tensor | None  # non-None when len(buffers) > 1
+    page_object_bytes: int
+    registered_ptr: int

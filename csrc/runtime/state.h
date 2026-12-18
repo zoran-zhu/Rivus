@@ -30,7 +30,6 @@ public:
     explicit FlightQueue(size_t capacity) : slots_(std::max<size_t>(1, capacity)) {}
 
     bool empty() const noexcept { return size_ == 0; }
-    bool full() const noexcept { return size_ == slots_.size(); }
     T& front() { return slots_[head_]; }
 
     void push_back(const T& value) {
@@ -70,45 +69,51 @@ inline void RelaxCpu() {
 // Move-only RAII wrapper for NUMA-local RDMA-registered host memory of one rail (gather buffer
 // pool + per-session control scratch), sized by HardwareProfile to stay resident in the local
 // NUMA LLC.
-struct RailArena {
-    void* ptr = nullptr;
-    size_t size_bytes = 0;
-    void (*numa_free)(void*, size_t) = nullptr;
-
+class RailArena {
+public:
     RailArena() = default;
-    RailArena(void* p, size_t s, void (*free_fn)(void*, size_t)) noexcept
-        : ptr(p), size_bytes(s), numa_free(free_fn) {}
+    RailArena(void* ptr, size_t size_bytes, void (*free_fn)(void*, size_t)) noexcept
+        : ptr_(ptr), size_bytes_(size_bytes), numa_free_(free_fn) {}
     ~RailArena() { Reset(); }
 
     RailArena(const RailArena&) = delete;
     RailArena& operator=(const RailArena&) = delete;
 
     RailArena(RailArena&& other) noexcept
-        : ptr(std::exchange(other.ptr, nullptr)),
-          size_bytes(std::exchange(other.size_bytes, 0)),
-          numa_free(std::exchange(other.numa_free, nullptr)) {}
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          size_bytes_(std::exchange(other.size_bytes_, 0)),
+          numa_free_(std::exchange(other.numa_free_, nullptr)) {}
 
     RailArena& operator=(RailArena&& other) noexcept {
         if (this != &other) {
             Reset();
-            ptr = std::exchange(other.ptr, nullptr);
-            size_bytes = std::exchange(other.size_bytes, 0);
-            numa_free = std::exchange(other.numa_free, nullptr);
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            size_bytes_ = std::exchange(other.size_bytes_, 0);
+            numa_free_ = std::exchange(other.numa_free_, nullptr);
         }
         return *this;
     }
 
+    void* data() const noexcept { return ptr_; }
+    size_t size_bytes() const noexcept { return size_bytes_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
     void Reset() noexcept {
-        if (!ptr) return;
-        if (numa_free) {
-            numa_free(ptr, size_bytes);
+        if (!ptr_) return;
+        if (numa_free_) {
+            numa_free_(ptr_, size_bytes_);
         } else {
-            std::free(ptr);
+            std::free(ptr_);
         }
-        ptr = nullptr;
-        size_bytes = 0;
-        numa_free = nullptr;
+        ptr_ = nullptr;
+        size_bytes_ = 0;
+        numa_free_ = nullptr;
     }
+
+private:
+    void* ptr_ = nullptr;
+    size_t size_bytes_ = 0;
+    void (*numa_free_)(void*, size_t) = nullptr;
 };
 
 struct TransportRuntime::GatherWorker {

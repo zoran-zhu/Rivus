@@ -32,6 +32,7 @@ public:
     Status Start();
     void Stop();
 
+    const std::string& bind_host() const noexcept { return bind_host_; }
     uint16_t bound_port() const noexcept { return bound_port_; }
     std::string address() const;
     size_t active_clients() const;
@@ -39,6 +40,7 @@ public:
 private:
     void AcceptLoop();
     void HandleClient(int client_fd);
+    void ReleaseClient(int client_fd);
     std::vector<uint8_t> DispatchRequest(uint16_t op, const uint8_t* payload, size_t len);
 
     std::shared_ptr<TransportRuntime> runtime_;

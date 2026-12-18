@@ -129,11 +129,6 @@ PYBIND11_MODULE(_C, m) {
         .def_readwrite("layer_layouts", &rivus::GatherLayout::layer_layouts)
         .def_property_readonly("num_layers", &rivus::GatherLayout::num_layers);
 
-    py::class_<rivus::RegisteredRegion>(m, "RegisteredRegion")
-        .def(py::init<>())
-        .def_readwrite("base_addr", &rivus::RegisteredRegion::base_addr)
-        .def_readwrite("size_bytes", &rivus::RegisteredRegion::size_bytes);
-
     py::class_<rivus::SourcePages>(m, "SourcePages")
         .def(py::init<>())
         .def_readwrite("source_rpc_addr", &rivus::SourcePages::source_rpc_addr)
@@ -173,22 +168,6 @@ PYBIND11_MODULE(_C, m) {
         .def_readwrite("priority", &rivus::DirectPushConfig::priority)
         .def_readwrite(
             "requested_bytes_per_sec", &rivus::DirectPushConfig::requested_bytes_per_sec);
-
-    py::class_<rivus::TransferRange>(m, "TransferRange")
-        .def(py::init<>())
-        .def(py::init([](uint64_t src_addr, uint64_t dst_addr, uint64_t size_bytes) {
-            return rivus::TransferRange{src_addr, dst_addr, size_bytes};
-        }),
-            py::arg("src_addr"), py::arg("dst_addr"), py::arg("size_bytes"))
-        .def_readwrite("src_addr", &rivus::TransferRange::src_addr)
-        .def_readwrite("dst_addr", &rivus::TransferRange::dst_addr)
-        .def_readwrite("size_bytes", &rivus::TransferRange::size_bytes);
-
-    py::class_<rivus::DirectPushRequest>(m, "DirectPushRequest")
-        .def(py::init<>())
-        .def_readwrite("config", &rivus::DirectPushRequest::config)
-        .def_readwrite("ranges", &rivus::DirectPushRequest::ranges)
-        .def_readwrite("timeout_ms", &rivus::DirectPushRequest::timeout_ms);
 
     py::class_<rivus::RailCpuPlan>(m, "RailCpuPlan")
         .def(py::init<>())
@@ -278,7 +257,7 @@ PYBIND11_MODULE(_C, m) {
     py::class_<rivus::TransportRuntime, std::shared_ptr<rivus::TransportRuntime>>(
         m, "TransportRuntime")
         .def(py::init<std::shared_ptr<rivus::RdmaBackend>, const rivus::TransportRuntimeConfig&>(),
-            py::arg("backend"), py::arg("config") = rivus::TransportRuntimeConfig{})
+            py::arg("backend").none(false), py::arg("config") = rivus::TransportRuntimeConfig{})
         .def(
             "register_source_region",
             [](rivus::TransportRuntime& self, uint64_t base_addr, uint64_t size_bytes,
@@ -295,7 +274,7 @@ PYBIND11_MODULE(_C, m) {
             },
             py::arg("base_addr"))
         .def("remaining_bandwidth", &rivus::TransportRuntime::RemainingBandwidth,
-            py::arg("rail_hint") = "")
+            py::arg("rail_hint") = "", py::call_guard<py::gil_scoped_release>())
         .def(
             "start_gather_push_session",
             [](rivus::TransportRuntime& self, const rivus::GatherPushRequest& request) {
@@ -362,9 +341,14 @@ PYBIND11_MODULE(_C, m) {
 
     py::class_<rivus::RpcServer>(m, "RpcServer")
         .def(py::init<std::shared_ptr<rivus::TransportRuntime>, std::string, uint16_t>(),
-            py::arg("runtime"), py::arg("bind_host") = "0.0.0.0", py::arg("port") = 0)
-        .def("start", [](rivus::RpcServer& self) { ThrowIfError(self.Start()); })
+            py::arg("runtime").none(false), py::arg("bind_host") = "0.0.0.0", py::arg("port") = 0)
+        .def("start",
+            [](rivus::RpcServer& self) {
+                py::gil_scoped_release release;
+                ThrowIfError(self.Start());
+            })
         .def("stop", &rivus::RpcServer::Stop, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("bind_host", &rivus::RpcServer::bind_host)
         .def_property_readonly("bound_port", &rivus::RpcServer::bound_port)
         .def_property_readonly("address", &rivus::RpcServer::address);
 
@@ -399,5 +383,5 @@ PYBIND11_MODULE(_C, m) {
                 ThrowIfError(self.ResetPeer(peer_endpoint));
             },
             py::arg("peer_endpoint"))
-        .def("close", &rivus::RpcClient::Close);
+        .def("close", &rivus::RpcClient::Close, py::call_guard<py::gil_scoped_release>());
 }

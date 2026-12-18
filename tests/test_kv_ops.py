@@ -1,4 +1,4 @@
-"""Unit tests for Rivus layer-agnostic CUDA KV primitives (kernels/csrc/kv_ops.cu)."""
+"""Unit tests for Rivus layer-agnostic CUDA KV primitives (csrc/kv_ops.cu)."""
 
 from __future__ import annotations
 
@@ -197,7 +197,7 @@ def test_scatter_strided_to_paged_heterogeneous_regions(num_shards: int):
         page_tokens,
         block_quota=16,
         num_shards=num_shards,
-        rank_stride=rank_stride,
+        rank_stride_bytes=rank_stride,
     )
     torch.cuda.synchronize()
 

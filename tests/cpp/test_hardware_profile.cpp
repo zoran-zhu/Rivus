@@ -188,6 +188,29 @@ parameters:
     EXPECT_EQ(pinned->sources.at("RIVUS_RUNNER_CPU_MAP"), SettingSource::kEnvironment);
     EXPECT_EQ(pinned->runtime.affinity.rail_cpu_plans[0].nic, "mlx5_0");
     EXPECT_EQ(pinned->runtime.affinity.rail_cpu_plans[0].runner_cpu, 5);
+
+    // RIVUS_POOL_CHUNKS override must work even when YAML pool_mib is not divisible by chunk_kib,
+    // and llc_percent must cap pool_bytes to the per-rail LLC budget (rounded down to blocks).
+    const std::string cap_yaml = R"(
+version: 1
+hardware:
+  cpu_model: '8558'
+parameters:
+  gather_workers: 4
+  chunk_kib: 1536
+  pool_mib: 16
+  llc_percent: 20
+)";
+    std::map<std::string, std::string> cap_env = {{"RIVUS_POOL_CHUNKS", "20"}};
+    auto cap_lookup = [&](const char* k) -> const char* {
+        auto it = cap_env.find(k);
+        return it == cap_env.end() ? nullptr : it->second.c_str();
+    };
+    auto capped = LoadHardwareProfileFromString(cap_yaml, "cap.yaml", topo, cap_lookup);
+    ASSERT_TRUE(capped.has_value()) << capped.status().message();
+    // 260 MiB * 20% / 4 rails = 13 MiB budget; minus scratch, whole 3 MiB blocks -> 12 MiB.
+    EXPECT_LE(capped->runtime.gather.pool_bytes, 13ULL * 1024 * 1024);
+    EXPECT_EQ(capped->runtime.gather.pool_bytes % (2ULL * 1536 * 1024), 0u);
 }
 
 }  // namespace

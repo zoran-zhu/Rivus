@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Standalone KV Cache data-plane transport engine built on unmodified Mooncake"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "numpy>=1.24",
+]
 
 [project.optional-dependencies]
 dev = [
@@ -19,6 +21,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["python"]
 include = ["rivus*"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "python"]
 
 [tool.ruff]
 line-length = 100

@@ -372,9 +372,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Scatter heterogeneous strided GPU ring pages back into paged KV/indexer/SWA pools",
         py::arg("src_page_ptrs"), py::arg("dst_index_tables"), py::arg("region_meta"),
         py::arg("page_tokens"), py::arg("block_quota") = 32, py::arg("num_shards") = 1,
-        py::arg("rank_stride") = 0);
+        py::arg("rank_stride_bytes") = 0);
 
     m.def("signal_layer_pd_transfer_ready", &rivus::SignalLayerPDTransferReady,
-        "Publish a stream-ordered layer completion counter to pinned mapped host memory",
+        "Publish a 1-based stream-ordered completed-layer count to pinned mapped host memory",
         py::arg("host_progress"), py::arg("layer_id"), py::arg("cuda_stream") = std::nullopt);
 }

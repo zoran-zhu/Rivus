@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import threading
 import time
@@ -22,8 +23,9 @@ from rivus.kv_spec import (
     UnregisterFn,
     align_up,
     compute_shard_bytes,
+    normalize_pool_map,
 )
-from rivus.policy import ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
+from rivus.rate_policy import ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ _QUARANTINED_BUFFERS: list[torch.Tensor] = []
 
 
 @dataclass(frozen=True)
-class PrefixSource:
+class LoadSource:
     """Pairs ``SourcePages`` with optional per-component destination page ordinals."""
 
     pages: Any
@@ -44,8 +46,8 @@ class PrefixSource:
 
 
 @dataclass(frozen=True)
-class PrefixRingConfig:
-    """Sizing and flow-control tuning for ``PrefixReceiver``'s GPU receive ring."""
+class RingConfig:
+    """Sizing and flow-control tuning for ``LoadReceiver``'s GPU receive ring."""
 
     ring_bytes: int = 64 * 1024 * 1024
     ring_slots: int = 4
@@ -63,53 +65,20 @@ class PrefixRingConfig:
             )
         if self.max_sources <= 0 or self.max_pages <= 0 or self.scatter_blocks <= 0:
             raise ValueError("max_sources, max_pages, and scatter_blocks must be positive")
-        if self.transfer_timeout_s <= 0:
+        if not math.isfinite(self.transfer_timeout_s) or self.transfer_timeout_s <= 0:
             raise ValueError(
-                f"transfer_timeout_s must be positive, got {self.transfer_timeout_s}"
+                f"transfer_timeout_s must be finite and positive, got {self.transfer_timeout_s}"
             )
 
 
-@dataclass(frozen=True)
-class _RegionInfo:
-    region_index: int
-    pool_name: str
-    buffer: KVBuffer
-    index_divisor: int
-    shard_page_bytes: int
-
-
-@dataclass
-class _OpenedSession:
-    source_rpc_addr: str
-    session_id: int
-    layer_offsets: list[int]
-    layer_bytes: list[int]
-
-
-def _is_drained_end_session_error(exc: BaseException) -> bool:
-    """True when C++ EndSession drained the session before returning its terminal failure."""
-    code = getattr(exc, "code", None)
-    if code is None:
-        return False
-    try:
-        from rivus import _C
-
-        return code in (
-            _C.ErrorCode.CANCELLED,
-            _C.ErrorCode.TRANSFER_FAILED,
-            _C.ErrorCode.NOT_FOUND,
-        )
-    except ImportError:
-        return False
-
-
-class PrefixLoadHandle:
+class LoadHandle:
     """Opaque handle tracking one in-flight layer-wise prefix load."""
 
     def __init__(
         self,
         *,
         num_layers: int,
+        sharded: bool = False,
         sources: list[Any],
         dst_page_positions: list[dict[int, list[int]] | None],
         dst_token_indices: dict[str, torch.Tensor],
@@ -119,25 +88,30 @@ class PrefixLoadHandle:
         max_num_pages: int,
     ) -> None:
         self._num_layers = num_layers
-        self._sources = sources
-        self._dst_page_positions = dst_page_positions
-        self._dst_token_indices = dst_token_indices
+        self._sources: list[Any] = sources
+        self._dst_page_positions: list[dict[int, list[int]] | None] = dst_page_positions
+        self._dst_token_indices: dict[str, torch.Tensor] = dst_token_indices
         self._batch_meta = batch_meta
-        self._indices_ready_event = indices_ready_event
+        self._indices_ready_event: torch.cuda.Event | None = indices_ready_event
         self._num_pages_by_pool = num_pages_by_pool
         self._max_num_pages = max_num_pages
 
         self._layer_ready = [threading.Event() for _ in range(num_layers)]
         self._layer_events: list[torch.cuda.Event | None] = [None] * num_layers
-        self._layer_arrived = [threading.Event() for _ in range(num_layers)]
-        self._layer_consumed = [threading.Event() for _ in range(num_layers)]
+        self._layer_consumed: tuple[threading.Event, ...] = (
+            tuple(threading.Event() for _ in range(num_layers)) if sharded else ()
+        )
         self._done = threading.Event()
         self._cancelled = threading.Event()
         self._error: BaseException | None = None
         self._sessions: list[_OpenedSession] = []
         self._slot_tables: list[tuple[torch.Tensor, ...]] = []
-        self._page_table_tensors: tuple[torch.Tensor, ...] = ()
-        self._page_tables_ready: torch.cuda.Event | None = None
+        self._canonical_layer_bytes: list[int] = []
+        self._canonical_slot_bytes = 0
+        self._canonical_indices_gpu: torch.Tensor | None = None
+        self._canonical_index_tables_gpu: torch.Tensor | None = None
+        self._canonical_meta: list[torch.Tensor] = []
+        self._canonical_gather_tables: list[tuple[torch.Tensor, ...]] = []
         self._scatter_blocks = 1
         self._layer_bytes: list[int] = []
         self._ring_slot_bytes = 0
@@ -159,11 +133,34 @@ class PrefixLoadHandle:
         return self._done.is_set()
 
     @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    @property
+    def ok(self) -> bool:
+        return self._done.is_set() and self._error is None and not self._cancelled.is_set()
+
+    @property
     def error(self) -> BaseException | None:
-        return self._error
+        return None if isinstance(self._error, _LoadCancelled) else self._error
+
+    def _release_runtime_refs(self) -> None:
+        """Drop GPU tensor, C++ source, and temporary event references once transfer drains."""
+        self._sources = []
+        self._dst_page_positions = []
+        self._dst_token_indices = {}
+        self._batch_meta = None
+        self._indices_ready_event = None
+        self._sessions = []
+        self._slot_tables = []
+        self._canonical_indices_gpu = None
+        self._canonical_index_tables_gpu = None
+        self._canonical_meta = []
+        self._canonical_gather_tables = []
+        self._layer0_start_event = None
 
 
-class PrefixReceiver:
+class LoadReceiver:
     """Layer-wise prefix receive ring, credit flow control, and GPU scatter worker."""
 
     def __init__(
@@ -177,17 +174,18 @@ class PrefixReceiver:
         rpc_client_factory: Callable[[str], Any] | None = None,
         tp_group: Any = None,
         rate_policy: RatePolicy | None = None,
-        ring_config: PrefixRingConfig | None = None,
+        ring_config: RingConfig | None = None,
         register_gpu_memory: RegisterFn | None = None,
         unregister_gpu_memory: UnregisterFn | None = None,
         register_host_memory: RegisterFn | None = None,
         unregister_host_memory: UnregisterFn | None = None,
     ) -> None:
         if not pools:
-            raise ValueError("PrefixReceiver requires at least one KVPoolSpec")
+            raise ValueError("LoadReceiver requires at least one KVPoolSpec")
 
-        self._cfg = ring_config if ring_config is not None else PrefixRingConfig()
+        self._cfg = ring_config if ring_config is not None else RingConfig()
         self._pools = list(pools)
+        self._pool_names = tuple(p.name for p in self._pools)
         self._receiver_endpoint = receiver_endpoint
         self._rail_hint = rail_hint
         self._local_runtime = local_runtime
@@ -203,7 +201,7 @@ class PrefixReceiver:
         first = pools[0]
         self._device = first.device
         if self._device.type != "cuda":
-            raise ValueError(f"PrefixReceiver requires CUDA tensors, got {self._device}")
+            raise ValueError(f"LoadReceiver requires CUDA tensors, got {self._device}")
         self._num_layers = first.num_layers
         self._page_tokens = first.page_tokens
 
@@ -212,9 +210,9 @@ class PrefixReceiver:
 
         self._prepare_stream = torch.cuda.Stream(device=self._device)
         self._load_stream = torch.cuda.Stream(device=self._device)
-        self._load_queue: queue.Queue[PrefixLoadHandle | None] = queue.Queue()
+        self._load_queue: queue.Queue[LoadHandle | None] = queue.Queue()
         self._queue_lock = threading.Lock()
-        self._active_handle: PrefixLoadHandle | None = None
+        self._active_handle: LoadHandle | None = None
         self._active_lock = threading.Lock()
         self._restore_lock = threading.Lock()
         self._rpc_clients: dict[str, Any] = {}
@@ -222,11 +220,264 @@ class PrefixReceiver:
         self._quarantined = False
         self._closed = False
         self._stopped = False
-        self._ring_registered = False
-        self._flags_registered = False
+        self._registered_mrs: list[tuple[UnregisterFn, int]] = []
 
         self._register_all_mrs()
         self._start_worker()
+
+    @property
+    def num_layers(self) -> int:
+        return self._num_layers
+
+    @property
+    def num_shards(self) -> int:
+        return self._num_shards
+
+    @property
+    def ring_slots(self) -> int:
+        return self._cfg.ring_slots
+
+    @property
+    def ring_base_addr(self) -> int:
+        return self._ring.data_ptr()
+
+    @property
+    def flags_base_addr(self) -> int:
+        return self._flags_base_ptr
+
+    @property
+    def quarantined(self) -> bool:
+        return self._quarantined
+
+    def check_health(self) -> None:
+        if self._closed:
+            raise RuntimeError("LoadReceiver is closed")
+        if self._quarantined:
+            raise RuntimeError("LoadReceiver is quarantined due to undrained source DMA")
+        if not self._worker.is_alive():
+            raise RuntimeError("Rivus prefix load worker thread is not running")
+
+    def start_load(
+        self,
+        sources: Sequence[LoadSource | Any],
+        dst_token_indices: torch.Tensor | dict[str, torch.Tensor],
+        batch_meta: ForwardBatchMeta | None = None,
+    ) -> LoadHandle:
+        """Enqueue a layer-wise prefix load accepting ``SourcePages`` or ``LoadSource``."""
+        self.check_health()
+        if not sources:
+            raise ValueError("sources must not be empty")
+        if len(sources) > self._cfg.max_sources:
+            raise ValueError(
+                f"len(sources) ({len(sources)}) exceeds max_sources ({self._cfg.max_sources})"
+            )
+
+        dst_indices_map = normalize_pool_map(
+            self._pool_names, dst_token_indices, context="dst_token_indices"
+        )
+
+        raw_sources: list[Any] = []
+        dst_positions: list[dict[int, list[int]] | None] = []
+        for src_idx, item in enumerate(sources):
+            src = item.pages if isinstance(item, LoadSource) else item
+            pos = item.dst_page_positions if isinstance(item, LoadSource) else None
+            if src.layout.num_layers != self._num_layers:
+                raise ValueError(
+                    f"source[{src_idx}] num_layers ({src.layout.num_layers}) != "
+                    f"receiver num_layers ({self._num_layers})"
+                )
+            raw_sources.append(src)
+            dst_positions.append(pos)
+
+        num_pages_by_pool: dict[str, int] = {}
+        prepared_indices: dict[str, torch.Tensor] = {}
+        for pool in self._pools:
+            idx_tensor = dst_indices_map[pool.name]
+            if idx_tensor.ndim != 1 or idx_tensor.dtype != torch.int64:
+                raise ValueError(f"dst_token_indices[{pool.name!r}] must be a 1D int64 tensor")
+            if int(idx_tensor.numel()) % self._page_tokens != 0:
+                raise ValueError(
+                    f"dst_token_indices[{pool.name!r}] length ({idx_tensor.numel()}) "
+                    f"must be a multiple of page_tokens ({self._page_tokens})"
+                )
+            n_pages = int(idx_tensor.numel()) // self._page_tokens
+            if n_pages > self._cfg.max_pages:
+                raise ValueError(
+                    f"pool {pool.name!r} num_pages ({n_pages}) exceeds "
+                    f"max_pages ({self._cfg.max_pages})"
+                )
+            num_pages_by_pool[pool.name] = n_pages
+            prepared_indices[pool.name] = (
+                idx_tensor
+                if idx_tensor.device == self._device and idx_tensor.is_contiguous()
+                else idx_tensor.to(device=self._device, non_blocking=True).contiguous()
+            )
+
+        indices_ready = torch.cuda.Event()
+        indices_ready.record(torch.cuda.current_stream(self._device))
+
+        handle = LoadHandle(
+            num_layers=self._num_layers,
+            sharded=(self._num_shards > 1),
+            sources=raw_sources,
+            dst_page_positions=dst_positions,
+            dst_token_indices=prepared_indices,
+            batch_meta=batch_meta,
+            indices_ready_event=indices_ready,
+            num_pages_by_pool=num_pages_by_pool,
+            max_num_pages=max(num_pages_by_pool.values(), default=0),
+        )
+        with self._queue_lock:
+            self.check_health()
+            self._load_queue.put(handle)
+        return handle
+
+    def wait_layer(self, handle: LoadHandle, layer: int) -> None:
+        """Order the current CUDA stream after ``layer`` has been scattered into KV pools."""
+        if not (0 <= layer < handle.num_layers):
+            raise ValueError(f"layer {layer} out of range [0, {handle.num_layers})")
+
+        if self._num_shards == 1:
+            self._wait_event(handle._layer_ready[layer], handle)
+            if handle._error is not None:
+                raise handle._error
+        else:
+            # Submit on the forward thread so NCCL collectives stay ordered with forward.
+            while handle._next_sharded_layer <= layer:
+                cur = handle._next_sharded_layer
+                self._wait_event(handle._layer_ready[cur], handle)
+                if handle._error is not None:
+                    raise handle._error
+                if handle._cancelled.is_set():
+                    raise RuntimeError(f"Rivus load cancelled before layer {cur}")
+
+                with self._restore_lock:
+                    if self._closed:
+                        self.cancel_load(handle)
+                        raise RuntimeError("LoadReceiver closed during wait_layer")
+                    if handle._error is not None:
+                        raise handle._error
+                    if handle._done.is_set() or handle._cancelled.is_set():
+                        raise RuntimeError(f"Rivus load cancelled before layer {cur}")
+                    try:
+                        event = self._restore_layer_on_stream(handle, cur)
+                    except BaseException:
+                        self.cancel_load(handle)
+                        raise
+                    handle._layer_events[cur] = event
+                    handle._layer_consumed[cur].set()
+                    handle._next_sharded_layer = cur + 1
+
+        event = handle._layer_events[layer]
+        if event is not None:
+            torch.cuda.current_stream(self._device).wait_event(event)
+
+    def cancel_load(self, handle: LoadHandle) -> None:
+        """Request early cancellation of an in-flight prefix load."""
+        handle._cancelled.set()
+        for ev in handle._layer_consumed:
+            ev.set()
+
+    def finish_load(self, handle: LoadHandle) -> None:
+        """Wait for all remote sessions and GPU scatter work for ``handle`` to drain."""
+        if self._num_shards > 1 and not handle._done.is_set():
+            if handle._next_sharded_layer < handle.num_layers:
+                self.cancel_load(handle)
+        self._wait_event(handle._done, handle, break_on_done=False)
+        handle._layer_events = [None] * handle._num_layers
+        if handle._error is not None and not isinstance(handle._error, _LoadCancelled):
+            raise handle._error
+
+    def on_first_layer_begin(
+        self, handle: LoadHandle, batch_meta: ForwardBatchMeta | None = None
+    ) -> None:
+        """Optional timing hook used when a compute-aware ``RatePolicy`` is active."""
+        if batch_meta is not None:
+            handle._batch_meta = batch_meta
+        handle._first_layer_begin_ns = time.perf_counter_ns()
+
+    def on_first_layer_end(self, handle: LoadHandle) -> None:
+        """Optional timing hook used when a compute-aware ``RatePolicy`` is active."""
+        handle._first_layer_end_ns = time.perf_counter_ns()
+        handle._first_layer_recorded.set()
+
+    def evict_rpc_client(self, source_rpc_addr: str) -> None:
+        """Close and remove a cached ``RpcClient`` (e.g. after a peer restarts on a new port)."""
+        with self._rpc_lock:
+            client = self._rpc_clients.pop(source_rpc_addr, None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception as exc:
+                logger.warning(
+                    "Rivus: close evicted RpcClient(%s) failed: %s", source_rpc_addr, exc
+                )
+
+    def close(self) -> None:
+        """Stop worker, drain CUDA streams, close RPC clients, and unregister MRs."""
+        drained_handles: list[LoadHandle] = []
+        with self._restore_lock, self._queue_lock:
+            if self._closed:
+                return
+            self._closed = True
+            while True:
+                try:
+                    item = self._load_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    drained_handles.append(item)
+            self._load_queue.put(None)
+
+        for queued in drained_handles:
+            self._abort_queued_handle(queued)
+
+        with self._active_lock:
+            active = self._active_handle
+        if active is not None:
+            self.cancel_load(active)
+        self._worker.join()
+
+        first_error: Exception | None = None
+
+        def _run(step: Callable[[], Any]) -> None:
+            nonlocal first_error
+            try:
+                step()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+
+        _run(self._prepare_stream.synchronize)
+        _run(self._load_stream.synchronize)
+
+        with self._rpc_lock:
+            clients = list(self._rpc_clients.values())
+            self._rpc_clients.clear()
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+        if self._quarantined:
+            _QUARANTINED_BUFFERS.append(self._ring)
+            _QUARANTINED_BUFFERS.append(self._flags_backing)
+            raise RuntimeError("LoadReceiver closed while source DMA remained undrained")
+
+        mr_error = self._unregister_all_mrs()
+        if first_error is None and mr_error is not None:
+            first_error = mr_error
+        if not self._stopped and first_error is None:
+            first_error = RuntimeError("Rivus prefix load worker stopped before draining its queue")
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> LoadReceiver:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _init_regions(self, pools: list[KVPoolSpec], tp_group: Any) -> None:
         tp_size = 1 if tp_group is None else int(torch.distributed.get_world_size(group=tp_group))
@@ -251,7 +502,7 @@ class PrefixReceiver:
 
         if len(resolved_shards) != 1:
             raise ValueError(
-                "all pools in a PrefixReceiver must resolve to the same num_shards; "
+                "all pools in a LoadReceiver must resolve to the same num_shards; "
                 f"got {sorted(resolved_shards)}"
             )
         self._num_shards = next(iter(resolved_shards))
@@ -306,8 +557,6 @@ class PrefixReceiver:
         self._slot_capacity_bytes = (
             (self._cfg.ring_bytes // ring_slots) // SHARD_ALIGNMENT_BYTES
         ) * SHARD_ALIGNMENT_BYTES
-        if self._slot_capacity_bytes == 0:
-            raise ValueError("ring_bytes per slot is zero after 16-byte alignment")
         self._ring = torch.empty(
             self._slot_capacity_bytes * ring_slots,
             dtype=torch.uint8,
@@ -322,6 +571,7 @@ class PrefixReceiver:
             if self._num_shards > 1
             else None
         )
+        self._canonical_slot_buf: torch.Tensor | None = None
 
         # Pinned host flags: [max_sources, num_layers + ring_slots] + 64B warmup slot.
         self._flag_stride = self._num_layers + ring_slots
@@ -356,13 +606,15 @@ class PrefixReceiver:
     def _register_all_mrs(self) -> None:
         try:
             if self._register_gpu_memory is not None:
-                self._register_gpu_memory(self._ring.data_ptr(), self._ring.numel())
-                self._ring_registered = True
+                ptr = self._ring.data_ptr()
+                self._register_gpu_memory(ptr, self._ring.numel())
+                if self._unregister_gpu_memory is not None:
+                    self._registered_mrs.append((self._unregister_gpu_memory, ptr))
             if self._register_host_memory is not None:
-                self._register_host_memory(
-                    self._flags_base_ptr, self._flags_backing.numel() * 8
-                )
-                self._flags_registered = True
+                ptr = self._flags_base_ptr
+                self._register_host_memory(ptr, self._flags_backing.numel() * 8)
+                if self._unregister_host_memory is not None:
+                    self._registered_mrs.append((self._unregister_host_memory, ptr))
         except Exception:
             self._unregister_all_mrs()
             raise
@@ -378,190 +630,20 @@ class PrefixReceiver:
         self._worker.start()
         while not self._worker_ready.wait(0.05):
             if not self._worker.is_alive():
-                err = self._worker_error
-                self._unregister_all_mrs()
-                raise RuntimeError("Rivus prefix load worker failed during startup") from err
-
-    @property
-    def num_layers(self) -> int:
-        return self._num_layers
-
-    @property
-    def num_shards(self) -> int:
-        return self._num_shards
-
-    @property
-    def ring_slots(self) -> int:
-        return self._cfg.ring_slots
-
-    @property
-    def ring_base_addr(self) -> int:
-        return self._ring.data_ptr()
-
-    @property
-    def flags_base_addr(self) -> int:
-        return self._flags_base_ptr
-
-    @property
-    def quarantined(self) -> bool:
-        return self._quarantined
-
-    def check_health(self) -> None:
-        if self._closed:
-            raise RuntimeError("PrefixReceiver is closed")
-        if self._quarantined:
-            raise RuntimeError("PrefixReceiver is quarantined due to undrained source DMA")
-        if not self._worker.is_alive():
-            raise RuntimeError("Rivus prefix load worker thread is not running")
+                break
+        if self._worker_error is not None or not self._worker.is_alive():
+            err = self._worker_error
+            self._unregister_all_mrs()
+            raise RuntimeError("Rivus prefix load worker failed during startup") from err
 
     def _wait_event(
-        self, event: threading.Event, handle: PrefixLoadHandle, *, break_on_done: bool = True
+        self, event: threading.Event, handle: LoadHandle, *, break_on_done: bool = True
     ) -> None:
         while not event.wait(0.05):
             if break_on_done and handle._done.is_set():
                 return
             if not self._worker.is_alive():
                 raise RuntimeError("Rivus prefix load worker stopped unexpectedly")
-
-    def start_load(
-        self,
-        sources: Sequence[Any],
-        dst_token_indices: dict[str, torch.Tensor],
-        batch_meta: ForwardBatchMeta | None = None,
-    ) -> PrefixLoadHandle:
-        """Enqueue a layer-wise prefix load accepting ``SourcePages`` or ``PrefixSource``."""
-        self.check_health()
-        if not sources:
-            raise ValueError("sources must not be empty")
-        if len(sources) > self._cfg.max_sources:
-            raise ValueError(
-                f"len(sources) ({len(sources)}) exceeds max_sources ({self._cfg.max_sources})"
-            )
-
-        raw_sources: list[Any] = []
-        dst_positions: list[dict[int, list[int]] | None] = []
-        for src_idx, item in enumerate(sources):
-            src = item.pages if isinstance(item, PrefixSource) else item
-            pos = item.dst_page_positions if isinstance(item, PrefixSource) else None
-            if src.layout.num_layers != self._num_layers:
-                raise ValueError(
-                    f"source[{src_idx}] num_layers ({src.layout.num_layers}) != "
-                    f"receiver num_layers ({self._num_layers})"
-                )
-            raw_sources.append(src)
-            dst_positions.append(pos)
-
-        num_pages_by_pool: dict[str, int] = {}
-        prepared_indices: dict[str, torch.Tensor] = {}
-        for pool in self._pools:
-            if pool.name not in dst_token_indices:
-                raise KeyError(f"missing dst_token_indices for pool {pool.name!r}")
-            idx_tensor = dst_token_indices[pool.name]
-            if idx_tensor.ndim != 1 or idx_tensor.dtype != torch.int64:
-                raise ValueError(f"dst_token_indices[{pool.name!r}] must be a 1D int64 tensor")
-            if int(idx_tensor.numel()) % self._page_tokens != 0:
-                raise ValueError(
-                    f"dst_token_indices[{pool.name!r}] length ({idx_tensor.numel()}) "
-                    f"must be a multiple of page_tokens ({self._page_tokens})"
-                )
-            n_pages = int(idx_tensor.numel()) // self._page_tokens
-            if n_pages > self._cfg.max_pages:
-                raise ValueError(
-                    f"pool {pool.name!r} num_pages ({n_pages}) exceeds "
-                    f"max_pages ({self._cfg.max_pages})"
-                )
-            num_pages_by_pool[pool.name] = n_pages
-            prepared_indices[pool.name] = (
-                idx_tensor
-                if idx_tensor.device == self._device and idx_tensor.is_contiguous()
-                else idx_tensor.to(device=self._device, dtype=torch.int64, non_blocking=True)
-                .contiguous()
-            )
-
-        indices_ready = torch.cuda.Event()
-        indices_ready.record(torch.cuda.current_stream(self._device))
-
-        handle = PrefixLoadHandle(
-            num_layers=self._num_layers,
-            sources=raw_sources,
-            dst_page_positions=dst_positions,
-            dst_token_indices=prepared_indices,
-            batch_meta=batch_meta,
-            indices_ready_event=indices_ready,
-            num_pages_by_pool=num_pages_by_pool,
-            max_num_pages=max(num_pages_by_pool.values(), default=0),
-        )
-        with self._queue_lock:
-            self.check_health()
-            self._load_queue.put(handle)
-        return handle
-
-    def wait_layer(self, handle: PrefixLoadHandle, layer: int) -> None:
-        """Order the current CUDA stream after ``layer`` has been scattered into KV pools."""
-        if not (0 <= layer < handle.num_layers):
-            raise ValueError(f"layer {layer} out of range [0, {handle.num_layers})")
-
-        if self._num_shards == 1:
-            self._wait_event(handle._layer_ready[layer], handle)
-            if handle._error is not None:
-                raise handle._error
-            event = handle._layer_events[layer]
-            if event is not None:
-                torch.cuda.current_stream(self._device).wait_event(event)
-            return
-
-        # Submit on the forward thread so NCCL collectives stay ordered with forward.
-        while handle._next_sharded_layer <= layer:
-            cur = handle._next_sharded_layer
-            self._wait_event(handle._layer_arrived[cur], handle)
-            if handle._error is not None:
-                raise handle._error
-            if handle._cancelled.is_set():
-                raise RuntimeError(f"Rivus load cancelled before layer {cur}")
-
-            with self._restore_lock:
-                if self._closed:
-                    self.cancel_load(handle)
-                    raise RuntimeError("PrefixReceiver closed during wait_layer")
-                try:
-                    event = self._restore_layer_on_stream(handle, cur)
-                except BaseException:
-                    self.cancel_load(handle)
-                    raise
-                handle._layer_events[cur] = event
-                handle._layer_consumed[cur].set()
-                handle._next_sharded_layer = cur + 1
-
-        event = handle._layer_events[layer]
-        if event is not None:
-            torch.cuda.current_stream(self._device).wait_event(event)
-
-    def cancel_load(self, handle: PrefixLoadHandle) -> None:
-        """Request early cancellation of an in-flight prefix load."""
-        handle._cancelled.set()
-        for ev in handle._layer_consumed:
-            ev.set()
-
-    def finish_load(self, handle: PrefixLoadHandle) -> None:
-        """Wait for all remote sessions and GPU scatter work for ``handle`` to drain."""
-        if self._num_shards > 1 and not handle._done.is_set():
-            if handle._next_sharded_layer < handle.num_layers:
-                self.cancel_load(handle)
-        self._wait_event(handle._done, handle, break_on_done=False)
-        if handle._error is not None and not handle._cancelled.is_set():
-            raise handle._error
-
-    def on_first_layer_begin(
-        self, handle: PrefixLoadHandle, batch_meta: ForwardBatchMeta
-    ) -> None:
-        """Optional timing hook used when a compute-aware ``RatePolicy`` is active."""
-        handle._batch_meta = batch_meta
-        handle._first_layer_begin_ns = time.perf_counter_ns()
-
-    def on_first_layer_end(self, handle: PrefixLoadHandle) -> None:
-        """Optional timing hook used when a compute-aware ``RatePolicy`` is active."""
-        handle._first_layer_end_ns = time.perf_counter_ns()
-        handle._first_layer_recorded.set()
 
     def _is_local_source(self, source_rpc_addr: str) -> bool:
         if self._local_runtime is None:
@@ -624,13 +706,31 @@ class PrefixReceiver:
             if handle is None:
                 break
             with self._active_lock:
-                self._active_handle = handle
+                closed = self._closed
+                if not closed:
+                    self._active_handle = handle
+            if closed:
+                self._abort_queued_handle(handle)
+                continue
             try:
                 self._run_load_task(handle)
             finally:
                 with self._active_lock:
                     self._active_handle = None
         self._stopped = True
+
+    def _abort_queued_handle(self, handle: LoadHandle) -> None:
+        """Cancel and complete a handle that was never started because the receiver is closing."""
+        handle._cancelled.set()
+        if handle._error is None:
+            handle._error = _LoadCancelled("LoadReceiver closed before load started")
+        with self._restore_lock:
+            handle._release_runtime_refs()
+        for ev in handle._layer_ready:
+            ev.set()
+        for ev in handle._layer_consumed:
+            ev.set()
+        handle._done.set()
 
     def _warmup_scatter_kernel(self) -> None:
         kernels = load_kernels()
@@ -657,7 +757,7 @@ class PrefixReceiver:
         self._load_stream.synchronize()
 
     def _compute_source_layout(
-        self, handle: PrefixLoadHandle
+        self, handle: LoadHandle
     ) -> tuple[list[list[int]], list[list[int]], list[int], int]:
         num_sources = len(handle._sources)
         source_layer_bytes: list[list[int]] = [
@@ -678,10 +778,7 @@ class PrefixReceiver:
                 offset = align_up(offset + n_bytes, SHARD_ALIGNMENT_BYTES)
             total_layer_bytes[layer] = offset
 
-        slot_bytes = max(
-            SHARD_ALIGNMENT_BYTES,
-            align_up(max(total_layer_bytes, default=0), SHARD_ALIGNMENT_BYTES),
-        )
+        slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(total_layer_bytes, default=0))
         if slot_bytes > self._slot_capacity_bytes:
             raise ValueError(
                 f"required ring slot_bytes ({slot_bytes}) exceeds receiver capacity "
@@ -690,33 +787,37 @@ class PrefixReceiver:
         return source_offsets, source_layer_bytes, total_layer_bytes, slot_bytes
 
     @staticmethod
-    def _resolve_source_positions(handle: PrefixLoadHandle) -> list[dict[int, list[int]]]:
-        positions: list[dict[int, list[int]]] = []
+    def _resolve_source_positions(handle: LoadHandle) -> list[dict[int, np.ndarray]]:
+        positions: list[dict[int, np.ndarray]] = []
         comp_cursors: dict[int, int] = {}
         for source, explicit in zip(handle._sources, handle._dst_page_positions):
             if explicit is not None:
-                positions.append(explicit)
-                for comp_idx, pos_list in explicit.items():
-                    if pos_list:
+                pos_map = {
+                    comp_idx: np.asarray(pos_list, dtype=np.int64)
+                    for comp_idx, pos_list in explicit.items()
+                }
+                positions.append(pos_map)
+                for comp_idx, arr in pos_map.items():
+                    if arr.size > 0:
                         comp_cursors[comp_idx] = max(
-                            comp_cursors.get(comp_idx, 0), max(pos_list) + 1
+                            comp_cursors.get(comp_idx, 0), int(arr.max()) + 1
                         )
                 continue
-            pos_map: dict[int, list[int]] = {}
+            pos_map = {}
             for comp_idx, comp_pages in enumerate(source.layout.components):
                 start = comp_cursors.get(comp_idx, 0)
                 count = len(comp_pages.addrs)
-                pos_map[comp_idx] = list(range(start, start + count))
+                pos_map[comp_idx] = np.arange(start, start + count, dtype=np.int64)
                 comp_cursors[comp_idx] = start + count
             positions.append(pos_map)
         return positions
 
     def _build_pattern_table(
         self,
-        handle: PrefixLoadHandle,
+        handle: LoadHandle,
         layer: int,
         pat_idx: int,
-        positions_by_source: list[dict[int, list[int]]],
+        positions_by_source: list[dict[int, np.ndarray]],
         ring_base: int,
         slot_offsets: np.ndarray,
     ) -> torch.Tensor:
@@ -759,13 +860,12 @@ class PrefixReceiver:
                 count = len(source.layout.components[slc.component].addrs)
                 if count == 0:
                     continue
-                raw_pos = positions_by_source[src_idx].get(slc.component)
-                if raw_pos is None or len(raw_pos) != count:
+                dst_pos = positions_by_source[src_idx].get(slc.component)
+                if dst_pos is None or dst_pos.size != count:
                     raise ValueError(
                         f"source[{src_idx}] component {slc.component} "
                         f"dst_page_positions count does not match addr count ({count})"
                     )
-                dst_pos = np.asarray(raw_pos, dtype=np.int64)
                 pool_pages = handle._num_pages_by_pool[region.pool_name]
                 if np.any(dst_pos < 0) or np.any(dst_pos >= pool_pages):
                     raise ValueError(
@@ -790,27 +890,35 @@ class PrefixReceiver:
         gpu_table.copy_(cpu_table, non_blocking=True)
         return gpu_table
 
-    def _prepare_page_tables(self, handle: PrefixLoadHandle) -> None:
+    def _prepare_page_tables(self, handle: LoadHandle) -> None:
         if handle._max_num_pages == 0:
-            handle._page_tables_ready = torch.cuda.Event()
-            handle._page_tables_ready.record(self._prepare_stream)
+            for src_idx, source in enumerate(handle._sources):
+                for comp_idx, comp in enumerate(source.layout.components):
+                    if len(comp.addrs) > 0:
+                        raise ValueError(
+                            f"source[{src_idx}] component {comp_idx} has {len(comp.addrs)} pages "
+                            "but destination token indices are empty"
+                        )
             return
 
-        ring_base = (
-            self._gather_ring.data_ptr()
-            if self._gather_ring is not None
-            else self._ring.data_ptr()
-        )
-        slot_stride = (
-            handle._ring_slot_bytes * self._num_shards
-            if self._num_shards > 1
-            else handle._ring_slot_bytes
-        )
-        slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * slot_stride
         positions_by_source = self._resolve_source_positions(handle)
+        is_canonical_sharded = self._num_shards > 1 and self._is_canonical_ring_layout(
+            handle, positions_by_source
+        )
+        if self._num_shards > 1:
+            self._prepare_canonical_sharded(handle, is_canonical_ring=is_canonical_sharded)
 
-        patterns: dict[Any, torch.Tensor] = {}
-        layer_tables: list[torch.Tensor] = []
+        if self._num_shards > 1 and is_canonical_sharded:
+            assert self._gather_ring is not None
+            ring_base = self._gather_ring.data_ptr()
+            slot_stride = handle._canonical_slot_bytes * self._num_shards
+        else:
+            ring_base = self._ring.data_ptr()
+            slot_stride = handle._ring_slot_bytes
+        slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * slot_stride
+
+        patterns: dict[Any, tuple[torch.Tensor, ...]] = {}
+        slot_tables: list[tuple[torch.Tensor, ...]] = []
 
         with torch.cuda.stream(self._prepare_stream):
             for layer in range(self._num_layers):
@@ -827,8 +935,9 @@ class PrefixReceiver:
                         for source, session in zip(handle._sources, handle._sessions)
                     ),
                 )
-                if pattern_key not in patterns:
-                    patterns[pattern_key] = self._build_pattern_table(
+                views = patterns.get(pattern_key)
+                if views is None:
+                    tbl = self._build_pattern_table(
                         handle,
                         layer,
                         len(patterns),
@@ -836,32 +945,128 @@ class PrefixReceiver:
                         ring_base,
                         slot_offsets,
                     )
-                layer_tables.append(patterns[pattern_key])
+                    tbl.record_stream(self._load_stream)
+                    views = tuple(tbl.unbind(0))
+                    patterns[pattern_key] = views
+                slot_tables.append(views)
 
             ready = torch.cuda.Event()
             ready.record(self._prepare_stream)
 
-        unique_tables = tuple(patterns.values())
-        views = {id(tbl): tuple(tbl.unbind(0)) for tbl in unique_tables}
-        handle._page_table_tensors = unique_tables
-        handle._slot_tables = [views[id(tbl)] for tbl in layer_tables]
-        handle._page_tables_ready = ready
+        handle._slot_tables = slot_tables
+        self._load_stream.wait_event(ready)
+
+    def _is_canonical_ring_layout(
+        self, handle: LoadHandle, positions_by_source: list[dict[int, np.ndarray]]
+    ) -> bool:
+        """True when ``self._ring`` already matches canonical ``(region, page)`` byte order."""
+        if len(handle._sources) != 1:
+            return False
+        pos_map = positions_by_source[0]
+        for arr in pos_map.values():
+            if arr.size > 0 and not np.array_equal(arr, np.arange(arr.size, dtype=np.int64)):
+                return False
+        return True
+
+    def _prepare_canonical_sharded(
+        self, handle: LoadHandle, *, is_canonical_ring: bool
+    ) -> None:
+        """Build rank-invariant canonical sharded layout so multi-source AllGather aligns."""
+        assert self._gather_ring is not None
+        canonical_layer_bytes: list[int] = [0] * self._num_layers
+        region_offsets_by_layer: list[dict[int, int]] = []
+        for layer in range(self._num_layers):
+            offset = 0
+            reg_offsets: dict[int, int] = {}
+            for r_idx in self._active_regions_by_layer[layer]:
+                region = self._regions[r_idx]
+                reg_offsets[r_idx] = offset
+                offset += handle._num_pages_by_pool[region.pool_name] * region.shard_page_bytes
+            canonical_layer_bytes[layer] = offset
+            region_offsets_by_layer.append(reg_offsets)
+
+        canonical_slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(canonical_layer_bytes, default=0))
+        if canonical_slot_bytes > self._slot_capacity_bytes:
+            raise ValueError(
+                f"required canonical sharded slot_bytes ({canonical_slot_bytes}) exceeds "
+                f"receiver capacity ({self._slot_capacity_bytes})"
+            )
+        handle._canonical_layer_bytes = canonical_layer_bytes
+        handle._canonical_slot_bytes = canonical_slot_bytes
+        if is_canonical_ring:
+            return
+
+        if self._canonical_slot_buf is None:
+            self._canonical_slot_buf = torch.empty(
+                self._slot_capacity_bytes, dtype=torch.uint8, device=self._device
+            )
+        canon_base = self._canonical_slot_buf.data_ptr()
+        gather_base = self._gather_ring.data_ptr()
+        gather_slot_stride = canonical_slot_bytes * self._num_shards
+        slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * gather_slot_stride
+
+        indices_gpu = torch.arange(handle._max_num_pages, dtype=torch.int64, device=self._device)
+        indices_ptr = indices_gpu.data_ptr()
+        index_rows = [
+            [indices_ptr, handle._num_pages_by_pool[r.pool_name]] for r in self._regions
+        ]
+        index_tables_gpu = torch.tensor(index_rows, dtype=torch.int64, device=self._device)
+
+        canonical_meta: list[torch.Tensor] = []
+        gather_tables_by_pattern: dict[tuple[int, ...], tuple[torch.Tensor, ...]] = {}
+        canonical_gather_tables: list[tuple[torch.Tensor, ...]] = []
+
+        for layer in range(self._num_layers):
+            active = self._active_regions_by_layer[layer]
+            reg_offsets = region_offsets_by_layer[layer]
+            meta_rows = []
+            for r in self._regions:
+                off = reg_offsets.get(r.region_index)
+                if off is None:
+                    meta_rows.append([0, 0, 0, 0, 1])
+                else:
+                    meta_rows.append(
+                        [canon_base + off, r.shard_page_bytes, r.shard_page_bytes, 1, 1]
+                    )
+            canonical_meta.append(torch.tensor(meta_rows, dtype=torch.int64, device=self._device))
+
+            views = gather_tables_by_pattern.get(active)
+            if views is None:
+                tbl_np = np.zeros(
+                    (self._cfg.ring_slots, handle._max_num_pages, self._num_regions),
+                    dtype=np.int64,
+                )
+                for r_idx in active:
+                    r = self._regions[r_idx]
+                    count = handle._num_pages_by_pool[r.pool_name]
+                    if count == 0:
+                        continue
+                    page_offsets = np.arange(count, dtype=np.int64)[None, :] * r.shard_page_bytes
+                    tbl_np[:, :count, r_idx] = (
+                        gather_base + reg_offsets[r_idx] + page_offsets + slot_offsets
+                    )
+                tbl_gpu = torch.from_numpy(tbl_np).to(device=self._device)
+                views = tuple(tbl_gpu.unbind(0))
+                gather_tables_by_pattern[active] = views
+            canonical_gather_tables.append(views)
+
+        handle._canonical_indices_gpu = indices_gpu
+        handle._canonical_index_tables_gpu = index_tables_gpu
+        handle._canonical_meta = canonical_meta
+        handle._canonical_gather_tables = canonical_gather_tables
 
     def _grow_page_table_patterns(self, needed_patterns: int) -> None:
+        # Drain pending H2D copies from the old pinned CPU staging before replacing it.
         self._prepare_stream.synchronize()
-        self._load_stream.synchronize()
-        entries = self._page_tables_cpu.size(1)
-        new_cpu = torch.zeros((needed_patterns, entries), dtype=torch.int64, pin_memory=True)
-        new_gpu = torch.zeros(
-            (needed_patterns, entries), dtype=torch.int64, device=self._device
-        )
         old_rows = self._page_tables_cpu.size(0)
-        new_cpu[:old_rows].copy_(self._page_tables_cpu)
-        new_gpu[:old_rows].copy_(self._page_tables_gpu)
-        self._page_tables_cpu = new_cpu
-        self._page_tables_gpu = new_gpu
+        new_rows = min(self._num_layers, max(needed_patterns, old_rows * 2))
+        entries = self._page_tables_cpu.size(1)
+        self._page_tables_cpu = torch.zeros((new_rows, entries), dtype=torch.int64, pin_memory=True)
+        self._page_tables_gpu = torch.zeros(
+            (new_rows, entries), dtype=torch.int64, device=self._device
+        )
 
-    def _run_load_task(self, handle: PrefixLoadHandle) -> None:
+    def _run_load_task(self, handle: LoadHandle) -> None:
         from rivus import _C
 
         transferred = False
@@ -871,6 +1076,11 @@ class PrefixReceiver:
             )
             handle._layer_bytes = layer_bytes
             handle._ring_slot_bytes = slot_bytes
+
+            if handle._max_num_pages == 0:
+                self._prepare_page_tables(handle)
+                transferred = True
+                return
 
             num_sources = len(handle._sources)
             self._flags_u64[:num_sources].fill(0)
@@ -918,31 +1128,40 @@ class PrefixReceiver:
 
             drained = self._end_all_sessions(handle)
             if not transferred:
-                self._prepare_stream.synchronize()
-                self._load_stream.synchronize()
+                for stream in (self._prepare_stream, self._load_stream):
+                    try:
+                        stream.synchronize()
+                    except Exception as sync_exc:
+                        if handle._error is None or isinstance(handle._error, _LoadCancelled):
+                            handle._error = sync_exc
             if not drained:
                 err = RuntimeError("Rivus source session drain failed; receive ring quarantined")
-                if handle._error is None:
+                if handle._error is None or isinstance(handle._error, _LoadCancelled):
                     handle._error = err
-            for ev in handle._layer_arrived:
-                ev.set()
+            # Release heavy GPU/C++ references before signalling done; synchronize with
+            # _restore_lock so sharded wait_layer never observes cleared slot tables.
+            with self._restore_lock:
+                handle._release_runtime_refs()
             for ev in handle._layer_ready:
                 ev.set()
             handle._done.set()
 
-    def _end_all_sessions(self, handle: PrefixLoadHandle) -> bool:
+    def _end_all_sessions(self, handle: LoadHandle) -> bool:
         if not handle._sessions:
             return True
-        self._quarantined = True
-        results = [
-            self._end_source_session(sess.source_rpc_addr, sess.session_id)
-            for sess in handle._sessions
-        ]
-        drained = all(results)
-        self._quarantined = not drained
-        return drained
+        drained = False
+        try:
+            results = [
+                self._end_source_session(sess.source_rpc_addr, sess.session_id)
+                for sess in handle._sessions
+            ]
+            drained = all(results)
+            return drained
+        finally:
+            if not drained:
+                self._quarantined = True
 
-    def _maybe_apply_rate_policy(self, handle: PrefixLoadHandle, current_layer: int) -> None:
+    def _maybe_apply_rate_policy(self, handle: LoadHandle, current_layer: int) -> None:
         if (
             handle._rate_applied
             or handle._batch_meta is None
@@ -954,7 +1173,7 @@ class PrefixReceiver:
         first_layer_ms = max(
             0.0, (handle._first_layer_end_ns - handle._first_layer_begin_ns) * 1e-6
         )
-        rates = self._rate_policy.compute_prefix_rates(
+        rates = self._rate_policy.compute_load_rates(
             handle._batch_meta,
             remaining,
             first_layer_ms,
@@ -981,7 +1200,7 @@ class PrefixReceiver:
 
     def _wait_for_layer_doorbells(
         self,
-        handle: PrefixLoadHandle,
+        handle: LoadHandle,
         source_flags: np.ndarray,
         layer: int,
         transfer_started: float,
@@ -989,7 +1208,7 @@ class PrefixReceiver:
         expected_doorbell = layer + 1
         while True:
             if handle._cancelled.is_set():
-                raise RuntimeError(f"Rivus load cancelled before layer {layer}")
+                raise _LoadCancelled(f"Rivus load cancelled before layer {layer}")
             if time.perf_counter() - transfer_started > self._cfg.transfer_timeout_s:
                 raise TimeoutError(f"Rivus transfer timed out at layer {layer}")
 
@@ -1004,15 +1223,12 @@ class PrefixReceiver:
                 return
             time.sleep(0.0005)
 
-    def _wait_and_scatter(self, handle: PrefixLoadHandle, transfer_started: float) -> None:
+    def _wait_and_scatter(self, handle: LoadHandle, transfer_started: float) -> None:
         num_sources = len(handle._sessions)
         source_flags = self._flags_u64[:num_sources]
 
-        self._load_stream.wait_event(handle._indices_ready_event)
-        if handle._page_tables_ready is not None:
-            self._load_stream.wait_event(handle._page_tables_ready)
-        for tbl in handle._page_table_tensors:
-            tbl.record_stream(self._load_stream)
+        if handle._indices_ready_event is not None:
+            self._load_stream.wait_event(handle._indices_ready_event)
 
         dst_cpu = self._dst_index_tables_cpu.numpy()
         for r in self._regions:
@@ -1039,12 +1255,10 @@ class PrefixReceiver:
                 handle._layer_events[layer] = event
                 handle._layer_ready[layer].set()
             else:
-                handle._layer_arrived[layer].set()
-                while not handle._layer_consumed[layer].wait(0.05):
-                    if handle._cancelled.is_set():
-                        raise RuntimeError(f"Rivus load cancelled at layer {layer}")
+                handle._layer_ready[layer].set()
+                handle._layer_consumed[layer].wait()
                 if handle._cancelled.is_set():
-                    raise RuntimeError(f"Rivus load cancelled at layer {layer}")
+                    raise _LoadCancelled(f"Rivus load cancelled at layer {layer}")
                 event = handle._layer_events[layer]
 
             if event is not None:
@@ -1055,7 +1269,7 @@ class PrefixReceiver:
             source_flags[:, self._num_layers + (layer % ring_slots)] = layer + 1
 
     def _restore_layer_on_stream(
-        self, handle: PrefixLoadHandle, layer: int
+        self, handle: LoadHandle, layer: int
     ) -> torch.cuda.Event:
         kernels = load_kernels()
         event = torch.cuda.Event(enable_timing=(layer == 0))
@@ -1070,21 +1284,39 @@ class PrefixReceiver:
             if layer_bytes > 0 and handle._max_num_pages > 0:
                 if self._num_shards > 1:
                     assert self._gather_ring is not None
-                    local_start = slot * handle._ring_slot_bytes
-                    local_slice = self._ring[local_start : local_start + layer_bytes]
-                    gather_start = slot * handle._ring_slot_bytes * self._num_shards
+                    canon_bytes = handle._canonical_layer_bytes[layer]
+                    if handle._canonical_gather_tables:
+                        assert self._canonical_slot_buf is not None
+                        assert handle._canonical_index_tables_gpu is not None
+                        kernels.scatter_strided_to_paged(
+                            handle._slot_tables[layer][slot],
+                            handle._canonical_index_tables_gpu,
+                            handle._canonical_meta[layer],
+                            1,
+                            handle._scatter_blocks,
+                            1,
+                            0,
+                        )
+                        local_slice = self._canonical_slot_buf[:canon_bytes]
+                        scatter_table = handle._canonical_gather_tables[layer][slot]
+                    else:
+                        local_start = slot * handle._ring_slot_bytes
+                        local_slice = self._ring[local_start : local_start + canon_bytes]
+                        scatter_table = handle._slot_tables[layer][slot]
+                    gather_start = slot * handle._canonical_slot_bytes * self._num_shards
                     gather_slice = self._gather_ring[
-                        gather_start : gather_start + layer_bytes * self._num_shards
+                        gather_start : gather_start + canon_bytes * self._num_shards
                     ]
                     torch.distributed.all_gather_into_tensor(
                         gather_slice, local_slice, group=self._tp_group
                     )
-                    rank_stride = layer_bytes
+                    rank_stride = canon_bytes
                 else:
+                    scatter_table = handle._slot_tables[layer][slot]
                     rank_stride = 0
 
                 kernels.scatter_strided_to_paged(
-                    handle._slot_tables[layer][slot],
+                    scatter_table,
                     self._dst_index_tables_gpu,
                     self._region_meta[layer],
                     self._page_tokens,
@@ -1100,59 +1332,50 @@ class PrefixReceiver:
 
     def _unregister_all_mrs(self) -> Exception | None:
         first_error: Exception | None = None
-        if self._ring_registered and self._unregister_gpu_memory is not None:
+        registered = self._registered_mrs
+        self._registered_mrs = []
+        for unregister_fn, ptr in registered:
             try:
-                self._unregister_gpu_memory(self._ring.data_ptr())
-            except Exception as exc:
-                first_error = exc
-            self._ring_registered = False
-        if self._flags_registered and self._unregister_host_memory is not None:
-            try:
-                self._unregister_host_memory(self._flags_base_ptr)
+                unregister_fn(ptr)
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
-            self._flags_registered = False
         return first_error
 
-    def close(self) -> None:
-        """Stop worker, drain CUDA streams, close RPC clients, and unregister MRs."""
-        with self._restore_lock, self._queue_lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._load_queue.put(None)
 
-        with self._active_lock:
-            active = self._active_handle
-        if active is not None:
-            self.cancel_load(active)
-        self._worker.join()
-        self._prepare_stream.synchronize()
-        self._load_stream.synchronize()
+class _LoadCancelled(RuntimeError):
+    """Internal sentinel distinguishing intentional cancellation from transfer failures."""
 
-        with self._rpc_lock:
-            clients = list(self._rpc_clients.values())
-            self._rpc_clients.clear()
-        for client in clients:
-            try:
-                client.close()
-            except Exception:
-                pass
 
-        if self._quarantined:
-            _QUARANTINED_BUFFERS.append(self._ring)
-            _QUARANTINED_BUFFERS.append(self._flags_backing)
-            raise RuntimeError("PrefixReceiver closed while source DMA remained undrained")
+@dataclass(frozen=True)
+class _RegionInfo:
+    region_index: int
+    pool_name: str
+    buffer: KVBuffer
+    index_divisor: int
+    shard_page_bytes: int
 
-        mr_error = self._unregister_all_mrs()
-        if not self._stopped:
-            raise RuntimeError("Rivus prefix load worker stopped before draining its queue")
-        if mr_error is not None:
-            raise mr_error
 
-    def __enter__(self) -> PrefixReceiver:
-        return self
+@dataclass
+class _OpenedSession:
+    source_rpc_addr: str
+    session_id: int
+    layer_offsets: list[int]
+    layer_bytes: list[int]
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
+
+def _is_drained_end_session_error(exc: BaseException) -> bool:
+    """True when C++ EndSession drained the session before returning its terminal failure."""
+    code = getattr(exc, "code", None)
+    if code is None:
+        return False
+    try:
+        from rivus import _C
+
+        return code in (
+            _C.ErrorCode.CANCELLED,
+            _C.ErrorCode.TRANSFER_FAILED,
+            _C.ErrorCode.NOT_FOUND,
+        )
+    except ImportError:
+        return False

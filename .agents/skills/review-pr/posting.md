@@ -2,14 +2,17 @@
 
 Only run this when the user explicitly asks to post or update a GitHub review.
 
-1. Write the review JSON payload:
+1. Generate the main-comment skeleton and write the review JSON payload:
+   ```bash
+   python3 .agents/skills/review-pr/lint_review.py template
+   ```
    ```json
    {
      "event": "COMMENT",
-     "body": "### Verdict\n...",
+     "body": "**Approve** · no findings · head `1234567` · base `main@abcdef0`\n\nReady to merge.\n\n### Reproduction\n\n- Result: **Passed** — ctest 6/6 and pytest passed.\n- Setup: local CPU + GPU dev machine.\n\n### Findings\n\nNo findings.\n",
      "comments": [
        {"path": "python/rivus/transport.py", "line": 42, "body": "<inline comment>"},
-       {"path": "cpp/src/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "<inline comment>"}
+       {"path": "csrc/runtime/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "<inline comment>"}
      ]
    }
    ```

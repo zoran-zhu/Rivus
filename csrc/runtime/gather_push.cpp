@@ -2,11 +2,278 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <utility>
 
 #include "runtime/state.h"
 
 namespace rivus {
+
+TransportRuntime::TransferState::TransferState(const GatherSession& session)
+    : chunk_layout(session.chunk_layout),
+      total_chunks(chunk_layout.total_chunks()),
+      next_chunk_by_worker(session.rail->workers.size()),
+      credited_layers(session.ring_slots),
+      data_transfers(session.rail->pool_chunks),
+      doorbell_transfers(session.num_layers + 1),
+      gather_buffer(*session.rail->buffer_pool) {
+    for (size_t i = 0; i < next_chunk_by_worker.size(); ++i) {
+        next_chunk_by_worker[i] = i;
+    }
+}
+
+TransportRuntime::GatherSession::~GatherSession() {
+    if (!rail || slot_released) return;
+    {
+        std::lock_guard<std::mutex> control(rail->control_mutex);
+        rail->session_slots[session_slot] = nullptr;
+    }
+    rail->cv.notify_all();
+}
+
+Status TransportRuntime::ValidateSourcePages(const SourcePages& source) const {
+    if (!source.expected_epoch.IsZero() && source.expected_epoch != source_epoch_) {
+        return Status::Error(ErrorCode::kEpochMismatch, "source epoch mismatch");
+    }
+    const auto& layout = source.layout;
+    if (layout.num_layers() == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "layer_layouts must be non-empty");
+    }
+    const size_t num_components = layout.components.size();
+    if (num_components == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "components must be non-empty");
+    }
+
+    for (const auto& layer : layout.layer_layouts) {
+        for (const auto& slice : layer.slices) {
+            if (slice.component >= num_components) {
+                return Status::Error(
+                    ErrorCode::kInvalidArgument, "slice component index out of range");
+            }
+            uint64_t max_end = 0;
+            if (!MaxSliceEnd(slice, &max_end)) {
+                return Status::Error(ErrorCode::kInvalidArgument, "invalid component slice bounds");
+            }
+            if (max_end > layout.components[slice.component].object_bytes) {
+                return Status::Error(
+                    ErrorCode::kOutOfBounds, "component slice exceeds component object_bytes");
+            }
+        }
+    }
+
+    bool backend_refreshed = false;
+    for (const auto& comp : layout.components) {
+        if (comp.object_bytes == 0 && !comp.addrs.empty()) {
+            return Status::Error(ErrorCode::kInvalidArgument, "object_bytes must be non-zero");
+        }
+        for (uint64_t addr : comp.addrs) {
+            if (!IsRangeAllowed(addr, comp.object_bytes, &backend_refreshed)) {
+                return Status::Error(ErrorCode::kOutOfBounds,
+                    "source address falls outside registered local regions");
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Expected<SessionReply> TransportRuntime::StartGatherPushSession(const GatherPushRequest& request) {
+    const auto& source = request.source;
+    const auto& target = request.target_ring;
+    const auto& rail_hint = request.rail_hint;
+    const uint64_t requested_bytes_per_sec = request.requested_bytes_per_sec;
+
+    if (target.receiver_endpoint.empty() || target.ring_base_addr == 0 ||
+        target.doorbell_base_addr == 0 || target.ring_slots == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid ReceiveRing parameters");
+    }
+    if (requested_bytes_per_sec == 0) {
+        return Status::Error(
+            ErrorCode::kInvalidArgument, "requested_bytes_per_sec must be non-zero");
+    }
+    if (Status s = ValidateSourcePages(source); !s.ok()) {
+        return s;
+    }
+
+    auto session = std::make_shared<GatherSession>();
+    session->session_id = next_session_id_.fetch_add(1, std::memory_order_relaxed);
+    session->receiver_endpoint = target.receiver_endpoint;
+    session->layout = source.layout;
+    session->num_layers = session->layout.num_layers();
+    session->ring_base_addr = target.ring_base_addr;
+    session->warmup_addr = target.warmup_addr;
+    session->doorbell_base_addr = target.doorbell_base_addr;
+    session->ring_slots = target.ring_slots;
+    session->rate_status.requested_bytes_per_sec = requested_bytes_per_sec;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto rail_res = GetOrCreateRail(rail_hint);
+        if (!rail_res) return rail_res.status();
+        Rail* rail = *rail_res;
+        if (Status gs = EnsureGatherResources(*rail); !gs.ok()) return gs;
+        if (session->num_layers > rail->max_layers) {
+            return Status::Error(ErrorCode::kInvalidArgument, "num_layers exceeds rail max_layers");
+        }
+        try {
+            session->chunk_layout = GatherChunkLayout(session->layout, rail->chunk_bytes);
+        } catch (const std::exception& e) {
+            return Status::Error(ErrorCode::kInvalidArgument, e.what());
+        }
+
+        session->slot_bytes =
+            target.slot_bytes ? target.slot_bytes : session->chunk_layout.max_layer_bytes();
+        if (session->slot_bytes < session->chunk_layout.max_layer_bytes()) {
+            return Status::Error(
+                ErrorCode::kInvalidArgument, "slot_bytes smaller than max_layer_bytes");
+        }
+
+        session->layer_offsets = target.layer_offsets;
+        if (session->layer_offsets.empty()) {
+            session->layer_offsets.resize(session->num_layers, 0);
+        }
+        if (session->layer_offsets.size() != session->num_layers) {
+            return Status::Error(ErrorCode::kInvalidArgument, "layer_offsets size mismatch");
+        }
+        for (size_t layer = 0; layer < session->num_layers; ++layer) {
+            const size_t layer_bytes = session->chunk_layout.LayerBytes(layer);
+            if (session->layer_offsets[layer] > session->slot_bytes - layer_bytes) {
+                return Status::Error(
+                    ErrorCode::kInvalidArgument, "layer_offsets exceeds slot_bytes");
+            }
+        }
+
+        std::lock_guard<std::mutex> control(rail->control_mutex);
+        auto free_slot = std::find(rail->session_slots.begin(), rail->session_slots.end(), nullptr);
+        if (free_slot == rail->session_slots.end()) {
+            return Status::Error(ErrorCode::kResourceExhausted, "no free session slots on rail");
+        }
+        const auto promised = std::count_if(
+            rail->session_slots.begin(), rail->session_slots.end(), [](const GatherSession* other) {
+                return other && !other->transfer_done.load(std::memory_order_acquire);
+            });
+        if (static_cast<size_t>(promised) >= rail->buffer_pool->total_blocks()) {
+            return Status::Error(
+                ErrorCode::kResourceExhausted, "gather buffer blocks exhausted on rail");
+        }
+
+        session->rail = rail;
+        session->session_slot = static_cast<size_t>(free_slot - rail->session_slots.begin());
+        session->nic_index = rail->nic_index;
+        session->doorbell_scratch = static_cast<char*>(rail->arena.data()) +
+            rail->pool_chunks * rail->chunk_bytes +
+            session->session_slot * rail->scratch_stride_bytes;
+        session->credit_scratch =
+            static_cast<char*>(session->doorbell_scratch) + rail->doorbell_scratch_bytes;
+        *free_slot = session.get();
+    }
+
+    auto seg = AcquireSegment(session->receiver_endpoint);
+    if (!seg) return seg.status();
+    if (Status ws = WarmupConnection(*session, *seg); !ws.ok()) {
+        ReleaseSegment(*seg);
+        return ws;
+    }
+
+    auto transfer_state = std::make_unique<TransferState>(*session);
+    transfer_state->target_segment = *seg;
+
+    auto& rail = *session->rail;
+    {
+        std::lock_guard<std::mutex> control(rail.control_mutex);
+        session->transfer_state = std::move(transfer_state);
+    }
+    // Register before activation so concurrent ResetPeer never misses an in-flight transfer.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        gather_sessions_.emplace(session->session_id, session);
+    }
+
+    RateStatus initial_rate;
+    {
+        std::unique_lock<std::mutex> control(rail.control_mutex);
+        session->activation_pending = true;
+        rail.control_pending.store(true, std::memory_order_release);
+        rail.cv.notify_all();
+        (void)rail.cv.wait_for(control, std::chrono::milliseconds(kDefaultControlTimeoutMs), [&] {
+            return session->activation_applied ||
+                session->transfer_done.load(std::memory_order_acquire) ||
+                rail.shutdown.load(std::memory_order_acquire);
+        });
+        if (!session->activation_applied &&
+            !session->transfer_done.load(std::memory_order_acquire)) {
+            session->activation_pending = false;
+            session->cancel_requested.store(true, std::memory_order_release);
+            rail.session_slots[session->session_slot] = nullptr;
+            const bool is_shutdown = rail.shutdown.load(std::memory_order_acquire);
+            control.unlock();
+            rail.cv.notify_all();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                session->slot_released = true;
+                session->transfer_done.store(true, std::memory_order_release);
+                gather_sessions_.erase(session->session_id);
+            }
+            if (session->transfer_state &&
+                session->transfer_state->target_segment != kInvalidSegmentHandle) {
+                const SegmentHandle handle =
+                    std::exchange(session->transfer_state->target_segment, kInvalidSegmentHandle);
+                ReleaseSegment(handle);
+            }
+            session_done_cv_.notify_all();
+            return Status::Error(is_shutdown ? ErrorCode::kCancelled : ErrorCode::kTimeout,
+                is_shutdown ? "rail shutting down before session activation"
+                            : "timed out waiting for gather session activation");
+        }
+        initial_rate = session->rate_status;
+    }
+    return SessionReply{session->session_id, initial_rate};
+}
+
+Status TransportRuntime::WarmupConnection(GatherSession& session, SegmentHandle segment) {
+    if (session.warmup_addr == 0) return Status::Ok();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = warmed_endpoints_.find(session.receiver_endpoint);
+        if (it != warmed_endpoints_.end() && it->second.count(session.nic_index) > 0) {
+            return Status::Ok();
+        }
+    }
+    std::memset(session.doorbell_scratch, 0, sizeof(uint64_t));
+    TransferOp op;
+    op.opcode = TransferOpCode::kWrite;
+    op.local_addr = session.doorbell_scratch;
+    op.target_segment = segment;
+    op.remote_addr = session.warmup_addr;
+    op.length_bytes = sizeof(uint64_t);
+    op.local_device_hint = session.nic_index;
+
+    auto batch = backend_->SubmitTransfers(std::span<const TransferOp>(&op, 1));
+    if (!batch) return batch.status();
+
+    const uint64_t deadline_ns = NowNs() + kDefaultControlTimeoutMs * 1'000'000ULL;
+    Status final_status = Status::Ok();
+    while (true) {
+        auto state = backend_->PollBatch(*batch);
+        if (!state) {
+            final_status = state.status();
+            break;
+        }
+        if (*state == TransferPollState::kCompleted) break;
+        if (*state == TransferPollState::kFailed || *state == TransferPollState::kTimeout ||
+            NowNs() >= deadline_ns) {
+            final_status = Status::Error(ErrorCode::kTransferFailed, "warmup transfer failed");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    Status free_status = FreeTransferBatch(*batch);
+    if (!final_status.ok()) return final_status;
+    if (!free_status.ok()) return free_status;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    warmed_endpoints_[session.receiver_endpoint].insert(session.nic_index);
+    return Status::Ok();
+}
 
 Expected<BatchHandle> TransportRuntime::SubmitDoorbell(
     GatherSession& session, SegmentHandle segment, size_t layer_index, uint64_t value) {
@@ -113,9 +380,7 @@ bool TransportRuntime::PollGatherCredits(GatherSession& session) {
     auto& state = *session.transfer_state;
     // Invariant: credited_layers is initialized to ring_slots and only increases, so the unsigned
     // subtraction below never underflows.
-    const bool should_read_credit = !state.stopping &&
-        session.rate_status.requested_bytes_per_sec > 0 &&
-        state.credited_layers < session.num_layers &&
+    const bool should_read_credit = !state.stopping && state.credited_layers < session.num_layers &&
         state.next_doorbell_layer > state.credited_layers - session.ring_slots;
     if (session.credit_read_batch == kInvalidBatchHandle && !should_read_credit) {
         return false;
@@ -189,7 +454,7 @@ bool TransportRuntime::SubmitGatheredData(GatherSession& session, uint64_t now_n
         rail.rates_need_update = true;
     }
     if (!can_submit_data && state.submitted_chunks < state.total_chunks) {
-        if (session.rate_status.requested_bytes_per_sec > 0 && state.credit_wait_ns == 0) {
+        if (state.credit_wait_ns == 0) {
             state.credit_wait_ns = now_ns;
         }
         if (state.credit_wait_ns > 0 && config_.credit_timeout_ms > 0 &&
@@ -369,6 +634,7 @@ bool TransportRuntime::DispatchGather(Rail& rail) {
 void TransportRuntime::FinishGatherSession(Rail& rail, GatherSession& session) {
     auto& state = *session.transfer_state;
     state.gather_buffer.ReleaseAll();
+    const SegmentHandle seg = std::exchange(state.target_segment, kInvalidSegmentHandle);
     {
         // Acquire mutex_ before rail.control_mutex (global lock order) so transfer_done is
         // published atomically with respect to both EndSession (mutex_ / session_done_cv_) and
@@ -385,6 +651,7 @@ void TransportRuntime::FinishGatherSession(Rail& rail, GatherSession& session) {
         AllocateRateShares(rail, NowNs());
         session.transfer_done.store(true, std::memory_order_release);
     }
+    ReleaseSegment(seg);
     session_done_cv_.notify_all();
     rail.cv.notify_all();
 }

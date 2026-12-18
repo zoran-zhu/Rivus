@@ -29,6 +29,17 @@ Always treat repository invariants as higher priority than generic style advice:
 
 ## 2. Four-Lens Audit
 
+### Top-Down Review Sequence
+
+Audit from coarse structure to fine implementation so architectural changes land before local polish:
+
+1. **Modules & files**: directory flatness, clear facade vs. executor separation, single source of truth, strict layer boundaries.
+2. **Classes & file structure**: cohesive ownership, domain naming consistency, public-first (top-down) file ordering.
+3. **Public interfaces & contracts**: symmetric verbs, consistent units/defaults/types, and uniform lifecycle & error semantics across sibling APIs.
+4. **Function internals**: dead branches, cross-file duplication, control-flow flatness, hot-path efficiency, and resource safety.
+
+After any structural refactor (extracting a module, moving cleanup steps), re-verify exception-safety and lifecycle invariants before signing off.
+
 ### Lens A: Module Boundaries & Abstraction Depth
 *(A Philosophy of Software Design; Google Engineering Practices)*
 
@@ -46,7 +57,7 @@ Always treat repository invariants as higher priority than generic style advice:
 - **Anti-over-engineering**: flag speculative abstractions, unused hooks, or
   knobs built for hypothetical future needs.
 - **Boundary hygiene**: verify public vs. internal header separation
-  (`cpp/include/rivus/` vs. `cpp/src/runtime/`), Python `__all__` / package
+  (`csrc/include/rivus/` vs. `csrc/runtime/` vs. `csrc/kv_ops.cu`), Python `__all__` / package
   boundaries, and absence of circular or cross-layer dependencies.
 
 ### Lens B: Naming Clarity & Domain Consistency

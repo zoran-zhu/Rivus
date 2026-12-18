@@ -6,8 +6,8 @@ import pytest
 import torch
 
 from rivus.kv_spec import KVBuffer, KVPoolSpec, align_up, compute_shard_bytes
-from rivus.policy import UNLIMITED_RATE, ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
-from rivus.prefix_load import PrefixRingConfig, PrefixSource
+from rivus.prefix_load import LoadSource, RingConfig
+from rivus.rate_policy import UNLIMITED_RATE, ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
 
 
 def test_align_up_and_compute_shard_bytes():
@@ -139,25 +139,25 @@ def test_kv_pool_spec_sharding_modes():
         KVPoolSpec(name="bad", buffers=[buf], page_tokens=4, num_layers=4, sharding_mode="other")  # type: ignore[arg-type]
 
 
-def test_prefix_source_ring_config_and_unlimited_rate_policy():
-    ps = PrefixSource(pages="dummy", dst_page_positions={0: [1, 3]})
-    assert ps.pages == "dummy"
-    assert ps.dst_page_positions == {0: [1, 3]}
+def test_load_source_ring_config_and_unlimited_rate_policy():
+    src = LoadSource(pages="dummy", dst_page_positions={0: [1, 3]})
+    assert src.pages == "dummy"
+    assert src.dst_page_positions == {0: [1, 3]}
 
-    cfg = PrefixRingConfig(ring_bytes=1024, ring_slots=4, max_sources=8, max_pages=128)
+    cfg = RingConfig(ring_bytes=1024, ring_slots=4, max_sources=8, max_pages=128)
     assert cfg.ring_slots == 4
     with pytest.raises(ValueError, match="ring_slots"):
-        PrefixRingConfig(ring_slots=0)
+        RingConfig(ring_slots=0)
     with pytest.raises(ValueError, match="ring_bytes"):
-        PrefixRingConfig(ring_bytes=16, ring_slots=4)
+        RingConfig(ring_bytes=16, ring_slots=4)
     with pytest.raises(ValueError, match="transfer_timeout_s"):
-        PrefixRingConfig(transfer_timeout_s=0.0)
+        RingConfig(transfer_timeout_s=0.0)
 
     policy = UnlimitedRatePolicy()
     assert isinstance(policy, RatePolicy)
     assert policy.initial_bytes_per_sec() == UNLIMITED_RATE
     assert (
-        policy.compute_prefix_rates(
+        policy.compute_load_rates(
             ForwardBatchMeta(prefix_tokens=(64,), extend_tokens=(16,), total_tokens=80),
             [[1024, 1024]],
             first_layer_ms=0.8,
@@ -174,3 +174,39 @@ def test_prefix_source_ring_config_and_unlimited_rate_policy():
         policy.compute_pd_rate([1.0], [4096], deadline_ms=5.0, max_bytes_per_sec=0)
         == UNLIMITED_RATE
     )
+
+
+def test_validate_packed_buffer_enforces_16b_pointer_alignment_and_helpers():
+    from rivus.kv_spec import normalize_pool_map, validate_packed_buffer
+    from rivus.page_packer import compute_packed_page_layout
+
+    # Slice starting at +8 bytes: valid 8B-aligned KVBuffer, but NOT 16B-aligned for uint4 kernels.
+    backing = torch.zeros(4 * 4 * 16 + 16, dtype=torch.uint8)
+    unaligned_16 = backing[8 : 8 + 4 * 4 * 16].view(16, 16)
+    assert unaligned_16.data_ptr() % 8 == 0
+    assert unaligned_16.data_ptr() % 16 == 8
+    buf_unaligned = KVBuffer(layer_tensors=[unaligned_16], layer_mapping={0: 0}, rows_per_page=4)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        validate_packed_buffer("kv", 0, buf_unaligned, "PagePacker")
+
+    aligned = backing[: 4 * 4 * 16].view(16, 16)
+    buf_aligned = KVBuffer(layer_tensors=[aligned], layer_mapping={0: 0}, rows_per_page=4)
+    validate_packed_buffer("kv", 0, buf_aligned, "PagePacker")
+
+    pool = KVPoolSpec(
+        name="kv",
+        buffers=[buf_aligned],
+        page_tokens=4,
+        num_layers=2,
+        rank_replicated=True,
+    )
+    layout = compute_packed_page_layout(pool, tp_size=2)
+    assert layout.page_object_bytes == 32
+    assert layout.layer_slices[0] == ((0, 32),)
+    assert layout.layer_slices[1] == ()
+
+    assert normalize_pool_map(("kv",), 42, context="test") == {"kv": 42}
+    with pytest.raises(KeyError, match="unknown"):
+        normalize_pool_map(("kv",), {"kv": 1, "bad": 2}, context="test")
+    with pytest.raises(ValueError, match="multi-pool"):
+        normalize_pool_map(("kv", "swa"), 42, context="test")

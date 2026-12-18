@@ -304,6 +304,16 @@ struct ScopedFd {
     int Release() noexcept { return std::exchange(fd, -1); }
 };
 
+Expected<ByteReader> DecodeStatusReply(const std::vector<uint8_t>& resp, const char* op_name) {
+    ByteReader reader(resp.data(), resp.size());
+    Status st;
+    if (!reader.ReadStatus(&st)) {
+        return Status::Error(ErrorCode::kRpcError, std::string("malformed ") + op_name + " reply");
+    }
+    if (!st.ok()) return st;
+    return reader;
+}
+
 }  // namespace
 
 RpcServer::RpcServer(
@@ -313,6 +323,9 @@ RpcServer::RpcServer(
 RpcServer::~RpcServer() { Stop(); }
 
 Status RpcServer::Start() {
+    if (!runtime_) {
+        return Status::Error(ErrorCode::kInvalidArgument, "RpcServer runtime must be non-null");
+    }
     if (running_.load(std::memory_order_acquire)) return Status::Ok();
     ScopedFd fd(::socket(AF_INET, SOCK_STREAM, 0));
     if (fd.fd < 0) {
@@ -402,16 +415,23 @@ void RpcServer::AcceptLoop() {
         try {
             std::thread([this, client_fd] { HandleClient(client_fd); }).detach();
         } catch (...) {
-            {
-                std::lock_guard<std::mutex> lock(clients_mutex_);
-                active_client_fds_.erase(client_fd);
-            }
-            ::close(client_fd);
-            std::lock_guard<std::mutex> lock(clients_mutex_);
-            --active_clients_;
-            clients_cv_.notify_all();
+            ReleaseClient(client_fd);
         }
     }
+}
+
+void RpcServer::ReleaseClient(int client_fd) {
+    // Remove fd under lock BEFORE closing so Stop() can never shut down a reused fd.
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        active_client_fds_.erase(client_fd);
+    }
+    ::close(client_fd);
+    // Notify while holding clients_mutex_ so Stop()/~RpcServer() cannot destroy clients_cv_
+    // before notify_all() returns on this detached thread.
+    std::lock_guard<std::mutex> lock(clients_mutex_);
+    --active_clients_;
+    clients_cv_.notify_all();
 }
 
 void RpcServer::HandleClient(int client_fd) {
@@ -431,17 +451,7 @@ void RpcServer::HandleClient(int client_fd) {
         }
         if (!SendFrame(client_fd, op, response)) break;
     }
-    // Remove fd under lock BEFORE closing so Stop() can never shut down a reused fd.
-    {
-        std::lock_guard<std::mutex> lock(clients_mutex_);
-        active_client_fds_.erase(client_fd);
-    }
-    ::close(client_fd);
-    // Notify while holding clients_mutex_ so Stop()/~RpcServer() cannot destroy clients_cv_
-    // before notify_all() returns on this detached thread.
-    std::lock_guard<std::mutex> lock(clients_mutex_);
-    --active_clients_;
-    clients_cv_.notify_all();
+    ReleaseClient(client_fd);
 }
 
 std::vector<uint8_t> RpcServer::DispatchRequest(uint16_t op, const uint8_t* payload, size_t len) {
@@ -559,20 +569,6 @@ Expected<std::vector<uint8_t>> RpcClient::Call(uint16_t op, const std::vector<ui
     if (!RecvFrame(fd_, &resp_op, &resp) || resp_op != op) return fail("RPC recv failed");
     return resp;
 }
-
-namespace {
-
-Expected<ByteReader> DecodeStatusReply(const std::vector<uint8_t>& resp, const char* op_name) {
-    ByteReader reader(resp.data(), resp.size());
-    Status st;
-    if (!reader.ReadStatus(&st)) {
-        return Status::Error(ErrorCode::kRpcError, std::string("malformed ") + op_name + " reply");
-    }
-    if (!st.ok()) return st;
-    return reader;
-}
-
-}  // namespace
 
 Expected<SessionReply> RpcClient::StartGatherPushSession(const GatherPushRequest& request) {
     ByteWriter writer;

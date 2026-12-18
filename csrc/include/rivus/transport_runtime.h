@@ -99,17 +99,17 @@ public:
     TransportRuntime(const TransportRuntime&) = delete;
     TransportRuntime& operator=(const TransportRuntime&) = delete;
 
-    // --- Local source memory region registration (bounds validation + optional MR) ---
+    // Local source memory region registration (bounds validation + optional MR).
     Status RegisterSourceRegion(uint64_t base_addr, uint64_t size_bytes, bool register_mr = true);
     Status UnregisterSourceRegion(uint64_t base_addr);
 
     // Remaining rail bandwidth (bytes/s) not allocated to active foreground sessions.
     uint64_t RemainingBandwidth(const std::string& rail_hint = {}) const;
 
-    // --- 1. Gather push session (scattered host pages -> GatherBufferPool -> GPU ring) ---
+    // Gather push session (scattered host pages -> GatherBufferPool -> GPU ring).
     Expected<SessionReply> StartGatherPushSession(const GatherPushRequest& request);
 
-    // --- 2. Direct push session (contiguous GPU/CPU blocks -> peer, zero CPU gather) ---
+    // Direct push session (contiguous GPU/CPU blocks -> peer, zero CPU gather).
     Expected<SessionReply> StartDirectPushSession(const DirectPushConfig& config);
     // Pushes contiguous blocks synchronously; timeout_ms == 0 uses the runtime default (120 s).
     Status PushRanges(
@@ -117,11 +117,11 @@ public:
     // One-shot convenience wrapper: StartDirectPushSession + PushRanges + EndSession.
     Status DirectPush(const DirectPushRequest& request);
 
-    // --- 3. Unified session control (applies to both GatherPush and DirectPush sessions) ---
+    // Unified session control (applies to both GatherPush and DirectPush sessions).
     Expected<RateStatus> SetSessionRate(uint64_t session_id, uint64_t bytes_per_sec);
     Status EndSession(uint64_t session_id);
 
-    // --- 4. Lifecycle & peer recovery ---
+    // Lifecycle and peer recovery.
     Status ResetPeer(const std::string& peer_endpoint);
     void DrainAllSessions();
 
@@ -142,7 +142,8 @@ private:
     Expected<Rail*> GetOrCreateRail(const std::string& rail_hint);  // requires mutex_
     Status EnsureGatherResources(Rail& rail);                       // requires mutex_
     void StartRail(Rail& rail);
-    void StopRail(Rail& rail);
+    void StopRailThreads(Rail& rail);
+    void ReleaseRailResources(Rail& rail);
     void RunRail(Rail& rail);
     void ApplySessionControls(Rail& rail, uint64_t now_ns);
     void AllocateBufferShares(Rail& rail);                 // requires rail.control_mutex
@@ -158,7 +159,8 @@ private:
     void RunGatherWorker(Rail& rail, GatherWorker& worker);
     void FinishGatherSession(Rail& rail, GatherSession& session);
 
-    Expected<SegmentHandle> GetOrOpenSegment(const std::string& endpoint);
+    Expected<SegmentHandle> AcquireSegment(const std::string& endpoint);
+    void ReleaseSegment(SegmentHandle handle);
     void InvalidateSegment(const std::string& endpoint);
     Status WarmupConnection(GatherSession& session, SegmentHandle segment);
     Expected<BatchHandle> SubmitDoorbell(
@@ -180,12 +182,15 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable session_done_cv_;
+    // Declared before gather_sessions_ and direct_sessions_ so rails outlive sessions on teardown.
+    std::map<std::string, std::unique_ptr<Rail>> rails_;
     std::unordered_map<uint64_t, std::shared_ptr<GatherSession>> gather_sessions_;
     std::unordered_map<uint64_t, std::shared_ptr<DirectSession>> direct_sessions_;
     std::map<std::string, SegmentHandle> segment_cache_;
+    std::unordered_map<SegmentHandle, size_t> segment_refs_;
+    std::unordered_set<SegmentHandle> retired_segments_;
     std::map<std::string, std::unordered_set<int>> warmed_endpoints_;
     std::atomic<uint64_t> next_session_id_{1};
-    std::map<std::string, std::unique_ptr<Rail>> rails_;
 };
 
 }  // namespace rivus

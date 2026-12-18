@@ -1,0 +1,848 @@
+"""Unit and GPU end-to-end tests for MooncakeControlClient and RivusStore."""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+import torch
+
+from rivus.kv_spec import KVBuffer, KVPoolSpec
+from rivus.mooncake_control import (
+    MooncakeConfig,
+    MooncakeControlClient,
+    PeerEndpoint,
+    parse_byte_size,
+)
+from rivus.prefix_load import RingConfig
+from rivus.store import (
+    LoadRequest,
+    RivusStore,
+    _build_pool_layout_meta,
+    _compute_layout_namespace,
+)
+from rivus.transport import RivusTransport
+
+
+@dataclass
+class _FakeBufferDesc:
+    transport_endpoint: str
+    buffer_address: int
+    size: int
+
+
+@dataclass
+class _FakeMemoryDesc:
+    buffer_descriptor: _FakeBufferDesc
+
+
+class _FakeReplicaDesc:
+    def __init__(
+        self,
+        endpoint: str,
+        addr: int,
+        size: int,
+        *,
+        is_memory: bool = True,
+        status: str = "COMPLETE",
+    ) -> None:
+        self._is_memory = is_memory
+        self.status = status
+        self._mem = _FakeMemoryDesc(_FakeBufferDesc(endpoint, addr, size))
+
+    def is_memory_replica(self) -> bool:
+        return self._is_memory
+
+    def get_memory_descriptor(self) -> _FakeMemoryDesc:
+        return self._mem
+
+
+class _InMemoryMooncakeStore:
+    """In-process fake matching official MooncakeDistributedStore Python signatures."""
+
+    def __init__(self, segment_name: str, transport_endpoint: str) -> None:
+        self._segment_name = segment_name
+        self._transport_endpoint = transport_endpoint
+        self._lock = threading.Lock()
+        self._kv_bytes: dict[str, bytes] = {}
+        self._pinned_objects: dict[str, tuple[torch.Tensor, str]] = {}
+        self.last_put_configs: list[Any] = []
+        self.last_lookup_keys: list[str] = []
+        self.put_gate: threading.Event | None = None
+        self.put_override_rcs: list[int] | None = None
+        self.closed = False
+
+    def get_hostname(self) -> str:
+        return self._segment_name
+
+    def put(self, key: str, value: bytes) -> int:
+        with self._lock:
+            self._kv_bytes[key] = bytes(value)
+        return 0
+
+    def get(self, key: str) -> bytes:
+        with self._lock:
+            return self._kv_bytes.get(key, b"")
+
+    def remove(self, key: str, force: bool = False) -> int:
+        with self._lock:
+            self._kv_bytes.pop(key, None)
+            self._pinned_objects.pop(key, None)
+        return 0
+
+    def inject_host_object(self, key: str, tensor: torch.Tensor, endpoint: str) -> None:
+        with self._lock:
+            self._pinned_objects[key] = (tensor, endpoint)
+
+    def batch_put_from(
+        self,
+        keys: list[str],
+        buffer_ptrs: list[int],
+        sizes: list[int],
+        config: Any,
+    ) -> list[int]:
+        if self.put_gate is not None:
+            self.put_gate.wait(timeout=5.0)
+        self.last_put_configs.append(config)
+        assert not config.prefer_alloc_in_same_node, (
+            "official Mooncake batch_put_from rejects prefer_alloc_in_same_node=True"
+        )
+        if self.put_override_rcs is not None:
+            return list(self.put_override_rcs)
+
+        libcudart = ctypes.CDLL("libcudart.so")
+        libcudart.cudaMemcpy.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        libcudart.cudaMemcpy.restype = ctypes.c_int
+
+        results = []
+        for key, ptr, sz in zip(keys, buffer_ptrs, sizes):
+            host_buf = torch.empty(sz, dtype=torch.uint8, pin_memory=True)
+            rc = libcudart.cudaMemcpy(
+                ctypes.c_void_p(host_buf.data_ptr()),
+                ctypes.c_void_p(ptr),
+                ctypes.c_size_t(sz),
+                ctypes.c_int(2),  # cudaMemcpyDeviceToHost
+            )
+            if rc != 0:
+                results.append(-1)
+                continue
+            with self._lock:
+                self._pinned_objects[key] = (host_buf, self._transport_endpoint)
+            results.append(0)
+        return results
+
+    def batch_get_replica_desc(self, keys: list[str]) -> dict[str, list[_FakeReplicaDesc]]:
+        self.last_lookup_keys = list(keys)
+        out: dict[str, list[_FakeReplicaDesc]] = {}
+        with self._lock:
+            for key in keys:
+                entry = self._pinned_objects.get(key)
+                if entry is not None:
+                    buf, ep = entry
+                    out[key] = [_FakeReplicaDesc(ep, buf.data_ptr(), buf.numel())]
+        return out
+
+    def close(self) -> int:
+        self.closed = True
+        return 0
+
+
+class _FakeTransferEngine:
+    def __init__(self, rpc_port: int) -> None:
+        self._port = rpc_port
+
+    def get_rpc_port(self) -> int:
+        return self._port
+
+
+def test_parse_byte_size_and_mooncake_config():
+    assert parse_byte_size(1024) == 1024
+    assert parse_byte_size("16gb") == 16 * (1 << 30)
+    assert parse_byte_size(" 512 MB ") == 512 * (1 << 20)
+    assert parse_byte_size("64kb") == 64 * 1024
+    assert parse_byte_size("2tb") == 2 * (1 << 40)
+    with pytest.raises(ValueError):
+        parse_byte_size(-1)
+    with pytest.raises(ValueError):
+        parse_byte_size("gb")
+
+    cfg = MooncakeConfig.from_dict(
+        {
+            "master_server_address": "10.0.0.1:50051",
+            "local_hostname": "10.0.0.2",
+            "global_segment_size": "8gb",
+            "local_buffer_size": "32mb",
+            "enable_embedded_master": "false",
+            "rpc_port_offset": 1000,
+        }
+    )
+    assert cfg.global_segment_size == 8 * (1 << 30)
+    assert cfg.local_buffer_size == 32 * (1 << 20)
+    assert cfg.rpc_port_offset == 1000
+    assert not cfg.enable_embedded_master
+
+    with pytest.raises(ValueError, match="int or string"):
+        parse_byte_size(True)
+    with pytest.raises(ValueError, match="master_server_address"):
+        MooncakeConfig()
+    with pytest.raises(ValueError, match="local_hostname"):
+        MooncakeConfig(master_server_address="10.0.0.1:50051")
+    local_cfg = MooncakeConfig(master_server_address="127.0.0.1:50051")
+    assert local_cfg.local_hostname == "127.0.0.1"
+    emb = MooncakeConfig(enable_embedded_master=True)
+    assert emb.enable_embedded_master
+    assert emb.local_hostname == "127.0.0.1"
+
+
+def test_mooncake_control_client_peer_discovery_and_replica_selection():
+    fake_te = _FakeTransferEngine(rpc_port=16639)
+    # Segment name host (10.0.0.1) overrides MooncakeConfig.local_hostname (10.0.0.99).
+    fake_store = _InMemoryMooncakeStore(
+        segment_name="10.0.0.1:13795",
+        transport_endpoint="10.0.0.1:16639",
+    )
+    cfg = MooncakeConfig(
+        master_server_address="10.0.0.1:50051",
+        local_hostname="10.0.0.99",
+        rpc_port_offset=2000,
+    )
+
+    with MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_store) as client:
+        assert client.segment_name == "10.0.0.1:13795"
+        assert client.transport_endpoint == "10.0.0.1:16639"
+
+        client.publish_peer("10.0.0.1:23000", 11, 22)
+        peer = client.resolve_peer("10.0.0.1:16639")
+        assert peer == PeerEndpoint("10.0.0.1:16639", "10.0.0.1:23000", 11, 22)
+
+        # Update underlying store and verify cache vs refresh=True.
+        fake_store.put("rivus:peer:10.0.0.1:16639", b'{"rpc_addr":"10.0.0.1:23001","epoch":[3,4]}')
+        assert client.resolve_peer("10.0.0.1:16639").rpc_addr == "10.0.0.1:23000"
+        refreshed = client.resolve_peer("10.0.0.1:16639", refresh=True)
+        assert refreshed == PeerEndpoint("10.0.0.1:16639", "10.0.0.1:23001", 3, 4)
+
+        # Fallback via rpc_port_offset must not poison _peer_cache with synthetic Epoch(0, 0).
+        fallback = client.resolve_peer("10.0.0.2:15000")
+        assert fallback == PeerEndpoint("10.0.0.2:15000", "10.0.0.2:17000", 0, 0)
+        assert "10.0.0.2:15000" not in client._peer_cache
+
+        # Removing a peer key and calling refresh=True must evict stale cache entries.
+        fake_store.remove("rivus:peer:10.0.0.1:16639", True)
+        fallback_after_del = client.resolve_peer("10.0.0.1:16639", refresh=True)
+        assert fallback_after_del == PeerEndpoint("10.0.0.1:16639", "10.0.0.1:18639", 0, 0)
+        assert "10.0.0.1:16639" not in client._peer_cache
+
+        # Deduplication and length validation on lookup / batch_put_from.
+        client.lookup_replicas(["k1", "k2", "k1"])
+        assert fake_store.last_lookup_keys == ["k1", "k2"]
+        with pytest.raises(ValueError, match="length mismatch"):
+            client.batch_put_from(["k1", "k2"], [0x1000], [64])
+
+        # Replica selection ignores disk/incomplete replicas and prefers local endpoint.
+        fake_store.batch_get_replica_desc = lambda keys: {  # type: ignore[method-assign]
+            "k_local": [
+                _FakeReplicaDesc("10.0.0.2:16639", 0x1000, 256),
+                _FakeReplicaDesc("10.0.0.1:16639", 0x2000, 256),
+            ],
+            "k_skip": [
+                _FakeReplicaDesc("10.0.0.1:16639", 0x3000, 256, is_memory=False),
+                _FakeReplicaDesc("10.0.0.1:16639", 0x4000, 256, status="PROCESSING"),
+            ],
+        }
+        hits = client.lookup_replicas(["k_local", "k_skip"])
+        assert set(hits.keys()) == {"k_local"}
+        assert hits["k_local"].transport_endpoint == "10.0.0.1:16639"
+        assert hits["k_local"].buffer_address == 0x2000
+
+
+def test_layout_namespace_tp_key_isolation_and_advertised_rpc():
+    t_fp16 = [torch.empty((8, 16), dtype=torch.float16) for _ in range(2)]
+    t_bf16 = [torch.empty((8, 16), dtype=torch.bfloat16) for _ in range(2)]
+
+    gqa_fp16 = KVPoolSpec(
+        "kv",
+        [KVBuffer(t_fp16, {0: 0, 1: 1}, 4)],
+        page_tokens=4,
+        num_layers=2,
+        rank_replicated=False,
+    )
+    gqa_bf16 = KVPoolSpec(
+        "kv",
+        [KVBuffer(t_bf16, {0: 0, 1: 1}, 4)],
+        page_tokens=4,
+        num_layers=2,
+        rank_replicated=False,
+    )
+    mla_rep = KVPoolSpec(
+        "kv",
+        [KVBuffer(t_fp16, {0: 0, 1: 1}, 4)],
+        page_tokens=4,
+        num_layers=2,
+        rank_replicated=True,
+        sharding_mode="replicated",
+    )
+
+    # Same byte width but different dtypes must hash to distinct namespaces.
+    assert _compute_layout_namespace([gqa_fp16], 2, "ns") != _compute_layout_namespace(
+        [gqa_bf16], 2, "ns"
+    )
+    # GQA pools bind to tp_size and isolate each rank into its own shard_id.
+    assert _compute_layout_namespace([gqa_fp16], 2, "ns") != _compute_layout_namespace(
+        [gqa_fp16], 4, "ns"
+    )
+    assert _build_pool_layout_meta(0, gqa_fp16, tp_size=4, tp_rank=0).shard_id == 0
+    assert _build_pool_layout_meta(0, gqa_fp16, tp_size=4, tp_rank=2).shard_id == 2
+    # Replicated MLA pools share shard_id 0 and namespace across TP sizes.
+    assert _compute_layout_namespace([mla_rep], 2, "ns") == _compute_layout_namespace(
+        [mla_rep], 8, "ns"
+    )
+    assert _build_pool_layout_meta(0, mla_rep, tp_size=8, tp_rank=5).shard_id == 0
+
+    # Wildcard (or wildcard-bound loopback) addresses rewrite to routable host + bound port,
+    # while an explicit routable IP on an injected transport is preserved untouched.
+    assert (
+        RivusStore._advertised_rpc_addr("127.0.0.1:41234", "10.0.0.5", rewrite_loopback=True)
+        == "10.0.0.5:41234"
+    )
+    assert RivusStore._advertised_rpc_addr("0.0.0.0:41234", "10.0.0.5:9000") == "10.0.0.5:41234"
+    assert (
+        RivusStore._advertised_rpc_addr("10.0.0.9:23000", "10.0.0.5", rewrite_loopback=True)
+        == "10.0.0.9:23000"
+    )
+    assert RivusStore._advertised_rpc_addr("127.0.0.1:41234", "10.0.0.5") == "127.0.0.1:41234"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_rivus_store_offload_lookup_and_load_roundtrip():
+    pytest.importorskip("rivus._C")
+    from tests.test_transport import _SimulatedGatherRuntime
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, total_pages = 6, 4, 16
+    k_row_bytes, v_row_bytes, swa_row_bytes = 32, 64, 32
+
+    src_k = [
+        torch.randint(
+            0, 256, (total_pages * page_tokens, k_row_bytes), dtype=torch.uint8, device=device
+        )
+        for _ in range(num_layers)
+    ]
+    src_v = [
+        torch.randint(
+            0, 256, (total_pages * page_tokens, v_row_bytes), dtype=torch.uint8, device=device
+        )
+        for _ in range(num_layers)
+    ]
+    src_swa = [
+        torch.randint(
+            0, 256, (total_pages * page_tokens, swa_row_bytes), dtype=torch.uint8, device=device
+        )
+        for _ in range(num_layers // 2)
+    ]
+
+    kv_pool = KVPoolSpec(
+        name="kv",
+        buffers=[
+            KVBuffer(src_k, {i: i for i in range(num_layers)}, page_tokens),
+            KVBuffer(src_v, {i: i for i in range(num_layers)}, page_tokens),
+        ],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+    )
+    swa_pool = KVPoolSpec(
+        name="swa",
+        buffers=[
+            KVBuffer(src_swa, {2 * i: i for i in range(num_layers // 2)}, page_tokens),
+        ],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+    )
+
+    truth_k = [t.clone() for t in src_k]
+    truth_v = [t.clone() for t in src_v]
+    truth_swa = [t.clone() for t in src_swa]
+
+    fake_te = _FakeTransferEngine(rpc_port=16639)
+    fake_mc = _InMemoryMooncakeStore("127.0.0.1:13795", "127.0.0.1:16639")
+    cfg = MooncakeConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
+    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+
+    sim_runtime = _SimulatedGatherRuntime(remaining_bytes_per_sec=20_000_000_000)
+    transport = RivusTransport(
+        [kv_pool, swa_pool],
+        nic="mlx5_0",
+        runtime=sim_runtime,
+        start_rpc_server=False,
+        receiver_endpoint=control.transport_endpoint,
+        ring_config=RingConfig(ring_bytes=128 * 1024, ring_slots=2, max_sources=4),
+        packer_max_pages=3,
+    )
+
+    # Deliberately omit packer_max_pages on RivusStore to verify it inherits transport's cap (3).
+    with RivusStore(
+        [kv_pool, swa_pool],
+        cfg,
+        nic="mlx5_0",
+        namespace="unit",
+        control_client=control,
+        transport=transport,
+    ) as store:
+        # 1) Offload 5 pages using CPU src_page_ids (most common engine call pattern) + chunking.
+        offload_pages = [11, 2, 14, 5, 0]
+        offload_ids_cpu = torch.tensor(offload_pages, dtype=torch.int64, device="cpu")
+        page_keys = [f"p{i}" for i in range(5)]
+
+        h_kv = store.offload("kv", page_keys, offload_ids_cpu)
+        h_swa = store.offload("swa", page_keys, offload_ids_cpu)
+        assert h_kv.wait(timeout_s=10.0)
+        assert h_swa.wait(timeout_s=10.0)
+        assert h_kv.ok and h_swa.ok
+        assert all(c.preferred_segments == ["127.0.0.1:13795"] for c in fake_mc.last_put_configs)
+
+        # Missing pool in multi-pool lookup must raise KeyError.
+        with pytest.raises(KeyError, match="missing pool"):
+            store.lookup("req-bad", {"kv": ["p0"]})
+
+        # 2) Lookup contiguous prefix and stash an extra request whose TP-min truncates to 0.
+        req1_keys = ["p0", "p1", "p2", "p_miss", "p3"]
+        assert store.lookup("req-1", {"kv": req1_keys, "swa": req1_keys}) == 3
+        assert store.lookup("req-2", {"kv": ["p3", "p4"], "swa": ["p3", "p4"]}) == 2
+        assert store.lookup("req-zero", {"kv": ["p0"], "swa": ["p0"]}) == 1
+        assert store.lookup("req-cancel", {"kv": ["p0"], "swa": ["p0"]}) == 1
+        store.cancel_lookup("req-cancel")
+
+        dst_pages_r1 = [8, 1]
+        dst_pages_r2 = [15, 6]
+        r1_tokens = torch.tensor(
+            [p * page_tokens + t for p in dst_pages_r1 for t in range(page_tokens)],
+            dtype=torch.int64,
+            device=device,
+        )
+        r2_tokens = torch.tensor(
+            [p * page_tokens + t for p in dst_pages_r2 for t in range(page_tokens)],
+            dtype=torch.int64,
+            device=device,
+        )
+
+        # Validation failures (duplicate request_id / bad indices) must not consume stashed lookups.
+        with pytest.raises(ValueError, match="duplicate request_id"):
+            store.start_load(
+                [
+                    LoadRequest("req-1", 2, {"kv": r1_tokens, "swa": r1_tokens}),
+                    LoadRequest("req-1", 2, {"kv": r1_tokens, "swa": r1_tokens}),
+                ]
+            )
+        assert "req-1" in store._pending_lookups
+
+        for p in dst_pages_r1 + dst_pages_r2:
+            for layer in range(num_layers):
+                src_k[layer][p * page_tokens : (p + 1) * page_tokens].zero_()
+                src_v[layer][p * page_tokens : (p + 1) * page_tokens].zero_()
+            for phys in range(num_layers // 2):
+                src_swa[phys][p * page_tokens : (p + 1) * page_tokens].zero_()
+
+        handle = store.start_load(
+            [
+                LoadRequest(
+                    "req-1", hit_pages=2, dst_token_indices={"kv": r1_tokens, "swa": r1_tokens}
+                ),
+                LoadRequest("req-zero", hit_pages=0, dst_token_indices={}),
+                LoadRequest(
+                    "req-2", hit_pages=2, dst_token_indices={"kv": r2_tokens, "swa": r2_tokens}
+                ),
+            ]
+        )
+        # TP-min=0 request must also have been evicted from _pending_lookups (no leak).
+        assert not store._pending_lookups
+
+        for layer in range(num_layers):
+            store.wait_layer(handle, layer)
+        store.finish_load(handle)
+        assert handle.done and handle.ok and not handle.cancelled
+        assert handle._dst_token_indices == {} and handle._sources == []
+        torch.cuda.synchronize()
+
+        expected_pairs = [
+            (offload_pages[0], dst_pages_r1[0]),
+            (offload_pages[1], dst_pages_r1[1]),
+            (offload_pages[3], dst_pages_r2[0]),
+            (offload_pages[4], dst_pages_r2[1]),
+        ]
+        for orig_p, dst_p in expected_pairs:
+            for layer in range(num_layers):
+                assert torch.equal(
+                    src_k[layer][dst_p * page_tokens : (dst_p + 1) * page_tokens],
+                    truth_k[layer][orig_p * page_tokens : (orig_p + 1) * page_tokens],
+                )
+                assert torch.equal(
+                    src_v[layer][dst_p * page_tokens : (dst_p + 1) * page_tokens],
+                    truth_v[layer][orig_p * page_tokens : (orig_p + 1) * page_tokens],
+                )
+            for phys in range(num_layers // 2):
+                assert torch.equal(
+                    src_swa[phys][dst_p * page_tokens : (dst_p + 1) * page_tokens],
+                    truth_swa[phys][orig_p * page_tokens : (orig_p + 1) * page_tokens],
+                )
+
+    transport.close()
+    control.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_rivus_store_multi_source_interleaved_hybrid_load():
+    """Verify multi-source load where Source A holds kv pages (0 swa) and Source B holds swa."""
+    pytest.importorskip("rivus._C")
+    from tests.test_transport import _make_pool, _SimulatedGatherRuntime
+
+    device = torch.device("cuda")
+    num_layers, page_tokens = 4, 4
+    kv_pool, kv_tensors = _make_pool("kv", num_layers, 8, page_tokens, 32)
+    swa_tensors = [
+        torch.zeros((8 * page_tokens, 64), dtype=torch.uint8, device=device)
+        for _ in range(num_layers // 2)
+    ]
+    swa_pool = KVPoolSpec(
+        "swa",
+        [KVBuffer(swa_tensors, {2 * i: i for i in range(num_layers // 2)}, page_tokens)],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+    )
+
+    fake_te = _FakeTransferEngine(rpc_port=16639)
+    fake_mc = _InMemoryMooncakeStore("10.0.0.1:13795", "10.0.0.1:16639")
+    cfg = MooncakeConfig(master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1")
+    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+
+    # Register two distinct remote peers in Mooncake Store metadata.
+    fake_mc.put("rivus:peer:10.0.0.2:16639", b'{"rpc_addr":"10.0.0.2:23000","epoch":[2,20]}')
+    fake_mc.put("rivus:peer:10.0.0.3:16639", b'{"rpc_addr":"10.0.0.3:23000","epoch":[3,30]}')
+
+    sim_remote_a = _SimulatedGatherRuntime()
+    sim_remote_b = _SimulatedGatherRuntime()
+    sim_local = _SimulatedGatherRuntime()
+
+    def rpc_factory(addr: str) -> Any:
+        if addr == "10.0.0.2:23000":
+            return sim_remote_a
+        if addr == "10.0.0.3:23000":
+            return sim_remote_b
+        raise AssertionError(f"unexpected rpc_addr {addr}")
+
+    transport = RivusTransport(
+        [kv_pool, swa_pool],
+        nic="mlx5_0",
+        runtime=sim_local,
+        start_rpc_server=False,
+        receiver_endpoint=control.transport_endpoint,
+        rpc_client_factory=rpc_factory,
+        ring_config=RingConfig(ring_bytes=128 * 1024, ring_slots=2, max_sources=4),
+    )
+
+    with RivusStore(
+        [kv_pool, swa_pool],
+        cfg,
+        nic="mlx5_0",
+        control_client=control,
+        transport=transport,
+    ) as store:
+        kv_page_bytes = num_layers * page_tokens * 32
+        swa_page_bytes = (num_layers // 2) * page_tokens * 64
+        kv_pages_host = [
+            torch.randint(0, 256, (kv_page_bytes,), dtype=torch.uint8, pin_memory=True)
+            for _ in range(2)
+        ]
+        swa_pages_host = [
+            torch.randint(0, 256, (swa_page_bytes,), dtype=torch.uint8, pin_memory=True)
+            for _ in range(2)
+        ]
+        # Page 0/1 kv live on 10.0.0.2 (0 swa pages); Page 0/1 swa live on 10.0.0.3 (0 kv pages).
+        for idx in range(2):
+            fake_mc.inject_host_object(
+                store.format_key("kv", f"p{idx}"), kv_pages_host[idx], "10.0.0.2:16639"
+            )
+            fake_mc.inject_host_object(
+                store.format_key("swa", f"p{idx}"), swa_pages_host[idx], "10.0.0.3:16639"
+            )
+
+        assert store.lookup("r-hybrid", {"kv": ["p0", "p1"], "swa": ["p0", "p1"]}) == 2
+        dst_pages = [5, 2]
+        dst_tokens = torch.tensor(
+            [p * page_tokens + t for p in dst_pages for t in range(page_tokens)],
+            dtype=torch.int64,
+            device=device,
+        )
+        handle = store.start_load(
+            [LoadRequest("r-hybrid", 2, {"kv": dst_tokens, "swa": dst_tokens})]
+        )
+        for layer in range(num_layers):
+            store.wait_layer(handle, layer)
+        store.finish_load(handle)
+        assert handle.done and handle.ok and not handle.cancelled
+        assert handle._dst_token_indices == {} and handle._sources == []
+        torch.cuda.synchronize()
+
+        for page_ord, dst_p in enumerate(dst_pages):
+            kv_obj = kv_pages_host[page_ord].view(num_layers, page_tokens, 32).to(device)
+            for layer in range(num_layers):
+                assert torch.equal(
+                    kv_tensors[layer][dst_p * page_tokens : (dst_p + 1) * page_tokens],
+                    kv_obj[layer],
+                )
+            swa_obj = swa_pages_host[page_ord].view(num_layers // 2, page_tokens, 64).to(device)
+            for phys in range(num_layers // 2):
+                assert torch.equal(
+                    swa_tensors[phys][dst_p * page_tokens : (dst_p + 1) * page_tokens],
+                    swa_obj[phys],
+                )
+
+    transport.close()
+    control.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_rivus_store_offload_errors_queue_full_and_close_drain():
+    pytest.importorskip("rivus._C")
+    from tests.test_transport import _make_pool, _SimulatedGatherRuntime
+
+    pool, _ = _make_pool("kv", 2, 8, 4, 32)
+    fake_te = _FakeTransferEngine(rpc_port=16639)
+    fake_mc = _InMemoryMooncakeStore("127.0.0.1:13795", "127.0.0.1:16639")
+    cfg = MooncakeConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
+    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+    transport = RivusTransport(
+        [pool],
+        nic="mlx5_0",
+        runtime=_SimulatedGatherRuntime(),
+        start_rpc_server=False,
+        receiver_endpoint=control.transport_endpoint,
+        ring_config=RingConfig(ring_bytes=16 * 1024, ring_slots=2, max_sources=2),
+    )
+
+    store = RivusStore(
+        [pool],
+        cfg,
+        nic="mlx5_0",
+        max_queued_offloads=1,
+        control_client=control,
+        transport=transport,
+    )
+    ids = torch.tensor([0, 1], dtype=torch.int64)
+
+    # 1) Short return list from batch_put_from must fail the offload handle (never silent ok).
+    fake_mc.put_override_rcs = []
+    h_short = store.offload("kv", ["k0", "k1"], ids)
+    assert not h_short.wait(timeout_s=5.0)
+    assert not h_short.ok and isinstance(h_short.error, RuntimeError)
+
+    # 2) Non-zero rc from batch_put_from fails the offload handle.
+    fake_mc.put_override_rcs = [0, -1]
+    h_err = store.offload("kv", ["k0", "k1"], ids)
+    assert not h_err.wait(timeout_s=5.0)
+    assert not h_err.ok and isinstance(h_err.error, RuntimeError)
+
+    # 3) Queue full fails immediately; close() drains in-flight and queued offloads cleanly.
+    fake_mc.put_override_rcs = None
+    gate = threading.Event()
+    fake_mc.put_gate = gate
+    h1 = store.offload("kv", ["q1"], torch.tensor([0], dtype=torch.int64))
+    h2 = store.offload("kv", ["q2"], torch.tensor([1], dtype=torch.int64))
+    h3 = store.offload("kv", ["q3"], torch.tensor([2], dtype=torch.int64))
+    # One of h2/h3 overflows max_queued_offloads=1 while h1 is blocked in put_gate.
+    handles = [h1, h2, h3]
+    if not any(h.done and not h.ok for h in handles):
+        # Worker may have already popped h1; enqueue one more to guarantee queue.Full.
+        handles.append(store.offload("kv", ["q4"], torch.tensor([3], dtype=torch.int64)))
+    assert any(h.done and not h.ok and "full" in str(h.error) for h in handles)
+
+    closer = threading.Thread(target=store.close)
+    closer.start()
+    gate.set()
+    closer.join(timeout=5.0)
+    assert not closer.is_alive()
+    assert h1.done and h1.ok
+
+    transport.close()
+    control.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.parametrize("error_name", ["EPOCH_MISMATCH", "RPC_ERROR"])
+def test_rivus_store_peer_error_invalidates_and_resets_once(error_name: str):
+    _C = pytest.importorskip("rivus._C")
+    from tests.test_transport import _make_pool, _make_rivus_error
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 2, 4, 32
+    page_bytes = page_tokens * row_bytes
+    pool, _ = _make_pool("kv", num_layers, 4, page_tokens, row_bytes)
+
+    remote_ep = "10.0.0.2:16639"
+    fake_te = _FakeTransferEngine(rpc_port=16639)
+    fake_mc = _InMemoryMooncakeStore("10.0.0.1:13795", "10.0.0.1:16639")
+    fake_mc.put(f"rivus:peer:{remote_ep}", b'{"rpc_addr":"10.0.0.2:23000","epoch":[1,2]}')
+    cfg = MooncakeConfig(master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1")
+    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+
+    err_code = getattr(_C.ErrorCode, error_name)
+    reset_peers: list[str] = []
+
+    class _LocalRuntime:
+        source_epoch = _C.Epoch(9, 9)
+
+        def remaining_bandwidth(self, rail_hint: str = "") -> int:
+            return 10_000_000_000
+
+        def reset_peer(self, ep: str) -> None:
+            reset_peers.append(ep)
+
+        def drain_all_sessions(self) -> None:
+            pass
+
+    class _FailingRemoteRpc:
+        def start_gather_push_session(self, req: Any) -> Any:
+            raise _make_rivus_error(err_code, f"injected {error_name}")
+
+        def end_session(self, sid: int) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    transport = RivusTransport(
+        [pool],
+        nic="mlx5_0",
+        runtime=_LocalRuntime(),
+        start_rpc_server=False,
+        receiver_endpoint=control.transport_endpoint,
+        rpc_client_factory=lambda addr: _FailingRemoteRpc(),
+        ring_config=RingConfig(ring_bytes=16 * 1024, ring_slots=2, max_sources=2),
+    )
+
+    with RivusStore(
+        [pool],
+        cfg,
+        nic="mlx5_0",
+        control_client=control,
+        transport=transport,
+    ) as store:
+        host_obj = torch.zeros(num_layers * page_bytes, dtype=torch.uint8, pin_memory=True)
+        fake_mc.inject_host_object(store.format_key("kv", "k0"), host_obj, remote_ep)
+        assert store.lookup("r0", ["k0"]) == 1
+
+        dst_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
+        # Single-pool LoadRequest accepts a bare tensor shorthand (matching lookup).
+        handle = store.start_load([LoadRequest("r0", 1, dst_tokens)])
+
+        # Standard caller pattern: wait_layer fails, then finally calls finish_load.
+        with pytest.raises(_C.RivusError) as exc_wait:
+            store.wait_layer(handle, 0)
+        assert exc_wait.value.code == err_code
+        with pytest.raises(_C.RivusError) as exc_fin:
+            store.finish_load(handle)
+        assert exc_fin.value.code == err_code
+        assert handle.done and not handle.ok and handle.error is not None
+
+        # Invalidation and reset_peer must fire exactly once per failed handle.
+        assert reset_peers == [remote_ep]
+        assert remote_ep not in control._peer_cache
+
+        # Start another failing load, close store before finish_load -> must NOT call reset_peer.
+        assert store.lookup("r1", ["k0"]) == 1
+        handle2 = store.start_load([LoadRequest("r1", 1, dst_tokens)])
+        store.close()
+        with pytest.raises(_C.RivusError) as exc_post_close:
+            store.finish_load(handle2)
+        assert exc_post_close.value.code == err_code
+        assert reset_peers == [remote_ep]
+
+    transport.close()
+    control.close()
+
+
+def test_page_offloader_cpu_lifecycle_and_validation():
+    from rivus.offload import PageOffloader
+
+    put_batches: list[list[str]] = []
+
+    def _pack(pool_name, ids, _ev):
+        n = int(ids.numel())
+        return [1000 + i for i in range(n)], [64] * n
+
+    def _put(keys, ptrs, sizes):
+        put_batches.append(list(keys))
+        return [0] * len(keys)
+
+    with PageOffloader(
+        {"kv": torch.device("cpu")},
+        pack_pages=_pack,
+        put_pages=_put,
+        available_bytes_per_sec=lambda: 1 << 40,
+        max_pages_per_chunk=2,
+    ) as offloader:
+        empty = offloader.submit("kv", [], torch.empty(0, dtype=torch.int64))
+        assert empty.done and empty.ok
+
+        h = offloader.submit("kv", ["k0", "k1", "k2"], torch.tensor([0, 1, 2], dtype=torch.int64))
+        assert h.wait(timeout_s=5.0) is True
+        assert h.done and h.ok and h.error is None
+        assert put_batches == [["k0", "k1"], ["k2"]]
+
+        with pytest.raises(KeyError, match="unknown pool"):
+            offloader.submit("bad", ["k"], torch.tensor([0], dtype=torch.int64))
+        with pytest.raises(ValueError, match="1D int64"):
+            offloader.submit("kv", ["k"], torch.tensor([0], dtype=torch.int32))
+        with pytest.raises(ValueError, match=r"len\(keys\)"):
+            offloader.submit("kv", ["k0", "k1"], torch.tensor([0], dtype=torch.int64))
+
+    with pytest.raises(RuntimeError, match="closed"):
+        offloader.submit("kv", ["k0"], torch.tensor([0], dtype=torch.int64))
+
+
+def test_live_official_mooncake_embedded_master_control_client():
+    """Smoke test against unmodified official MooncakeDistributedStore + TransferEngine."""
+    pytest.importorskip("mooncake.engine")
+    pytest.importorskip("mooncake.store")
+
+    cfg = MooncakeConfig(
+        local_hostname="127.0.0.1",
+        metadata_server="P2PHANDSHAKE",
+        protocol="tcp",
+        global_segment_size=16 * 1024 * 1024,
+        local_buffer_size=4 * 1024 * 1024,
+        enable_embedded_master=True,
+    )
+    with MooncakeControlClient(cfg) as client:
+        assert client.transfer_engine is not None
+        assert client.transport_endpoint.startswith("127.0.0.1:")
+        assert client.segment_name.startswith("127.0.0.1:")
+
+        client.publish_peer("127.0.0.1:23456", 99, 100)
+        resolved = client.resolve_peer(client.transport_endpoint, refresh=True)
+        assert resolved == PeerEndpoint(client.transport_endpoint, "127.0.0.1:23456", 99, 100)
+
+        buf = torch.arange(4096, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+        rc = client.transfer_engine.register_memory(buf.data_ptr(), buf.numel())
+        assert rc == 0
+        try:
+            put_rcs = client.batch_put_from(
+                ["rivus:live:page0"], [buf.data_ptr()], [buf.numel()], prefer_local=True
+            )
+            assert put_rcs == [0]
+            hits = client.lookup_replicas(["rivus:live:page0", "rivus:live:missing"])
+            assert list(hits.keys()) == ["rivus:live:page0"]
+            loc = hits["rivus:live:page0"]
+            assert loc.transport_endpoint == client.transport_endpoint
+            assert loc.size_bytes == buf.numel()
+            assert loc.buffer_address != 0
+            raw = ctypes.string_at(loc.buffer_address, loc.size_bytes)
+            assert raw == bytes(buf.numpy().tobytes())
+        finally:
+            client.transfer_engine.unregister_memory(buf.data_ptr())

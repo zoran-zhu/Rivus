@@ -10,7 +10,7 @@ The payload is the JSON body of GitHub's create-review API
         "body": "<the review: verdict, findings, reproduction>",
         "comments": [
             {"path": "python/rivus/transport.py", "line": 42, "side": "RIGHT", "body": "..."},
-            {"path": "cpp/src/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "..."},
+            {"path": "csrc/runtime/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "..."},
         ],
     }
 
@@ -66,8 +66,8 @@ TEMPLATE = """\
 
 | ID | Severity | Category | Location | Summary | Status | Posted |
 |---|---|---|---|---|---|---|
-| F1 | critical | correctness | `cpp/src/transport_runtime.cpp:42` | <one line> | confirmed | inline |
-| F2 | major | docs | `docs/source-zh/...` | <one line> | confirmed | here |
+| F1 | critical | correctness | `csrc/runtime/transport_runtime.cpp:42` | <one line> | confirmed | inline |
+| F2 | major | docs | `README.md:11` | <one line> | confirmed | here |
 
 #### F2 · major · docs: <plain title>
 
@@ -726,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
         ("update", "lint, then replace the body of a posted review"),
     ):
         cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument("--repo", dest="sub_repo", default="", help="owner/name of the PR's repo")
         cmd.add_argument("--pr", type=int, required=name != "lint", help="PR number")
         if name == "update":
             cmd.add_argument("--review", type=int, required=True, help="review id")
@@ -736,9 +737,13 @@ def main(argv: list[str] | None = None) -> int:
         print(TEMPLATE, end="")
         return 0
 
+    repo = args.sub_repo or args.repo
+    if args.pr and not repo:
+        p.error("--repo <owner/repo> is required when --pr is passed")
+
     with open(args.payload, encoding="utf-8") as fh:
         payload = json.load(fh)
-    pr = PullRequest(args.repo, args.pr) if args.pr else None
+    pr = PullRequest(repo, args.pr) if args.pr else None
     if args.cmd == "update":
         # Only the body changes; its findings table must match the inline
         # comments the review already holds, which sit on checked lines.

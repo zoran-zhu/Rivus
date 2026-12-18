@@ -1,0 +1,486 @@
+"""Zero-patch adapter for unmodified official Mooncake Store and TransferEngine."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import os
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from rivus.transport import format_host_port, infer_engine_endpoint, split_host_port
+
+logger = logging.getLogger(__name__)
+
+_PEER_KEY_PREFIX = "rivus:peer:"
+_BYTE_UNITS = (("tb", 1 << 40), ("gb", 1 << 30), ("mb", 1 << 20), ("kb", 1 << 10))
+_REPLICATE_CONFIG_CLS: type[Any] | None = None
+
+
+@dataclass(frozen=True)
+class MooncakeConfig:
+    """Connection and segment settings for official ``MooncakeDistributedStore``."""
+
+    master_server_address: str = ""
+    metadata_server: str = "P2PHANDSHAKE"
+    local_hostname: str = ""
+    protocol: str = "rdma"
+    device_name: str = ""
+    global_segment_size: int = 16 * 1024 * 1024 * 1024
+    local_buffer_size: int = 16 * 1024 * 1024
+    tenant_id: str = "default"
+    enable_embedded_master: bool = False
+    rpc_port_offset: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.enable_embedded_master and not self.master_server_address:
+            raise ValueError(
+                "master_server_address is required unless enable_embedded_master=True"
+            )
+        if not self.local_hostname:
+            master_host = split_host_port(self.master_server_address)[0]
+            if self.enable_embedded_master or master_host in ("127.0.0.1", "localhost", "::1"):
+                object.__setattr__(self, "local_hostname", "127.0.0.1")
+            else:
+                raise ValueError(
+                    "local_hostname is required when connecting to a remote master_server_address"
+                )
+        if not self.metadata_server:
+            raise ValueError("metadata_server must not be empty")
+        if self.global_segment_size < 0 or self.local_buffer_size < 0:
+            raise ValueError("segment and buffer sizes must be non-negative")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MooncakeConfig:
+        """Build ``MooncakeConfig`` from a JSON/config dictionary."""
+        converters: dict[str, Any] = {
+            "master_server_address": str,
+            "metadata_server": str,
+            "local_hostname": str,
+            "protocol": str,
+            "device_name": str,
+            "global_segment_size": parse_byte_size,
+            "local_buffer_size": parse_byte_size,
+            "tenant_id": str,
+            "enable_embedded_master": _parse_bool,
+            "rpc_port_offset": lambda v: int(v) if v is not None else None,
+        }
+        kwargs = {k: fn(data[k]) for k, fn in converters.items() if k in data}
+        return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class PeerEndpoint:
+    """Resolved Rivus RPC endpoint and process epoch for one Mooncake transport endpoint."""
+
+    transport_endpoint: str
+    rpc_addr: str
+    epoch_hi: int
+    epoch_lo: int
+
+
+@dataclass(frozen=True)
+class ReplicaLocation:
+    """One complete in-memory Mooncake replica (transport endpoint + host virtual address)."""
+
+    transport_endpoint: str
+    buffer_address: int
+    size_bytes: int
+
+
+class MooncakeControlClient:
+    """Zero-patch control client over official ``MooncakeDistributedStore`` and ``TransferEngine``.
+
+    Shares one ``TransferEngine`` between Mooncake Store and ``RivusTransport``, resolves
+    ``transport_endpoint -> (rpc_addr, epoch)`` via small Store metadata keys, and steers
+    ``batch_put_from`` to the local segment via ``preferred_segments``.
+    """
+
+    def __init__(
+        self,
+        config: MooncakeConfig,
+        *,
+        transfer_engine: Any = None,
+        store: Any = None,
+        device_index: int | None = None,
+    ) -> None:
+        self._config = config
+        self._peer_lock = threading.Lock()
+        self._peer_cache: dict[str, PeerEndpoint] = {}
+        self._published_peer_key: str | None = None
+        self._close_lock = threading.Lock()
+        self._closed = False
+
+        self._owns_store = store is None
+        self._numa_node = -1
+        self._transfer_engine: Any = transfer_engine
+        self._store: Any = None
+        try:
+            if store is not None:
+                self._store = store
+            else:
+                self._numa_node = setup_gpu_numa_hint(device_index)
+                if transfer_engine is None:
+                    from mooncake.engine import TransferEngine
+
+                    te = TransferEngine()
+                    rc = te.initialize(
+                        config.local_hostname,
+                        config.metadata_server,
+                        config.protocol,
+                        config.device_name,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"TransferEngine.initialize failed with rc={rc}")
+                    self._transfer_engine = te
+
+                from mooncake.store import MooncakeDistributedStore
+
+                st = MooncakeDistributedStore()
+                inner_engine = (
+                    self._transfer_engine.get_engine()
+                    if callable(getattr(self._transfer_engine, "get_engine", None))
+                    else self._transfer_engine
+                )
+                rc = st.setup(
+                    config.local_hostname,
+                    config.metadata_server,
+                    config.global_segment_size,
+                    config.local_buffer_size,
+                    config.protocol,
+                    config.device_name,
+                    config.master_server_address,
+                    engine=inner_engine,
+                    tenant_id=config.tenant_id,
+                    enable_embedded_master=config.enable_embedded_master,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"MooncakeDistributedStore.setup failed with rc={rc}")
+                self._store = st
+
+            # Note: segment_name (store.get_hostname) identifies this client's segment for
+            # preferred_segments, whereas transport_endpoint (host:te_rpc_port) is what
+            # ReplicaDescriptor.buffer_descriptor.transport_endpoint reports.
+            self._segment_name: str = str(self._store.get_hostname())
+            self._transport_endpoint = self._resolve_local_transport_endpoint()
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def config(self) -> MooncakeConfig:
+        return self._config
+
+    @property
+    def transfer_engine(self) -> Any:
+        return self._transfer_engine
+
+    @property
+    def store(self) -> Any:
+        return self._store
+
+    @property
+    def segment_name(self) -> str:
+        return self._segment_name
+
+    @property
+    def transport_endpoint(self) -> str:
+        return self._transport_endpoint
+
+    @property
+    def numa_node(self) -> int:
+        return self._numa_node
+
+    def publish_peer(self, rpc_addr: str, epoch_hi: int, epoch_lo: int) -> None:
+        """Publish this rank's Rivus RPC address and epoch under ``rivus:peer:<endpoint>``."""
+        self._ensure_open()
+        key = _peer_key(self._transport_endpoint)
+        payload = json.dumps(
+            {"rpc_addr": rpc_addr, "epoch": [int(epoch_hi), int(epoch_lo)]},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        # Remove any stale record from a previous process on the same endpoint before put.
+        self._remove_key_best_effort(key)
+        rc = self._store.put(key, payload)
+        if rc != 0:
+            raise RuntimeError(f"Mooncake store.put({key!r}) failed with rc={rc}")
+        peer = PeerEndpoint(
+            transport_endpoint=self._transport_endpoint,
+            rpc_addr=rpc_addr,
+            epoch_hi=int(epoch_hi),
+            epoch_lo=int(epoch_lo),
+        )
+        with self._peer_lock:
+            self._peer_cache[self._transport_endpoint] = peer
+            self._published_peer_key = key
+
+    def resolve_peer(
+        self, transport_endpoint: str, *, refresh: bool = False
+    ) -> PeerEndpoint | None:
+        """Look up ``(rpc_addr, epoch)`` for ``transport_endpoint`` with local caching."""
+        self._ensure_open()
+        if not refresh:
+            with self._peer_lock:
+                cached = self._peer_cache.get(transport_endpoint)
+            if cached is not None:
+                return cached
+
+        raw = self._store.get(_peer_key(transport_endpoint))
+        if raw:
+            try:
+                data = json.loads(bytes(raw).decode("utf-8"))
+                epoch = data.get("epoch", [0, 0])
+                peer = PeerEndpoint(
+                    transport_endpoint=transport_endpoint,
+                    rpc_addr=str(data["rpc_addr"]),
+                    epoch_hi=int(epoch[0]),
+                    epoch_lo=int(epoch[1]),
+                )
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                logger.warning(
+                    "Rivus: ignoring malformed peer metadata for %r: %s", transport_endpoint, exc
+                )
+            else:
+                with self._peer_lock:
+                    self._peer_cache[transport_endpoint] = peer
+                return peer
+
+        if refresh:
+            self.invalidate_peer(transport_endpoint)
+
+        if self._config.rpc_port_offset is not None:
+            host_part, port_str = split_host_port(transport_endpoint)
+            if host_part and port_str.isdigit():
+                rpc_port = int(port_str) + self._config.rpc_port_offset
+                # Do not cache synthetic Epoch(0, 0) fallback so real peer metadata is picked up.
+                return PeerEndpoint(
+                    transport_endpoint=transport_endpoint,
+                    rpc_addr=format_host_port(host_part, rpc_port),
+                    epoch_hi=0,
+                    epoch_lo=0,
+                )
+
+        return None
+
+    def invalidate_peer(self, transport_endpoint: str) -> None:
+        """Evict ``transport_endpoint`` from the local peer cache."""
+        with self._peer_lock:
+            self._peer_cache.pop(transport_endpoint, None)
+
+    def lookup_replicas(self, keys: Sequence[str]) -> dict[str, ReplicaLocation]:
+        """Resolve keys to complete in-memory replicas, preferring this rank's endpoint."""
+        self._ensure_open()
+        if not keys:
+            return {}
+        unique_keys = list(dict.fromkeys(keys))
+        raw_descs = self._store.batch_get_replica_desc(unique_keys)
+        hits: dict[str, ReplicaLocation] = {}
+        local_ep = self._transport_endpoint
+        for key, desc_list in raw_descs.items():
+            chosen: ReplicaLocation | None = None
+            for desc in desc_list:
+                if not desc.is_memory_replica():
+                    continue
+                status = desc.status
+                # Support both enum ReplicaStatus.COMPLETE and mock string/name checks.
+                status_name = getattr(status, "name", str(status))
+                if status_name != "COMPLETE":
+                    continue
+                buf = desc.get_memory_descriptor().buffer_descriptor
+                ep = str(buf.transport_endpoint)
+                addr = int(buf.buffer_address)
+                size = int(buf.size)
+                if not ep or addr == 0 or size <= 0:
+                    continue
+                loc = ReplicaLocation(
+                    transport_endpoint=ep,
+                    buffer_address=addr,
+                    size_bytes=size,
+                )
+                if loc.transport_endpoint == local_ep:
+                    chosen = loc
+                    break
+                if chosen is None:
+                    chosen = loc
+            if chosen is not None:
+                hits[key] = chosen
+        return hits
+
+    def batch_put_from(
+        self,
+        keys: Sequence[str],
+        buffer_ptrs: Sequence[int],
+        sizes: Sequence[int],
+        *,
+        prefer_local: bool = True,
+    ) -> list[int]:
+        """Write objects directly from registered GPU/CPU buffers using preferred_segments."""
+        self._ensure_open()
+        if not (len(keys) == len(buffer_ptrs) == len(sizes)):
+            raise ValueError(
+                f"batch_put_from length mismatch: keys={len(keys)}, "
+                f"buffer_ptrs={len(buffer_ptrs)}, sizes={len(sizes)}"
+            )
+        if not keys:
+            return []
+        cfg = self._make_replicate_config(prefer_local=prefer_local)
+        return list(self._store.batch_put_from(list(keys), list(buffer_ptrs), list(sizes), cfg))
+
+    def close(self) -> None:
+        """Remove published peer metadata (best-effort) and close owned Mooncake store."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        with self._peer_lock:
+            pub_key = self._published_peer_key
+            self._published_peer_key = None
+            self._peer_cache.clear()
+        if pub_key is not None and self._store is not None:
+            self._remove_key_best_effort(pub_key)
+        if self._owns_store and self._store is not None:
+            self._store.close()
+
+    def __enter__(self) -> MooncakeControlClient:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _resolve_local_transport_endpoint(self) -> str:
+        fallback_host = (
+            split_host_port(self._segment_name)[0]
+            or split_host_port(self._config.local_hostname)[0]
+        )
+        endpoint = infer_engine_endpoint(self._transfer_engine, fallback_host=fallback_host)
+        return endpoint if endpoint is not None else self._segment_name
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("MooncakeControlClient is closed")
+
+    def _remove_key_best_effort(self, key: str) -> None:
+        remove_fn = getattr(self._store, "remove", None)
+        if callable(remove_fn):
+            try:
+                remove_fn(key, True)
+            except Exception:
+                pass
+
+    def _make_replicate_config(self, *, prefer_local: bool) -> Any:
+        cfg = _get_replicate_config_cls()()
+        cfg.replica_num = 1
+        # Official RealClient::batch_put_from rejects prefer_alloc_in_same_node=True.
+        cfg.prefer_alloc_in_same_node = False
+        cfg.preferred_segments = [self._segment_name] if prefer_local and self._segment_name else []
+        return cfg
+
+
+def parse_byte_size(value: int | str) -> int:
+    """Parse integer bytes or suffixed strings like ``'16gb'`` / ``'512mb'``."""
+    if isinstance(value, bool):
+        raise ValueError(f"byte size must be an int or string, got {value!r}")
+    if isinstance(value, int):
+        parsed = value
+    else:
+        s = value.strip().lower()
+        scale = 1
+        for suffix, unit_scale in _BYTE_UNITS:
+            if s.endswith(suffix):
+                s = s[: -len(suffix)].strip()
+                scale = unit_scale
+                break
+        parsed = int(s) * scale
+    if parsed < 0:
+        raise ValueError(f"byte size must be non-negative, got {value!r}")
+    return parsed
+
+
+def setup_gpu_numa_hint(device_index: int | None = None) -> int:
+    """Bind NUMA preference to the current GPU's PCIe NUMA node (best-effort)."""
+    existing = os.environ.get("MOONCAKE_PREFERRED_NUMA", "")
+    if existing.startswith("cpu:"):
+        try:
+            node = int(existing.split(":", 1)[1])
+            if node >= 0:
+                _try_bind_mooncake_numa(node)
+                return node
+        except ValueError:
+            pass
+
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return -1
+        dev = torch.cuda.current_device() if device_index is None else device_index
+        libcudart = ctypes.CDLL("libcudart.so")
+        buf = ctypes.create_string_buffer(64)
+        if libcudart.cudaDeviceGetPCIBusId(buf, 64, ctypes.c_int(dev)) != 0:
+            return -1
+        bus_id = buf.value.decode().lower()
+        with open(f"/sys/bus/pci/devices/{bus_id}/numa_node") as f:
+            node = int(f.read().strip())
+        if node >= 0:
+            os.environ["MOONCAKE_PREFERRED_NUMA"] = f"cpu:{node}"
+            _try_bind_mooncake_numa(node)
+            logger.info("Rivus NUMA hint: gpu %d (%s) -> cpu:%d", dev, bus_id, node)
+            return node
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.debug("Rivus NUMA hint unavailable: %s", exc)
+    return -1
+
+
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+        raise ValueError(f"invalid boolean value {value!r}")
+    return bool(value)
+
+
+def _peer_key(transport_endpoint: str) -> str:
+    return f"{_PEER_KEY_PREFIX}{transport_endpoint}"
+
+
+def _try_bind_mooncake_numa(node: int) -> None:
+    try:
+        from mooncake.store import bind_to_numa_node
+
+        bind_to_numa_node(node)
+    except Exception:
+        pass
+
+
+def _get_replicate_config_cls() -> type[Any]:
+    global _REPLICATE_CONFIG_CLS
+    if _REPLICATE_CONFIG_CLS is None:
+        try:
+            from mooncake.store import ReplicateConfig
+
+            _REPLICATE_CONFIG_CLS = ReplicateConfig
+        except ImportError:
+            _REPLICATE_CONFIG_CLS = _FallbackReplicateConfig
+    return _REPLICATE_CONFIG_CLS
+
+
+@dataclass
+class _FallbackReplicateConfig:
+    replica_num: int = 1
+    prefer_alloc_in_same_node: bool = False
+    preferred_segments: list[str] | None = None

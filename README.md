@@ -8,4 +8,4 @@ Rivus 是一个面向大语言模型推理的 **KV Cache 数据面传输引擎**
 - **逐层流水线流控**：通过接收端 pinned host memory 上的 doorbell/credit 与模型前向逐层重叠，GPU 只需极小固定接收显存（默认 4 个 layer slot）。
 - **多流量共享轨级调度**：同一张 NIC 轨上的 Prefix 回载、PD 分离传输和后台 Offload 共用带宽配额与 gather buffer，Prefix/PD 优先、credit 阻塞时让出带宽、Offload 仅消耗剩余带宽。
 - **TP 分片存储与还原**：支持 MLA/DSA 等跨 TP rank 重复 KV 按 `1/TP` 分片保存和传输，接收端经独立 NCCL 组 `AllGather` 后原地 scatter 进 GPU KV 池。
-- **独立可控的速率策略**：数据面本身只提供限速执行接口；上层计算感知速率预测拆成可选的 `policy/` 模块，默认零预热开箱可用。
+- **独立可控的速率策略**：数据面本身只提供限速执行接口；上层计算感知速率预测拆成可选的 `rate_policy.py` 模块，默认零预热开箱可用。

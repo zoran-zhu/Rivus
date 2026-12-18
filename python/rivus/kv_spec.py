@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 if TYPE_CHECKING:
     import torch
+
+_T = TypeVar("_T")
 
 ROW_ALIGNMENT_BYTES: int = 8
 SHARD_ALIGNMENT_BYTES: int = 16
@@ -18,27 +20,6 @@ _VALID_SHARDING_MODES: frozenset[str] = frozenset({"auto", "tp_sharded", "replic
 
 RegisterFn = Callable[[int, int], None]
 UnregisterFn = Callable[[int], None]
-
-
-def align_up(value: int, alignment: int) -> int:
-    """Round ``value`` up to the next multiple of ``alignment``."""
-    if alignment <= 0:
-        raise ValueError(f"alignment must be positive, got {alignment}")
-    if value < 0:
-        raise ValueError(f"value must be non-negative, got {value}")
-    return ((value + alignment - 1) // alignment) * alignment
-
-
-def compute_shard_bytes(full_page_bytes: int, num_shards: int) -> int:
-    """16-byte-aligned per-shard page width matching kv_ops.cu."""
-    if full_page_bytes <= 0:
-        raise ValueError(f"full_page_bytes must be positive, got {full_page_bytes}")
-    if num_shards <= 0:
-        raise ValueError(f"num_shards must be positive, got {num_shards}")
-    if num_shards == 1:
-        return full_page_bytes
-    unit = num_shards * SHARD_ALIGNMENT_BYTES
-    return ((full_page_bytes + unit - 1) // unit) * SHARD_ALIGNMENT_BYTES
 
 
 @dataclass(frozen=True)
@@ -211,3 +192,67 @@ class KVPoolSpec:
     def active_buffers(self, layer: int) -> list[int]:
         """Buffer indices that carry KV data on ``layer``."""
         return [idx for idx, buf in enumerate(self.buffers) if layer in buf.layer_mapping]
+
+
+def align_up(value: int, alignment: int) -> int:
+    """Round ``value`` up to the next multiple of ``alignment``."""
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+    if value < 0:
+        raise ValueError(f"value must be non-negative, got {value}")
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+def compute_shard_bytes(full_page_bytes: int, num_shards: int) -> int:
+    """16-byte-aligned per-shard page width matching kv_ops.cu."""
+    if full_page_bytes <= 0:
+        raise ValueError(f"full_page_bytes must be positive, got {full_page_bytes}")
+    if num_shards <= 0:
+        raise ValueError(f"num_shards must be positive, got {num_shards}")
+    if num_shards == 1:
+        return full_page_bytes
+    unit = num_shards * SHARD_ALIGNMENT_BYTES
+    return ((full_page_bytes + unit - 1) // unit) * SHARD_ALIGNMENT_BYTES
+
+
+def validate_packed_buffer(pool_name: str, buf_idx: int, buf: KVBuffer, owner: str) -> None:
+    """Validate that ``buf`` is tightly packed and 16B-aligned for contiguous GPU packing."""
+    if not buf.is_packed_contiguous:
+        raise ValueError(
+            f"pool {pool_name!r} buffer {buf_idx} must be tightly packed "
+            f"(row_stride_bytes == row_bytes) for {owner}"
+        )
+    if buf.full_page_bytes % SHARD_ALIGNMENT_BYTES != 0:
+        raise ValueError(
+            f"pool {pool_name!r} buffer {buf_idx} full_page_bytes ({buf.full_page_bytes}) "
+            f"must be a multiple of {SHARD_ALIGNMENT_BYTES}"
+        )
+    for layer_idx, tensor in enumerate(buf.layer_tensors):
+        if tensor.data_ptr() % SHARD_ALIGNMENT_BYTES != 0:
+            raise ValueError(
+                f"pool {pool_name!r} buffer {buf_idx} layer_tensors[{layer_idx}] data pointer "
+                f"(0x{tensor.data_ptr():x}) must be {SHARD_ALIGNMENT_BYTES}-byte aligned "
+                f"for {owner}"
+            )
+
+
+def normalize_pool_map(
+    pool_names: Sequence[str],
+    value: _T | dict[str, _T],
+    *,
+    context: str,
+) -> dict[str, _T]:
+    """Normalize a single-pool bare value or multi-pool dict and validate exact pool keys."""
+    if isinstance(value, dict):
+        provided = set(value)
+        expected = set(pool_names)
+        unknown = provided - expected
+        if unknown:
+            raise KeyError(f"unknown pool(s) in {context}: {sorted(unknown)}")
+        missing = expected - provided
+        if missing:
+            raise KeyError(f"missing pool(s) in {context}: {sorted(missing)}")
+        return value
+    if len(pool_names) != 1:
+        raise ValueError(f"multi-pool {context} requires dict[pool_name, value]")
+    return {pool_names[0]: value}

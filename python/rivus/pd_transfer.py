@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from bisect import bisect_left
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,8 +22,9 @@ from rivus.kv_spec import (
     UnregisterFn,
     align_up,
     compute_shard_bytes,
+    validate_packed_buffer,
 )
-from rivus.policy import UNLIMITED_RATE
+from rivus.rate_policy import UNLIMITED_RATE
 
 logger = logging.getLogger(__name__)
 
@@ -36,24 +39,35 @@ class PDSender:
         self._rail_hint = rail_hint
         self._lock = threading.Lock()
         self._closed = False
-        self._sessions: dict[int | str, int] = {}
-        self._cancelled_ids: dict[int | str, None] = {}
+        self._sessions: dict[str, int] = {}
+        self._cancelled_ids: dict[str, None] = {}
         self._cancel_executor: ThreadPoolExecutor | None = None
 
     def send(
         self,
         peer_endpoint: str,
-        src_addrs: list[int],
-        dst_addrs: list[int],
-        sizes: list[int],
-        request_id: int | str,
-        rate_bytes_per_sec: int = UNLIMITED_RATE,
-        timeout_ms: int = 30_000,
+        src_addrs: Sequence[int],
+        dst_addrs: Sequence[int],
+        sizes: Sequence[int],
+        request_id: str,
         *,
+        rate_bytes_per_sec: int = UNLIMITED_RATE,
+        timeout_s: float = 30.0,
         background: bool = False,
     ) -> None:
         """Push contiguous PD KV ranges over the shared rail ``RateController``."""
         from rivus import _C
+
+        if not request_id:
+            raise ValueError("request_id must not be empty")
+        if not (len(src_addrs) == len(dst_addrs) == len(sizes)):
+            raise ValueError(
+                f"src_addrs ({len(src_addrs)}), dst_addrs ({len(dst_addrs)}), and sizes "
+                f"({len(sizes)}) must have equal length"
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"timeout_s must be finite and positive, got {timeout_s}")
+        timeout_ms = max(1, int(round(timeout_s * 1000.0)))
 
         with self._lock:
             if self._closed:
@@ -91,7 +105,9 @@ class PDSender:
         try:
             if abort_reason is not None:
                 raise RuntimeError(abort_reason)
-            self._runtime.push_ranges(sid, src_addrs, dst_addrs, sizes, timeout_ms)
+            self._runtime.push_ranges(
+                sid, list(src_addrs), list(dst_addrs), list(sizes), timeout_ms
+            )
         except BaseException as exc:
             primary_error = exc
             raise
@@ -106,10 +122,10 @@ class PDSender:
                 if primary_error is None:
                     raise
                 logger.error(
-                    "Rivus: end_session(sid=%d) failed after send_pd error: %s", sid, end_exc
+                    "Rivus: end_session(sid=%d) failed after PDSender.send error: %s", sid, end_exc
                 )
 
-    def cancel(self, request_id: int | str, wait: bool = False) -> None:
+    def cancel(self, request_id: str, wait: bool = False) -> None:
         """Cancel an active (or racing) PD send session by ``request_id``."""
         with self._lock:
             if self._closed:
@@ -120,24 +136,25 @@ class PDSender:
                 if len(self._cancelled_ids) > _MAX_PENDING_PD_CANCELS:
                     del self._cancelled_ids[next(iter(self._cancelled_ids))]
                 return
-            if not wait and self._cancel_executor is None:
-                self._cancel_executor = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="rivus-cancel-pd"
-                )
-            executor = self._cancel_executor
+            if not wait:
+                if self._cancel_executor is None:
+                    self._cancel_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="rivus-cancel-pd"
+                    )
 
-        if wait:
-            self._runtime.end_session(sid)
-        else:
-            assert executor is not None
+                def _cancel_async() -> None:
+                    try:
+                        self._runtime.end_session(sid)
+                    except Exception as exc:
+                        logger.warning(
+                            "Rivus: async PDSender.cancel(%r) failed: %s", request_id, exc
+                        )
 
-            def _cancel_async() -> None:
-                try:
-                    self._runtime.end_session(sid)
-                except Exception as exc:
-                    logger.warning("Rivus: async cancel_pd(%r) failed: %s", request_id, exc)
+                # Submit under _lock so close() cannot shut down the executor concurrently.
+                self._cancel_executor.submit(_cancel_async)
+                return
 
-            executor.submit(_cancel_async)
+        self._runtime.end_session(sid)
 
     def close(self) -> None:
         """Reject new sends, end active sessions, and drain async cancellations."""
@@ -155,6 +172,48 @@ class PDSender:
                 logger.warning("Rivus: close() end_session(sid=%d) failed: %s", sid, exc)
         if executor is not None:
             executor.shutdown(wait=True)
+
+    def __enter__(self) -> PDSender:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    @staticmethod
+    def _resolve_request_id(request: str | PDReservation) -> str:
+        return request.request_id if isinstance(request, PDReservation) else request
+
+    def _alloc_range(self, state: _TargetState, num_pages: int) -> int:
+        """First-fit allocation of ``num_pages`` contiguous pages (requires ``self._lock``)."""
+        if num_pages == 0:
+            return 0
+        for idx, (start, end) in enumerate(state.free_ranges):
+            if end - start >= num_pages:
+                state.free_ranges[idx : idx + 1] = (
+                    [(start + num_pages, end)] if start + num_pages < end else []
+                )
+                return start
+        raise RuntimeError(
+            f"PDReceivePool out of contiguous capacity for target {state.name!r}: "
+            f"requested={num_pages}, free_ranges={state.free_ranges}"
+        )
+
+    @staticmethod
+    def _free_range(state: _TargetState, start: int, num_pages: int) -> None:
+        """Return ``[start, start + num_pages)`` and coalesce adjacent free ranges."""
+        if num_pages == 0:
+            return
+        end = start + num_pages
+        ranges = state.free_ranges
+        idx = bisect_left(ranges, (start, end))
+        if idx > 0 and ranges[idx - 1][1] == start:
+            idx -= 1
+            start = ranges[idx][0]
+            del ranges[idx]
+        if idx < len(ranges) and end == ranges[idx][0]:
+            end = ranges[idx][1]
+            del ranges[idx]
+        ranges.insert(idx, (start, end))
 
 
 class PDLayerSignal:
@@ -191,7 +250,7 @@ class PDLayerSignal:
         """Return count of completed layers (0 means none yet; ``L`` means 0..L-1 done)."""
         return int(self._tensor.item())
 
-    def wait_layer(
+    def wait(
         self,
         layer: int,
         timeout_s: float = 30.0,
@@ -200,6 +259,8 @@ class PDLayerSignal:
         """Spin-poll until 0-based ``layer`` has been published."""
         if not (0 <= layer < self._num_layers):
             raise ValueError(f"layer {layer} out of range [0, {self._num_layers})")
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"timeout_s must be finite and positive, got {timeout_s}")
         target = layer + 1
         deadline = time.perf_counter() + timeout_s
         while self.completed_layers() < target:
@@ -232,44 +293,6 @@ class PDReservation:
 
     request_id: str
     slices: dict[str, PDReservedSlice]
-
-
-@dataclass
-class _ActiveReservation:
-    reservation: PDReservation
-    dst_page_ids: dict[str, torch.Tensor] = field(default_factory=dict)
-    indices_event: torch.cuda.Event | None = None
-    restore_event: torch.cuda.Event | None = None
-    restore_submitted: threading.Event = field(default_factory=threading.Event)
-
-    def __post_init__(self) -> None:
-        self.restore_submitted.set()
-
-
-@dataclass(frozen=True)
-class _RawTarget:
-    name: str
-    layer_tensors: list[torch.Tensor]
-    full_page_bytes: int
-    shard_page_bytes: int
-    capacity_pages: int
-
-
-@dataclass
-class _TargetState:
-    name: str
-    num_layers: int
-    full_page_bytes: int
-    shard_page_bytes: int
-    page_stride_bytes: int
-    capacity_pages: int
-    base_addr: int
-    recv_view: torch.Tensor  # [capacity_pages, num_layers, shard_page_bytes] uint8 CUDA
-    dst_buf_ptrs: torch.Tensor  # [num_layers] int64 CUDA
-    free_ranges: list[tuple[int, int]]  # sorted disjoint half-open [start, end) page ranges
-    gather_lock: threading.Lock = field(default_factory=threading.Lock)
-    gather_scratch: torch.Tensor | None = None  # 1D uint8 CUDA for contiguous AllGather output
-    gather_event: torch.cuda.Event | None = None  # orders cross-stream reuse of gather_scratch
 
 
 class PDReceivePool:
@@ -306,17 +329,17 @@ class PDReceivePool:
                 f"got {sorted(resolved_shards)}"
             )
         self._num_shards = next(iter(resolved_shards))
-        if self._num_shards > 1 and tp_group is None:
-            raise ValueError("tp_group is required when num_shards > 1")
 
         device = pools[0].device
         if device.type != "cuda":
             raise ValueError(f"PDReceivePool requires CUDA tensors, got {device}")
         self._device = device
 
+        self._pool_targets: dict[str, tuple[str, ...]] = {}
         raw_targets = self._build_raw_targets(pools, capacity_pages)
         self._allocate_backing(raw_targets, pool_alignment_bytes)
         self._reservations: dict[str, _ActiveReservation] = {}
+        self._in_flight_events: dict[int, threading.Event] = {}
 
         if self._register_memory is not None:
             try:
@@ -326,9 +349,236 @@ class PDReceivePool:
                 self._targets.clear()
                 raise
 
+    @property
+    def num_shards(self) -> int:
+        return self._num_shards
+
+    @property
+    def target_names(self) -> tuple[str, ...]:
+        return tuple(self._targets.keys())
+
+    @property
+    def base_addr(self) -> int:
+        return self._base_addr
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    def target_names_for(self, pool_name: str) -> tuple[str, ...]:
+        """Return target keys for ``pool_name`` (``(pool_name,)`` or ``f'{pool_name}:{i}'``)."""
+        if pool_name not in self._pool_targets:
+            raise KeyError(f"unknown pool {pool_name!r}")
+        return self._pool_targets[pool_name]
+
+    def free_pages(self, target_name: str) -> int:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PDReceivePool is closed")
+            state = self._targets[target_name]
+            return sum(end - start for start, end in state.free_ranges)
+
+    def reserve(self, request_id: str, page_counts: dict[str, int]) -> PDReservation:
+        """Atomically reserve contiguous slices keyed by target name (``target_names_for``)."""
+        if not request_id:
+            raise ValueError("request_id must not be empty")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PDReceivePool is closed")
+            if request_id in self._reservations:
+                raise ValueError(f"request_id {request_id!r} is already reserved")
+            allocated: list[tuple[_TargetState, int, int]] = []
+            slices: dict[str, PDReservedSlice] = {}
+            try:
+                for name, count in page_counts.items():
+                    if name not in self._targets:
+                        raise KeyError(f"unknown PD target {name!r}")
+                    if count < 0:
+                        raise ValueError(f"negative page count {count} for target {name!r}")
+                    state = self._targets[name]
+                    start = self._alloc_range(state, count)
+                    allocated.append((state, start, count))
+                    stride = state.page_stride_bytes
+                    slices[name] = PDReservedSlice(
+                        name=name,
+                        start_page=start,
+                        num_pages=count,
+                        addr=state.base_addr + start * stride,
+                        size_bytes=count * stride,
+                    )
+            except Exception:
+                for state, start, count in allocated:
+                    self._free_range(state, start, count)
+                raise
+
+            res = PDReservation(request_id=request_id, slices=slices)
+            self._reservations[request_id] = _ActiveReservation(reservation=res)
+            return res
+
+    def bind_pages(
+        self, request: str | PDReservation, dst_page_ids: dict[str, torch.Tensor]
+    ) -> None:
+        """Bind destination GPU page IDs (1D ``int64``) keyed by target name."""
+        request_id = self._resolve_request_id(request)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PDReceivePool is closed")
+            active = self._reservations.get(request_id)
+            if active is None:
+                raise KeyError(f"unknown PD reservation {request_id!r}")
+            bound: dict[str, torch.Tensor] = {}
+            for name, slc in active.reservation.slices.items():
+                if name not in dst_page_ids:
+                    raise KeyError(f"missing dst_page_ids entry for target {name!r}")
+                ids = dst_page_ids[name]
+                if ids.ndim != 1 or ids.dtype != torch.int64:
+                    raise ValueError(f"dst_page_ids[{name!r}] must be a 1D int64 tensor")
+                if int(ids.numel()) != slc.num_pages:
+                    raise ValueError(
+                        f"dst_page_ids[{name!r}] length {ids.numel()} != "
+                        f"reserved num_pages {slc.num_pages}"
+                    )
+                bound[name] = (
+                    ids
+                    if ids.device == self._device and ids.is_contiguous()
+                    else ids.to(device=self._device, non_blocking=True).contiguous()
+                )
+            active.dst_page_ids = bound
+            # Order restore stream after current-stream writes to dst_page_ids.
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(self._device))
+            active.indices_event = ev
+
+    def restore(
+        self,
+        request: str | PDReservation,
+        stream: torch.cuda.Stream | None = None,
+    ) -> torch.cuda.Event:
+        """Restore received shards (with TP AllGather if sharded) into paged KV tensors."""
+        request_id = self._resolve_request_id(request)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("PDReceivePool is closed")
+            active = self._reservations.get(request_id)
+            if active is None:
+                raise KeyError(f"unknown PD reservation {request_id!r}")
+            slices = active.reservation.slices
+            if not active.dst_page_ids and any(s.num_pages > 0 for s in slices.values()):
+                raise RuntimeError(
+                    f"bind_pages must be called before restore for {request_id!r}"
+                )
+            active.restore_submitted.clear()
+            restore_key = id(active)
+            self._in_flight_events[restore_key] = active.restore_submitted
+            slices_snapshot = list(slices.items())
+            dst_ids_snapshot = dict(active.dst_page_ids)
+            indices_event = active.indices_event
+
+        exec_stream = (
+            stream if stream is not None else torch.cuda.current_stream(self._device)
+        )
+        kernels = load_kernels()
+        done_event = torch.cuda.Event()
+        launched_any = False
+
+        try:
+            with torch.cuda.stream(exec_stream):
+                if indices_event is not None:
+                    exec_stream.wait_event(indices_event)
+                for name, slc in slices_snapshot:
+                    if slc.num_pages == 0:
+                        continue
+                    state = self._targets[name]
+                    local_slice = state.recv_view[
+                        slc.start_page : slc.start_page + slc.num_pages
+                    ]
+                    dst_ids = dst_ids_snapshot[name]
+                    if self._num_shards == 1:
+                        launched_any = True
+                        kernels.scatter_contiguous_to_paged(
+                            state.dst_buf_ptrs,
+                            dst_ids,
+                            local_slice.unsqueeze(0),
+                            state.full_page_bytes,
+                        )
+                        continue
+                    launched_any = True
+                    self._restore_sharded_slice(state, local_slice, dst_ids, exec_stream, kernels)
+        finally:
+            if launched_any:
+                done_event.record(exec_stream)
+            with self._lock:
+                if launched_any:
+                    active.restore_event = done_event
+                self._in_flight_events.pop(restore_key, None)
+            active.restore_submitted.set()
+
+        if not launched_any:
+            done_event.record(exec_stream)
+        return done_event
+
+    def release(self, request: str | PDReservation) -> None:
+        """Drain any pending GPU restore and return the reservation's slices to the pool."""
+        request_id = self._resolve_request_id(request)
+        with self._lock:
+            active = self._reservations.pop(request_id, None)
+        if active is None:
+            return
+        active.restore_submitted.wait()
+        if active.restore_event is not None:
+            active.restore_event.synchronize()
+        with self._lock:
+            if self._closed:
+                return
+            for name, slc in active.reservation.slices.items():
+                state = self._targets.get(name)
+                if state is not None:
+                    self._free_range(state, slc.start_page, slc.num_pages)
+
+    def close(self) -> None:
+        """Drain active restore events, release all reservations, and unregister MR."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            pending_events = [active.restore_submitted for active in self._reservations.values()]
+            pending_events.extend(self._in_flight_events.values())
+            self._reservations.clear()
+
+        for ev in pending_events:
+            ev.wait()
+
+        first_error: Exception | None = None
+        try:
+            torch.cuda.synchronize(self._device)
+        except Exception as exc:
+            first_error = exc
+
+        try:
+            if self._unregister_memory is not None:
+                self._unregister_memory(self._base_addr)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        finally:
+            self._targets.clear()
+
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> PDReceivePool:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def _build_raw_targets(
         self, pools: list[KVPoolSpec], capacity_pages: dict[str, int]
     ) -> list[_RawTarget]:
+        pool_names = {pool.name for pool in pools}
+        unknown_caps = set(capacity_pages) - pool_names
+        if unknown_caps:
+            raise KeyError(f"unknown pool(s) in capacity_pages: {sorted(unknown_caps)}")
         raw_targets: list[_RawTarget] = []
         seen_names: set[str] = set()
         for pool in pools:
@@ -337,26 +587,20 @@ class PDReceivePool:
                     f"pool {pool.name!r} is on {pool.device}, expected {self._device}"
                 )
             if pool.name not in capacity_pages:
-                raise ValueError(f"missing capacity_pages entry for pool {pool.name!r}")
+                raise KeyError(f"missing capacity_pages entry for pool {pool.name!r}")
             cap = capacity_pages[pool.name]
             if cap <= 0:
                 raise ValueError(f"capacity_pages[{pool.name!r}] must be positive, got {cap}")
+            pool_target_names: list[str] = []
             for idx, buf in enumerate(pool.buffers):
-                if not buf.is_packed_contiguous:
-                    raise ValueError(
-                        f"pool {pool.name!r} buffer {idx} must be tightly packed for PDReceivePool"
-                    )
+                validate_packed_buffer(pool.name, idx, buf, "PDReceivePool")
                 full_bytes = buf.full_page_bytes
-                if full_bytes % SHARD_ALIGNMENT_BYTES != 0:
-                    raise ValueError(
-                        f"pool {pool.name!r} buffer {idx} full_page_bytes ({full_bytes}) "
-                        f"must be a multiple of {SHARD_ALIGNMENT_BYTES}"
-                    )
                 shard_bytes = compute_shard_bytes(full_bytes, self._num_shards)
                 target_name = pool.name if len(pool.buffers) == 1 else f"{pool.name}:{idx}"
                 if target_name in seen_names:
                     raise ValueError(f"duplicate PD target name {target_name!r}")
                 seen_names.add(target_name)
+                pool_target_names.append(target_name)
                 raw_targets.append(
                     _RawTarget(
                         name=target_name,
@@ -366,6 +610,7 @@ class PDReceivePool:
                         capacity_pages=cap,
                     )
                 )
+            self._pool_targets[pool.name] = tuple(pool_target_names)
         return raw_targets
 
     def _allocate_backing(
@@ -410,26 +655,46 @@ class PDReceivePool:
                 free_ranges=[(0, target.capacity_pages)],
             )
 
-    @property
-    def num_shards(self) -> int:
-        return self._num_shards
+    def _restore_sharded_slice(
+        self,
+        state: _TargetState,
+        local_slice: torch.Tensor,
+        dst_ids: torch.Tensor,
+        exec_stream: torch.cuda.Stream,
+        kernels: Any,
+    ) -> None:
+        with state.gather_lock:
+            if state.gather_event is not None:
+                exec_stream.wait_event(state.gather_event)
+            src_4d = self._ensure_gather_scratch(state, local_slice.size(0))
+            try:
+                torch.distributed.all_gather_into_tensor(
+                    src_4d, local_slice, group=self._tp_group
+                )
+                kernels.scatter_contiguous_to_paged(
+                    state.dst_buf_ptrs,
+                    dst_ids,
+                    src_4d,
+                    state.full_page_bytes,
+                )
+            finally:
+                gather_ev = torch.cuda.Event()
+                gather_ev.record(exec_stream)
+                state.gather_event = gather_ev
 
-    @property
-    def target_names(self) -> tuple[str, ...]:
-        return tuple(self._targets.keys())
+    def _ensure_gather_scratch(self, state: _TargetState, num_pages: int) -> torch.Tensor:
+        """Return a contiguous 4D ``[num_shards, num_pages, num_layers, shard_bytes]`` buffer."""
+        if state.gather_scratch is None:
+            cap_bytes = self._num_shards * state.capacity_pages * state.page_stride_bytes
+            state.gather_scratch = torch.empty(cap_bytes, dtype=torch.uint8, device=self._device)
+        needed_bytes = self._num_shards * num_pages * state.page_stride_bytes
+        return state.gather_scratch[:needed_bytes].view(
+            self._num_shards, num_pages, state.num_layers, state.shard_page_bytes
+        )
 
-    @property
-    def base_addr(self) -> int:
-        return self._base_addr
-
-    @property
-    def total_bytes(self) -> int:
-        return self._total_bytes
-
-    def free_pages(self, target_name: str) -> int:
-        with self._lock:
-            state = self._targets[target_name]
-            return sum(end - start for start, end in state.free_ranges)
+    @staticmethod
+    def _resolve_request_id(request: str | PDReservation) -> str:
+        return request.request_id if isinstance(request, PDReservation) else request
 
     def _alloc_range(self, state: _TargetState, num_pages: int) -> int:
         """First-fit allocation of ``num_pages`` contiguous pages (requires ``self._lock``)."""
@@ -463,216 +728,40 @@ class PDReceivePool:
             del ranges[idx]
         ranges.insert(idx, (start, end))
 
-    def reserve(self, request_id: str, page_counts: dict[str, int]) -> PDReservation:
-        """Atomically reserve contiguous receive slices for ``request_id``."""
-        if not request_id:
-            raise ValueError("request_id must not be empty")
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("PDReceivePool is closed")
-            if request_id in self._reservations:
-                raise ValueError(f"request_id {request_id!r} is already reserved")
-            for name, count in page_counts.items():
-                if name not in self._targets:
-                    raise KeyError(f"unknown PD target {name!r}")
-                if count < 0:
-                    raise ValueError(f"negative page count {count} for target {name!r}")
 
-            allocated: list[tuple[_TargetState, int, int]] = []
-            slices: dict[str, PDReservedSlice] = {}
-            try:
-                for name, count in page_counts.items():
-                    state = self._targets[name]
-                    start = self._alloc_range(state, count)
-                    allocated.append((state, start, count))
-                    stride = state.page_stride_bytes
-                    slices[name] = PDReservedSlice(
-                        name=name,
-                        start_page=start,
-                        num_pages=count,
-                        addr=state.base_addr + start * stride,
-                        size_bytes=count * stride,
-                    )
-            except Exception:
-                for state, start, count in allocated:
-                    self._free_range(state, start, count)
-                raise
+@dataclass
+class _ActiveReservation:
+    reservation: PDReservation
+    dst_page_ids: dict[str, torch.Tensor] = field(default_factory=dict)
+    indices_event: torch.cuda.Event | None = None
+    restore_event: torch.cuda.Event | None = None
+    restore_submitted: threading.Event = field(default_factory=threading.Event)
 
-            res = PDReservation(request_id=request_id, slices=slices)
-            self._reservations[request_id] = _ActiveReservation(reservation=res)
-            return res
+    def __post_init__(self) -> None:
+        self.restore_submitted.set()
 
-    def bind_pages(self, request_id: str, dst_page_ids: dict[str, torch.Tensor]) -> None:
-        """Bind destination GPU page IDs (1D ``int64`` tensors) for ``request_id``."""
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("PDReceivePool is closed")
-            active = self._reservations.get(request_id)
-            if active is None:
-                raise KeyError(f"unknown PD reservation {request_id!r}")
-            bound: dict[str, torch.Tensor] = {}
-            for name, slc in active.reservation.slices.items():
-                if name not in dst_page_ids:
-                    raise KeyError(f"missing dst_page_ids entry for target {name!r}")
-                ids = dst_page_ids[name]
-                if ids.ndim != 1 or ids.dtype != torch.int64:
-                    raise ValueError(f"dst_page_ids[{name!r}] must be a 1D int64 tensor")
-                if int(ids.numel()) != slc.num_pages:
-                    raise ValueError(
-                        f"dst_page_ids[{name!r}] length {ids.numel()} != "
-                        f"reserved num_pages {slc.num_pages}"
-                    )
-                bound[name] = (
-                    ids
-                    if ids.device == self._device and ids.is_contiguous()
-                    else ids.to(device=self._device, dtype=torch.int64, non_blocking=True)
-                    .contiguous()
-                )
-            active.dst_page_ids = bound
-            # Order forward_stream after current-stream writes to dst_page_ids.
-            ev = torch.cuda.Event()
-            ev.record(torch.cuda.current_stream(self._device))
-            active.indices_event = ev
 
-    def restore(
-        self,
-        request_id: str,
-        forward_stream: torch.cuda.Stream | None = None,
-    ) -> torch.cuda.Event:
-        """Restore received shards (with TP AllGather if sharded) into paged KV tensors."""
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("PDReceivePool is closed")
-            active = self._reservations.get(request_id)
-            if active is None:
-                raise KeyError(f"unknown PD reservation {request_id!r}")
-            slices = active.reservation.slices
-            if not active.dst_page_ids and any(s.num_pages > 0 for s in slices.values()):
-                raise RuntimeError(
-                    f"bind_pages must be called before restore for {request_id!r}"
-                )
-            active.restore_submitted.clear()
-            slices_snapshot = list(slices.items())
-            dst_ids_snapshot = dict(active.dst_page_ids)
-            indices_event = active.indices_event
+@dataclass(frozen=True)
+class _RawTarget:
+    name: str
+    layer_tensors: list[torch.Tensor]
+    full_page_bytes: int
+    shard_page_bytes: int
+    capacity_pages: int
 
-        stream = (
-            forward_stream
-            if forward_stream is not None
-            else torch.cuda.current_stream(self._device)
-        )
-        kernels = load_kernels()
-        done_event = torch.cuda.Event()
-        launched_any = False
 
-        try:
-            with torch.cuda.stream(stream):
-                if indices_event is not None:
-                    stream.wait_event(indices_event)
-                for name, slc in slices_snapshot:
-                    if slc.num_pages == 0:
-                        continue
-                    state = self._targets[name]
-                    local_slice = state.recv_view[
-                        slc.start_page : slc.start_page + slc.num_pages
-                    ]
-                    if self._num_shards == 1:
-                        launched_any = True
-                        kernels.scatter_contiguous_to_paged(
-                            state.dst_buf_ptrs,
-                            dst_ids_snapshot[name],
-                            local_slice.unsqueeze(0),
-                            state.full_page_bytes,
-                        )
-                    else:
-                        with state.gather_lock:
-                            if state.gather_event is not None:
-                                stream.wait_event(state.gather_event)
-                            src_4d = self._ensure_gather_scratch(state, slc.num_pages)
-                            launched_any = True
-                            try:
-                                torch.distributed.all_gather_into_tensor(
-                                    src_4d, local_slice, group=self._tp_group
-                                )
-                                kernels.scatter_contiguous_to_paged(
-                                    state.dst_buf_ptrs,
-                                    dst_ids_snapshot[name],
-                                    src_4d,
-                                    state.full_page_bytes,
-                                )
-                            finally:
-                                gather_ev = torch.cuda.Event()
-                                gather_ev.record(stream)
-                                state.gather_event = gather_ev
-        finally:
-            if launched_any:
-                done_event.record(stream)
-                with self._lock:
-                    active.restore_event = done_event
-            active.restore_submitted.set()
-
-        if not launched_any:
-            done_event.record(stream)
-        return done_event
-
-    def _ensure_gather_scratch(self, state: _TargetState, num_pages: int) -> torch.Tensor:
-        """Return a contiguous 4D ``[num_shards, num_pages, num_layers, shard_bytes]`` buffer."""
-        needed_bytes = self._num_shards * num_pages * state.page_stride_bytes
-        scratch = state.gather_scratch
-        if scratch is None or scratch.numel() < needed_bytes:
-            cap_bytes = self._num_shards * max(num_pages, state.capacity_pages) * (
-                state.page_stride_bytes
-            )
-            scratch = torch.empty(cap_bytes, dtype=torch.uint8, device=self._device)
-            state.gather_scratch = scratch
-        return scratch[:needed_bytes].view(
-            self._num_shards, num_pages, state.num_layers, state.shard_page_bytes
-        )
-
-    def release(self, request_id: str) -> None:
-        """Drain any pending GPU restore and return the reservation's slices to the pool."""
-        with self._lock:
-            active = self._reservations.pop(request_id, None)
-        if active is None:
-            return
-        active.restore_submitted.wait()
-        if active.restore_event is not None:
-            active.restore_event.synchronize()
-        with self._lock:
-            if self._closed:
-                return
-            for name, slc in active.reservation.slices.items():
-                state = self._targets.get(name)
-                if state is not None:
-                    self._free_range(state, slc.start_page, slc.num_pages)
-
-    def close(self) -> None:
-        """Drain active restore events, release all reservations, and unregister MR."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            pending = list(self._reservations.values())
-            self._reservations.clear()
-
-        for active in pending:
-            active.restore_submitted.wait()
-            if active.restore_event is not None:
-                active.restore_event.synchronize()
-
-        torch.cuda.synchronize(self._device)
-        first_error: Exception | None = None
-        if self._unregister_memory is not None:
-            try:
-                self._unregister_memory(self._base_addr)
-            except Exception as exc:
-                first_error = exc
-        self._targets.clear()
-        if first_error is not None:
-            raise first_error
-
-    def __enter__(self) -> PDReceivePool:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
+@dataclass
+class _TargetState:
+    name: str
+    num_layers: int
+    full_page_bytes: int
+    shard_page_bytes: int
+    page_stride_bytes: int
+    capacity_pages: int
+    base_addr: int
+    recv_view: torch.Tensor  # [capacity_pages, num_layers, shard_page_bytes] uint8 CUDA
+    dst_buf_ptrs: torch.Tensor  # [num_layers] int64 CUDA
+    free_ranges: list[tuple[int, int]]  # sorted disjoint half-open [start, end) page ranges
+    gather_lock: threading.Lock = field(default_factory=threading.Lock)
+    gather_scratch: torch.Tensor | None = None  # 1D uint8 CUDA for contiguous AllGather output
+    gather_event: torch.cuda.Event | None = None  # orders cross-stream reuse of gather_scratch

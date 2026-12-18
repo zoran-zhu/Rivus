@@ -27,7 +27,7 @@ python3 .agents/skills/docs/check.py FILE ...
 | Rule | Severity | Reports |
 |---|---|---|
 | `docs/broken-link` | major | a relative Markdown link `[text](target)` whose target file does not exist |
-| `docs/stale-name` | major | retired pre-rename identifiers (`RivelCache`, `RivusEngine`, `ReceiveRingTarget`, `PDTransferBuffer`, `PDLayerProgress`, `RailPacer`) |
+| `docs/stale-name` | major | retired pre-rename identifiers configured in `check.py` |
 | `docs/no-todo` | minor | unfinished `TODO`, `TBD`, or `FIXME` markers in changed lines |
 
 Then review changed pages manually:

@@ -18,6 +18,12 @@ Expected<SessionReply> TransportRuntime::StartDirectPushSession(const DirectPush
         return Status::Error(ErrorCode::kInvalidArgument, "peer_endpoint must be non-empty");
     }
 
+    const bool foreground = config.priority == TrafficPriority::kForeground;
+    if (foreground && config.requested_bytes_per_sec == 0) {
+        return Status::Error(
+            ErrorCode::kInvalidArgument, "requested_bytes_per_sec must be non-zero");
+    }
+
     Rail* rail = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -26,7 +32,7 @@ Expected<SessionReply> TransportRuntime::StartDirectPushSession(const DirectPush
         rail = *rail_res;
     }
 
-    auto seg = GetOrOpenSegment(config.peer_endpoint);
+    auto seg = AcquireSegment(config.peer_endpoint);
     if (!seg) return seg.status();
 
     auto session = std::make_shared<DirectSession>();
@@ -36,22 +42,21 @@ Expected<SessionReply> TransportRuntime::StartDirectPushSession(const DirectPush
     session->priority = config.priority;
     session->target_segment = *seg;
 
-    const bool foreground = config.priority == TrafficPriority::kForeground;
-    const uint64_t req_rate = foreground
-        ? (config.requested_bytes_per_sec ? config.requested_bytes_per_sec : kUnlimitedRate)
-        : 0;
+    const uint64_t req_rate = foreground ? config.requested_bytes_per_sec : 0;
     session->requested_bytes_per_sec.store(req_rate, std::memory_order_release);
 
     {
+        // Register in direct_sessions_ and rail->direct_sessions together under global lock order
+        // (mutex_ -> rail->control_mutex) so concurrent EndSession/DrainAllSessions cannot race.
         std::lock_guard<std::mutex> lock(mutex_);
         direct_sessions_.emplace(session->session_id, session);
-    }
-
-    if (foreground) {
-        {
+        if (foreground) {
             std::lock_guard<std::mutex> control(rail->control_mutex);
             rail->direct_sessions.push_back(session.get());
         }
+    }
+
+    if (foreground) {
         SyncDirectRates(*rail);
     }
 
@@ -98,7 +103,7 @@ Status TransportRuntime::PushRanges(
     if (is_background && config_.rate.enabled) bg_lock.lock();
 
     if (session->target_segment == kInvalidSegmentHandle) {
-        auto seg = GetOrOpenSegment(session->peer_endpoint);
+        auto seg = AcquireSegment(session->peer_endpoint);
         if (!seg) return seg.status();
         session->target_segment = *seg;
     }
@@ -153,7 +158,7 @@ Status TransportRuntime::PushRanges(
             auto batch = backend_->SubmitTransfers(std::span<const TransferOp>(&op, 1));
             if (!batch) {
                 InvalidateSegment(session->peer_endpoint);
-                session->target_segment = kInvalidSegmentHandle;
+                ReleaseSegment(std::exchange(session->target_segment, kInvalidSegmentHandle));
                 return batch.status();
             }
             session->bucket.Commit(count);
@@ -179,12 +184,16 @@ Status TransportRuntime::PushRanges(
             }
             // Wait until physical DMA finishes before freeing batch and returning buffers.
             Status free_status = FreeTransferBatch(*batch);
-            if (!free_status.ok() && xfer_status.ok()) {
+            if (!free_status.ok()) {
+                // Never mask an undrained DMA timeout behind a local cancellation status.
                 xfer_status = free_status;
             }
             if (!xfer_status.ok()) {
-                InvalidateSegment(session->peer_endpoint);
-                session->target_segment = kInvalidSegmentHandle;
+                if (xfer_status.code() != ErrorCode::kCancelled &&
+                    xfer_status.code() != ErrorCode::kTimeout) {
+                    InvalidateSegment(session->peer_endpoint);
+                    ReleaseSegment(std::exchange(session->target_segment, kInvalidSegmentHandle));
+                }
                 return xfer_status;
             }
             offset += count;

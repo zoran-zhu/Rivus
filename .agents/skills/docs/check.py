@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import route  # noqa: E402
 
+CODE_SPAN_RE = re.compile(r"`[^`]*`")
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 TODO_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b")
 STALE_NAMES = (
@@ -66,7 +67,7 @@ def check_file(path: str) -> list[route.Finding]:
                         f"unfinished '{m.group(0)}' marker in documentation",
                     )
                 )
-            for match in LINK_RE.finditer(line):
+            for match in LINK_RE.finditer(CODE_SPAN_RE.sub("", line)):
                 target = match.group(1).strip().split()[0]
                 if (
                     not target

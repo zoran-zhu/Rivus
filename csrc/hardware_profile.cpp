@@ -54,47 +54,61 @@ struct ParameterSpec {
     void (*assign)(ResolvedParameters&, uint64_t);
 };
 
-const HardwareProfile kProfileDefaults{};
-const auto& kGatherDefaults = kProfileDefaults.runtime.gather;
-const auto& kRateDefaults = kProfileDefaults.runtime.rate;
+const HardwareProfile& DefaultProfile() {
+    static const HardwareProfile defaults{};
+    return defaults;
+}
 
-const ParameterSpec kParameters[] = {
-    {"gather_workers", "RIVUS_GATHER_WORKERS", kGatherDefaults.num_workers, 1, 256, 1, 1, false,
-        [](ResolvedParameters& r, uint64_t v) { r.num_workers = static_cast<size_t>(v); }},
-    {"chunk_kib", "RIVUS_CHUNK_KB", kGatherDefaults.chunk_bytes, kKiB, 64 * kMiB, kKiB, kKiB, false,
-        [](ResolvedParameters& r, uint64_t v) { r.chunk_bytes = static_cast<size_t>(v); }},
-    {"llc_percent", "RIVUS_LLC_PERCENT", kProfileDefaults.llc_percent, 1, 100, 1, 1, false,
-        [](ResolvedParameters& r, uint64_t v) { r.llc_percent = static_cast<size_t>(v); }},
-    {"max_chunks_per_write", "RIVUS_WRITE_CHUNKS", kProfileDefaults.runtime.max_chunks_per_write, 1,
-        65536, 1, 1, false,
-        [](ResolvedParameters& r, uint64_t v) { r.max_chunks_per_write = static_cast<size_t>(v); }},
-    {"rail_bandwidth_gb_s", "RIVUS_RAIL_BPS", kRateDefaults.rail_bandwidth_bytes_per_sec, 1,
-        1'000'000'000'000ULL, 1'000'000'000ULL, 1, false,
-        [](ResolvedParameters& r, uint64_t v) { r.rail_bandwidth_bytes_per_sec = v; }},
-    {"use_avx512", "RIVUS_USE_AVX512", kGatherDefaults.avx512_enabled ? 1ULL : 0ULL, 0, 1, 1, 1,
-        true, [](ResolvedParameters& r, uint64_t v) { r.avx512_enabled = v != 0; }},
-    {"pin_cores", "RIVUS_PIN_CORES", kProfileDefaults.runtime.affinity.enabled ? 1ULL : 0ULL, 0, 1,
-        1, 1, true, [](ResolvedParameters& r, uint64_t v) { r.pin_cores = v != 0; }},
-    {"qp_per_endpoint", "MC_NUM_QP_PER_EP", kProfileDefaults.qp_per_endpoint, 1, 255, 1, 1, false,
-        [](ResolvedParameters& r, uint64_t v) { r.qp_per_endpoint = v; }},
-    {"rdma_workers_per_nic", "MC_WORKERS_PER_CTX", kProfileDefaults.rdma_workers_per_nic, 1, 8, 1,
-        1, false, [](ResolvedParameters& r, uint64_t v) { r.rdma_workers_per_nic = v; }},
-    {"rdma_slice_kib", "MC_SLICE_SIZE", kProfileDefaults.rdma_slice_bytes, 1, 64 * kMiB, kKiB, 1,
-        false, [](ResolvedParameters& r, uint64_t v) { r.rdma_slice_bytes = v; }},
-    {"chunks_per_block", "RIVUS_BLOCK_CHUNKS", kGatherDefaults.chunks_per_block, 1, 65536, 1, 1,
-        false,
-        [](ResolvedParameters& r, uint64_t v) { r.chunks_per_block = static_cast<size_t>(v); }},
-    {"chunks_per_worker_task", "RIVUS_GATHER_BATCH_CHUNKS", kGatherDefaults.chunks_per_worker_task,
-        1, 65536, 1, 1, false,
-        [](ResolvedParameters& r, uint64_t v) {
-            r.chunks_per_worker_task = static_cast<size_t>(v);
-        }},
-    {"burst_chunks", "RIVUS_BURST_CHUNKS", kRateDefaults.burst_bytes / kGatherDefaults.chunk_bytes,
-        1, 65536, 1, 1, false,
-        [](ResolvedParameters& r, uint64_t v) { r.burst_chunks = static_cast<size_t>(v); }},
-    {"idle_spin_us", "RIVUS_GATHER_SPIN_US", kGatherDefaults.idle_spin_us, 0, 1'000'000, 1, 1,
-        false, [](ResolvedParameters& r, uint64_t v) { r.idle_spin_us = v; }},
-};
+const std::vector<ParameterSpec>& ParameterSpecs() {
+    static const std::vector<ParameterSpec> specs = [] {
+        const auto& defaults = DefaultProfile();
+        const auto& gather = defaults.runtime.gather;
+        const auto& rate = defaults.runtime.rate;
+        return std::vector<ParameterSpec>{
+            {"gather_workers", "RIVUS_GATHER_WORKERS", gather.num_workers, 1, 256, 1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) { r.num_workers = static_cast<size_t>(v); }},
+            {"chunk_kib", "RIVUS_CHUNK_KB", gather.chunk_bytes, kKiB, kMaxChunkBytes, kKiB, kKiB,
+                false,
+                [](ResolvedParameters& r, uint64_t v) { r.chunk_bytes = static_cast<size_t>(v); }},
+            {"llc_percent", "RIVUS_LLC_PERCENT", defaults.llc_percent, 1, 100, 1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) { r.llc_percent = static_cast<size_t>(v); }},
+            {"max_chunks_per_write", "RIVUS_WRITE_CHUNKS", defaults.runtime.max_chunks_per_write, 1,
+                65536, 1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) {
+                    r.max_chunks_per_write = static_cast<size_t>(v);
+                }},
+            {"rail_bandwidth_gb_s", "RIVUS_RAIL_BPS", rate.rail_bandwidth_bytes_per_sec, 1,
+                1'000'000'000'000ULL, 1'000'000'000ULL, 1, false,
+                [](ResolvedParameters& r, uint64_t v) { r.rail_bandwidth_bytes_per_sec = v; }},
+            {"use_avx512", "RIVUS_USE_AVX512", gather.avx512_enabled ? 1ULL : 0ULL, 0, 1, 1, 1,
+                true, [](ResolvedParameters& r, uint64_t v) { r.avx512_enabled = v != 0; }},
+            {"pin_cores", "RIVUS_PIN_CORES", defaults.runtime.affinity.enabled ? 1ULL : 0ULL, 0, 1,
+                1, 1, true, [](ResolvedParameters& r, uint64_t v) { r.pin_cores = v != 0; }},
+            {"qp_per_endpoint", "MC_NUM_QP_PER_EP", defaults.qp_per_endpoint, 1, 255, 1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) { r.qp_per_endpoint = v; }},
+            {"rdma_workers_per_nic", "MC_WORKERS_PER_CTX", defaults.rdma_workers_per_nic, 1, 8, 1,
+                1, false, [](ResolvedParameters& r, uint64_t v) { r.rdma_workers_per_nic = v; }},
+            {"rdma_slice_kib", "MC_SLICE_SIZE", defaults.rdma_slice_bytes, 1, kMaxChunkBytes, kKiB,
+                1, false, [](ResolvedParameters& r, uint64_t v) { r.rdma_slice_bytes = v; }},
+            {"chunks_per_block", "RIVUS_BLOCK_CHUNKS", gather.chunks_per_block, 1, 65536, 1, 1,
+                false,
+                [](ResolvedParameters& r, uint64_t v) {
+                    r.chunks_per_block = static_cast<size_t>(v);
+                }},
+            {"chunks_per_worker_task", "RIVUS_GATHER_BATCH_CHUNKS", gather.chunks_per_worker_task,
+                1, 65536, 1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) {
+                    r.chunks_per_worker_task = static_cast<size_t>(v);
+                }},
+            {"burst_chunks", "RIVUS_BURST_CHUNKS", rate.burst_bytes / gather.chunk_bytes, 1, 65536,
+                1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) { r.burst_chunks = static_cast<size_t>(v); }},
+            {"idle_spin_us", "RIVUS_GATHER_SPIN_US", gather.idle_spin_us, 0, 1'000'000, 1, 1, false,
+                [](ResolvedParameters& r, uint64_t v) { r.idle_spin_us = v; }},
+        };
+    }();
+    return specs;
+}
 
 bool HasEnv(const EnvLookup& env_lookup, const char* name) {
     const char* value = env_lookup(name);
@@ -367,7 +381,7 @@ Expected<ResolvedParameters> ResolveParameters(
     const std::map<std::string, std::string>& yaml_values, const EnvLookup& env_lookup,
     HardwareProfile& profile) {
     ResolvedParameters resolved;
-    for (const auto& p : kParameters) {
+    for (const auto& p : ParameterSpecs()) {
         uint64_t value = p.default_value;
         const auto val_it = yaml_values.find(p.key);
         if (val_it != yaml_values.end()) {
@@ -392,24 +406,25 @@ Expected<ResolvedParameters> ResolveParameters(
 Status ConfigureGatherPool(const std::map<std::string, std::string>& yaml_values,
     const HardwareTopology& topology, const EnvLookup& env_lookup, HardwareProfile& profile) {
     auto& rt = profile.runtime;
-    uint64_t pool_bytes = kGatherDefaults.pool_bytes;
     const auto pool_it = yaml_values.find("pool_mib");
-    if (pool_it != yaml_values.end()) {
-        auto parsed_pool = ParseNumber(pool_it->second, kMiB, 1, kMaxPoolBytes, pool_it->first);
-        if (!parsed_pool) return parsed_pool.status();
-        pool_bytes = *parsed_pool;
-    }
-    if (pool_bytes % rt.gather.chunk_bytes != 0) {
-        return Status::Error(ErrorCode::kInvalidArgument, "pool_mib must contain whole chunks");
-    }
-
-    uint64_t chunks = pool_bytes / rt.gather.chunk_bytes;
     const bool from_env = HasEnv(env_lookup, "RIVUS_POOL_CHUNKS");
+    uint64_t chunks = 0;
     if (from_env) {
         auto parsed_chunks = ParseNumber(env_lookup("RIVUS_POOL_CHUNKS"), 1, 1,
             kMaxPoolBytes / rt.gather.chunk_bytes, "RIVUS_POOL_CHUNKS");
         if (!parsed_chunks) return parsed_chunks.status();
         chunks = *parsed_chunks;
+    } else {
+        uint64_t pool_bytes = DefaultProfile().runtime.gather.pool_bytes;
+        if (pool_it != yaml_values.end()) {
+            auto parsed_pool = ParseNumber(pool_it->second, kMiB, 1, kMaxPoolBytes, pool_it->first);
+            if (!parsed_pool) return parsed_pool.status();
+            pool_bytes = *parsed_pool;
+        }
+        if (pool_bytes % rt.gather.chunk_bytes != 0) {
+            return Status::Error(ErrorCode::kInvalidArgument, "pool_mib must contain whole chunks");
+        }
+        chunks = pool_bytes / rt.gather.chunk_bytes;
     }
     if (chunks == 0) {
         return Status::Error(
@@ -423,8 +438,11 @@ Status ConfigureGatherPool(const std::map<std::string, std::string>& yaml_values
                                                     : SettingSource::kDefault;
 
     const uint64_t scratch_stride = ScratchStrideBytes(rt.max_layers);
-    const uint64_t min_required = rt.max_sessions_per_rail * scratch_stride +
-        rt.gather.chunks_per_block * rt.gather.chunk_bytes;
+    const uint64_t scratch_bytes = rt.max_sessions_per_rail * scratch_stride;
+    const uint64_t block_bytes =
+        static_cast<uint64_t>(rt.gather.chunks_per_block) * rt.gather.chunk_bytes;
+    const uint64_t min_required = scratch_bytes + block_bytes;
+    uint64_t max_pool_bytes = rt.gather.pool_bytes;
     for (const auto& [node, llc] : topology.llc_bytes) {
         const auto rail_count = std::count_if(topology.nics.begin(), topology.nics.end(),
             [node](const NicTopology& nic) { return nic.numa_node == node; });
@@ -435,7 +453,10 @@ Status ConfigureGatherPool(const std::map<std::string, std::string>& yaml_values
             return Status::Error(ErrorCode::kInvalidArgument,
                 "LLC budget cannot hold one gather buffer block plus control scratch");
         }
+        const uint64_t pool_budget = ((budget - scratch_bytes) / block_bytes) * block_bytes;
+        max_pool_bytes = std::min(max_pool_bytes, pool_budget);
     }
+    rt.gather.pool_bytes = static_cast<size_t>(max_pool_bytes);
     return Status::Ok();
 }
 
@@ -723,7 +744,7 @@ Expected<HardwareProfile> LoadHardwareProfileFromString(const std::string& yaml_
 
     const auto& values = param_it->second;
     std::set<std::string> known_params{"pool_mib", "inference_cores_per_rail"};
-    for (const auto& p : kParameters) known_params.insert(p.key);
+    for (const auto& p : ParameterSpecs()) known_params.insert(p.key);
     if (Status s = CheckKnownKeys(values, known_params, "parameters"); !s.ok()) return s;
 
     HardwareProfile profile;

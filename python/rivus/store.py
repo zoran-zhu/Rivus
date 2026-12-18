@@ -1,0 +1,645 @@
+"""Turnkey single-rank KV cache store combining Mooncake Store and RivusTransport."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import threading
+import weakref
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from rivus.kv_spec import KVPoolSpec, compute_shard_bytes, normalize_pool_map
+from rivus.mooncake_control import (
+    MooncakeConfig,
+    MooncakeControlClient,
+    ReplicaLocation,
+    format_host_port,
+    split_host_port,
+)
+from rivus.offload import OffloadHandle, PageOffloader
+from rivus.page_packer import PackedPageLayout, compute_packed_page_layout
+from rivus.prefix_load import LoadHandle, LoadSource, RingConfig
+from rivus.rate_policy import ForwardBatchMeta, RatePolicy
+from rivus.transport import RivusTransport
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LoadRequest:
+    """One prefix-load request with TP-agreed hit length and destination token indices."""
+
+    request_id: str
+    hit_pages: int
+    dst_token_indices: torch.Tensor | dict[str, torch.Tensor]
+
+    def __post_init__(self) -> None:
+        if not self.request_id:
+            raise ValueError("LoadRequest.request_id must not be empty")
+        if self.hit_pages < 0:
+            raise ValueError(f"LoadRequest.hit_pages must be non-negative, got {self.hit_pages}")
+
+
+class RivusStore:
+    """Single-rank turnkey KV store combining official Mooncake Store and RivusTransport."""
+
+    def __init__(
+        self,
+        pools: list[KVPoolSpec],
+        mooncake_config: MooncakeConfig,
+        nic: str,
+        *,
+        namespace: str = "",
+        transfer_engine: Any = None,
+        tp_group: Any = None,
+        rate_policy: RatePolicy | None = None,
+        ring_config: RingConfig | None = None,
+        hardware_profile_path: str | None = None,
+        rpc_host: str = "0.0.0.0",
+        rpc_port: int = 0,
+        packer_max_pages: int = 64,
+        max_queued_offloads: int = 64,
+        control_client: MooncakeControlClient | None = None,
+        transport: RivusTransport | None = None,
+    ) -> None:
+        if not pools:
+            raise ValueError("RivusStore requires at least one KVPoolSpec")
+        if packer_max_pages <= 0 or max_queued_offloads <= 0:
+            raise ValueError("packer_max_pages and max_queued_offloads must be positive")
+
+        self._pools = list(pools)
+        self._pool_names = tuple(p.name for p in self._pools)
+        self._num_layers = pools[0].num_layers
+        for pool in self._pools[1:]:
+            if pool.num_layers != self._num_layers:
+                raise ValueError(
+                    f"pool {pool.name!r} num_layers ({pool.num_layers}) != {self._num_layers}"
+                )
+        self._packer_max_pages = (
+            min(packer_max_pages, transport.packer_max_pages)
+            if transport is not None
+            else packer_max_pages
+        )
+        if transport is not None and tp_group is None:
+            self._tp_size = transport.tp_size
+            self._tp_rank = transport.tp_rank
+        else:
+            self._tp_size = (
+                1 if tp_group is None else int(torch.distributed.get_world_size(group=tp_group))
+            )
+            self._tp_rank = (
+                0 if tp_group is None else int(torch.distributed.get_rank(group=tp_group))
+            )
+            if transport is not None and (
+                transport.tp_size != self._tp_size or transport.tp_rank != self._tp_rank
+            ):
+                raise ValueError(
+                    f"injected transport TP ({transport.tp_rank}/{transport.tp_size}) does not "
+                    f"match RivusStore tp_group ({self._tp_rank}/{self._tp_size})"
+                )
+        self._namespace = _compute_layout_namespace(self._pools, self._tp_size, namespace)
+
+        self._pool_meta: dict[str, _PoolLayoutMeta] = {}
+        for idx, pool in enumerate(self._pools):
+            if pool.name in self._pool_meta:
+                raise ValueError(f"duplicate pool name {pool.name!r}")
+            self._pool_meta[pool.name] = _build_pool_layout_meta(
+                idx, pool, self._tp_size, self._tp_rank
+            )
+
+        self._owns_control = control_client is None
+        self._owns_transport = transport is None
+        self._closed = False
+        self._close_lock = threading.Lock()
+        self._control: MooncakeControlClient | None = None
+        self._transport: RivusTransport | None = None
+        self._offloader: PageOffloader | None = None
+        self._cached_layer_layouts: list[Any] | None = None
+        self._lookup_lock = threading.Lock()
+        self._pending_lookups: dict[str, dict[str, list[ReplicaLocation]]] = {}
+        self._handle_endpoints: weakref.WeakKeyDictionary[LoadHandle, list[tuple[str, str]]] = (
+            weakref.WeakKeyDictionary()
+        )
+
+        try:
+            runtime_config = None
+            if hardware_profile_path is not None and transport is None:
+                from rivus import _C
+
+                profile = _C.load_hardware_profile(hardware_profile_path)
+                # Apply Mooncake env vars before MooncakeControlClient initializes TransferEngine.
+                _C.apply_mooncake_env(profile)
+                runtime_config = profile.runtime
+
+            device_index = (
+                pools[0].device.index if pools[0].device.type == "cuda" else None
+            )
+            self._control = (
+                control_client
+                if control_client is not None
+                else MooncakeControlClient(
+                    mooncake_config,
+                    transfer_engine=transfer_engine,
+                    device_index=device_index,
+                )
+            )
+            self._transport = (
+                transport
+                if transport is not None
+                else RivusTransport(
+                    self._pools,
+                    nic=nic,
+                    transfer_engine=self._control.transfer_engine,
+                    rpc_host=rpc_host,
+                    rpc_port=rpc_port,
+                    tp_group=tp_group,
+                    rate_policy=rate_policy,
+                    ring_config=ring_config,
+                    runtime_config=runtime_config,
+                    receiver_endpoint=self._control.transport_endpoint,
+                    packer_max_pages=packer_max_pages,
+                )
+            )
+
+            epoch = self._transport.source_epoch
+            if self._transport.rpc_addr:
+                advertised_host = (
+                    split_host_port(self._control.transport_endpoint)[0]
+                    or self._control.config.local_hostname
+                )
+                rewrite_loopback = self._transport.rpc_bind_host in ("", "0.0.0.0", "::")
+                advertised_addr = self._advertised_rpc_addr(
+                    self._transport.rpc_addr,
+                    advertised_host,
+                    rewrite_loopback=rewrite_loopback,
+                )
+                self._control.publish_peer(advertised_addr, epoch.hi, epoch.lo)
+
+            self._offloader = PageOffloader(
+                {pool.name: pool.device for pool in self._pools},
+                pack_pages=self._transport.pack_pages,
+                put_pages=self._control.batch_put_from,
+                available_bytes_per_sec=self._transport.remaining_bandwidth,
+                max_pages_per_chunk=self._packer_max_pages,
+                max_queued_offloads=max_queued_offloads,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def transport(self) -> RivusTransport:
+        assert self._transport is not None
+        return self._transport
+
+    @property
+    def control(self) -> MooncakeControlClient:
+        assert self._control is not None
+        return self._control
+
+    @property
+    def namespace(self) -> str:
+        return self._namespace
+
+    def format_key(self, pool_name: str, page_key: str) -> str:
+        """Build the scoped Mooncake object key for one page."""
+        meta = self._pool_meta.get(pool_name)
+        if meta is None:
+            raise KeyError(f"unknown pool {pool_name!r}")
+        return f"{self._namespace}:{pool_name}:s{meta.shard_id}:{page_key}"
+
+    def lookup(
+        self,
+        request_id: str,
+        keys: Sequence[str] | dict[str, Sequence[str]],
+    ) -> int:
+        """Query Mooncake replicas, stash hit locations, and return contiguous hit pages."""
+        self._ensure_open()
+        if not request_id:
+            raise ValueError("request_id must not be empty")
+        keys_by_pool = normalize_pool_map(self._pool_names, keys, context="lookup keys")
+
+        scoped_by_pool: dict[str, list[str]] = {}
+        all_scoped: list[str] = []
+        for pool_name, raw_keys in keys_by_pool.items():
+            scoped = [self.format_key(pool_name, k) for k in raw_keys]
+            scoped_by_pool[pool_name] = scoped
+            all_scoped.extend(scoped)
+
+        assert self._control is not None
+        replicas = self._control.lookup_replicas(all_scoped)
+
+        contiguous_by_pool: dict[str, list[ReplicaLocation]] = {}
+        for pool_name, scoped in scoped_by_pool.items():
+            expected_bytes = self._pool_meta[pool_name].page_object_bytes
+            hits: list[ReplicaLocation] = []
+            for skey in scoped:
+                loc = replicas.get(skey)
+                if loc is None or loc.size_bytes != expected_bytes:
+                    break
+                hits.append(loc)
+            contiguous_by_pool[pool_name] = hits
+
+        hit_pages = min((len(h) for h in contiguous_by_pool.values()), default=0)
+        with self._lookup_lock:
+            if hit_pages > 0:
+                self._pending_lookups[request_id] = contiguous_by_pool
+            else:
+                self._pending_lookups.pop(request_id, None)
+        return hit_pages
+
+    def cancel_lookup(self, request_id: str) -> None:
+        """Discard stashed lookup state for a request that will not be loaded."""
+        with self._lookup_lock:
+            self._pending_lookups.pop(request_id, None)
+
+    def start_load(
+        self,
+        requests: Sequence[LoadRequest],
+        batch_meta: ForwardBatchMeta | None = None,
+    ) -> LoadHandle:
+        """Merge stashed replicas for a batch of TP-agreed ``LoadRequest``s and start loading."""
+        self._ensure_open()
+        if not requests:
+            raise ValueError("requests must not be empty")
+
+        assert self._control is not None and self._transport is not None
+
+        # Validate request IDs and destination indices before mutating stashed lookups.
+        seen_ids: set[str] = set()
+        active_reqs: list[tuple[LoadRequest, dict[str, torch.Tensor]]] = []
+        pool_devices: dict[str, torch.device] = {}
+        for req in requests:
+            if req.request_id in seen_ids:
+                raise ValueError(f"duplicate request_id {req.request_id!r} in start_load")
+            seen_ids.add(req.request_id)
+            if req.hit_pages == 0:
+                continue
+            norm_indices = normalize_pool_map(
+                self._pool_names,
+                req.dst_token_indices,
+                context=f"request {req.request_id!r} dst_token_indices",
+            )
+            for pool in self._pools:
+                idx_tensor = norm_indices[pool.name]
+                if idx_tensor.ndim != 1 or idx_tensor.dtype != torch.int64:
+                    raise ValueError(
+                        f"request {req.request_id!r} pool {pool.name!r} dst_token_indices "
+                        f"must be a 1D int64 tensor, got shape={tuple(idx_tensor.shape)} "
+                        f"dtype={idx_tensor.dtype}"
+                    )
+                prev_dev = pool_devices.get(pool.name)
+                if prev_dev is None:
+                    pool_devices[pool.name] = idx_tensor.device
+                elif idx_tensor.device != prev_dev:
+                    raise ValueError(
+                        f"request {req.request_id!r} pool {pool.name!r} dst_token_indices device "
+                        f"({idx_tensor.device}) does not match earlier request device ({prev_dev})"
+                    )
+                expected_tokens = req.hit_pages * pool.page_tokens
+                if int(idx_tensor.numel()) != expected_tokens:
+                    raise ValueError(
+                        f"request {req.request_id!r} pool {pool.name!r} dst_token_indices length "
+                        f"({idx_tensor.numel()}) != hit_pages * page_tokens ({expected_tokens})"
+                    )
+            active_reqs.append((req, norm_indices))
+
+        # Validate lookup availability and atomically pop all requests (including hit_pages == 0).
+        stashed: list[
+            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]
+        ] = []
+        with self._lookup_lock:
+            for req, norm_indices in active_reqs:
+                locs = self._pending_lookups.get(req.request_id)
+                if locs is None:
+                    raise KeyError(f"no stashed lookup for request_id {req.request_id!r}")
+                for pool in self._pools:
+                    pool_locs = locs.get(pool.name, [])
+                    if len(pool_locs) < req.hit_pages:
+                        raise ValueError(
+                            f"request {req.request_id!r} hit_pages ({req.hit_pages}) exceeds "
+                            f"looked-up pages ({len(pool_locs)}) for pool {pool.name!r}"
+                        )
+                stashed.append((req, norm_indices, locs))
+            for req in requests:
+                self._pending_lookups.pop(req.request_id, None)
+
+        if not stashed:
+            raise ValueError("all LoadRequests have hit_pages == 0")
+
+        dst_indices_lists: dict[str, list[torch.Tensor]] = {p.name: [] for p in self._pools}
+        for _, norm_indices, _ in stashed:
+            for pool in self._pools:
+                dst_indices_lists[pool.name].append(norm_indices[pool.name])
+        merged_dst_indices = {
+            name: (tensors[0] if len(tensors) == 1 else torch.cat(tensors))
+            for name, tensors in dst_indices_lists.items()
+        }
+
+        load_sources, remote_peers = self._build_load_sources(stashed)
+        handle = self._transport.start_load(load_sources, merged_dst_indices, batch_meta)
+        if remote_peers:
+            with self._lookup_lock:
+                self._handle_endpoints[handle] = remote_peers
+        return handle
+
+    def wait_layer(self, handle: LoadHandle, layer: int) -> None:
+        """Block until ``layer`` is ready on GPU, recovering stale peer caches on peer errors."""
+        self._ensure_open()
+        assert self._transport is not None
+        try:
+            self._transport.wait_layer(handle, layer)
+        except BaseException as exc:
+            self._recover_stale_peers(handle, exc)
+            raise
+
+    def cancel_load(self, handle: LoadHandle) -> None:
+        """Request early cancellation of an in-flight load (safe to call after ``close()``)."""
+        if self._transport is not None:
+            self._transport.cancel_load(handle)
+
+    def finish_load(self, handle: LoadHandle) -> None:
+        """Drain an in-flight load and recover stale peers when open (safe after ``close()``)."""
+        if self._transport is None:
+            return
+        try:
+            self._transport.finish_load(handle)
+        except BaseException as exc:
+            self._recover_stale_peers(handle, exc)
+            raise
+        finally:
+            with self._lookup_lock:
+                self._handle_endpoints.pop(handle, None)
+
+    def on_first_layer_begin(
+        self, handle: LoadHandle, batch_meta: ForwardBatchMeta | None = None
+    ) -> None:
+        """Optional timing hook forwarded to ``RivusTransport`` for compute-aware rate policies."""
+        if self._transport is not None:
+            self._transport.on_first_layer_begin(handle, batch_meta)
+
+    def on_first_layer_end(self, handle: LoadHandle) -> None:
+        """Optional timing hook forwarded to ``RivusTransport`` for compute-aware rate policies."""
+        if self._transport is not None:
+            self._transport.on_first_layer_end(handle)
+
+    def offload(
+        self,
+        pool_name: str,
+        keys: Sequence[str],
+        src_page_ids: torch.Tensor,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> OffloadHandle:
+        """Enqueue an asynchronous GPU-staging offload into Mooncake Store."""
+        self._ensure_open()
+        offloader = self._offloader
+        if offloader is None:
+            raise RuntimeError("RivusStore is closed")
+        scoped_keys = [self.format_key(pool_name, k) for k in keys]
+        return offloader.submit(pool_name, scoped_keys, src_page_ids, ready_event)
+
+    def close(self) -> None:
+        """Drain queued offloads, then close owned transport and Mooncake control client."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            offloader = self._offloader
+            self._offloader = None
+
+        with self._lookup_lock:
+            self._pending_lookups.clear()
+            self._handle_endpoints.clear()
+
+        first_error: Exception | None = None
+        steps = []
+        if offloader is not None:
+            steps.append(offloader.close)
+        if self._owns_transport and self._transport is not None:
+            steps.append(self._transport.close)
+        if self._owns_control and self._control is not None:
+            steps.append(self._control.close)
+        for step in steps:
+            try:
+                step()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> RivusStore:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("RivusStore is closed")
+
+    @staticmethod
+    def _advertised_rpc_addr(
+        bound_addr: str,
+        local_hostname: str,
+        *,
+        rewrite_loopback: bool = False,
+    ) -> str:
+        """Replace wildcard (or wildcard-bound loopback) host with routable host + bound port."""
+        bound_host, port_str = split_host_port(bound_addr)
+        is_wildcard = bound_host in ("", "0.0.0.0", "::")
+        if not port_str or (
+            not is_wildcard and not (rewrite_loopback and bound_host in ("127.0.0.1", "localhost"))
+        ):
+            return bound_addr
+        host = split_host_port(local_hostname)[0]
+        return format_host_port(host, port_str) if host else bound_addr
+
+    def _get_layer_layouts(self) -> list[Any]:
+        if self._cached_layer_layouts is not None:
+            return self._cached_layer_layouts
+        from rivus import _C
+
+        layer_layouts = []
+        for layer in range(self._num_layers):
+            ll = _C.KVLayerLayout()
+            cs_list = []
+            for pool in self._pools:
+                meta = self._pool_meta[pool.name]
+                for src_offset, slice_bytes in meta.layer_slices[layer]:
+                    cs = _C.ComponentSlice()
+                    cs.component = meta.pool_index
+                    cs.source_offset_bytes = src_offset
+                    cs.slice_bytes = slice_bytes
+                    cs.row_bytes = slice_bytes
+                    cs.source_stride_bytes = slice_bytes
+                    cs_list.append(cs)
+            ll.slices = cs_list
+            layer_layouts.append(ll)
+        self._cached_layer_layouts = layer_layouts
+        return layer_layouts
+
+    def _build_load_sources(
+        self,
+        stashed: list[
+            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]
+        ],
+    ) -> tuple[list[LoadSource], list[tuple[str, str]]]:
+        from rivus import _C
+
+        assert self._control is not None and self._transport is not None
+        num_pools = len(self._pools)
+        per_endpoint: dict[str, tuple[list[list[int]], dict[int, list[int]]]] = {}
+        page_cursor = 0
+        for req, _, locs in stashed:
+            for comp_idx, pool in enumerate(self._pools):
+                for local_page, loc in enumerate(locs[pool.name][: req.hit_pages]):
+                    ep = loc.transport_endpoint
+                    entry = per_endpoint.get(ep)
+                    if entry is None:
+                        entry = ([[] for _ in range(num_pools)], {i: [] for i in range(num_pools)})
+                        per_endpoint[ep] = entry
+                    entry[0][comp_idx].append(loc.buffer_address)
+                    entry[1][comp_idx].append(page_cursor + local_page)
+            page_cursor += req.hit_pages
+
+        layer_layouts = self._get_layer_layouts()
+        load_sources: list[LoadSource] = []
+        remote_peers: list[tuple[str, str]] = []
+        local_ep = self._control.transport_endpoint
+
+        for ep, (addrs_by_pool, pos_by_pool) in per_endpoint.items():
+            if ep == local_ep:
+                source_rpc_addr = "local"
+                local_epoch = self._transport.source_epoch
+                expected_epoch = _C.Epoch(int(local_epoch.hi), int(local_epoch.lo))
+            else:
+                peer = self._control.resolve_peer(ep)
+                if peer is None:
+                    raise RuntimeError(f"failed to resolve Rivus peer RPC endpoint for {ep!r}")
+                source_rpc_addr = peer.rpc_addr
+                expected_epoch = _C.Epoch(peer.epoch_hi, peer.epoch_lo)
+                remote_peers.append((ep, source_rpc_addr))
+
+            layout = _C.GatherLayout()
+            comp_pages = []
+            for pool, addrs in zip(self._pools, addrs_by_pool):
+                cp = _C.ComponentPages()
+                cp.addrs = addrs
+                cp.object_bytes = self._pool_meta[pool.name].page_object_bytes
+                comp_pages.append(cp)
+            layout.components = comp_pages
+            layout.layer_layouts = layer_layouts
+
+            sp = _C.SourcePages()
+            sp.source_rpc_addr = source_rpc_addr
+            sp.expected_epoch = expected_epoch
+            sp.layout = layout
+
+            load_sources.append(LoadSource(pages=sp, dst_page_positions=pos_by_pool))
+
+        return load_sources, remote_peers
+
+    def _recover_stale_peers(self, handle: LoadHandle, exc: BaseException) -> None:
+        if self._closed:
+            return
+        code = getattr(exc, "code", None)
+        if code is None:
+            return
+        try:
+            from rivus import _C
+
+            if code not in (
+                _C.ErrorCode.EPOCH_MISMATCH,
+                _C.ErrorCode.RPC_ERROR,
+                _C.ErrorCode.OUT_OF_BOUNDS,
+            ):
+                return
+        except ImportError:
+            return
+        with self._lookup_lock:
+            peers = self._handle_endpoints.pop(handle, ())
+        if not peers or self._closed:
+            return
+        assert self._control is not None and self._transport is not None
+        for ep, rpc_addr in peers:
+            self._control.invalidate_peer(ep)
+            self._transport.evict_rpc_client(rpc_addr)
+            try:
+                self._transport.runtime.reset_peer(ep)
+            except Exception as reset_exc:
+                logger.warning("RivusStore: reset_peer(%s) failed: %s", ep, reset_exc)
+
+
+@dataclass(frozen=True)
+class _PoolLayoutMeta:
+    pool_index: int
+    shard_id: int
+    layout: PackedPageLayout
+
+    @property
+    def page_object_bytes(self) -> int:
+        return self.layout.page_object_bytes
+
+    @property
+    def layer_slices(self) -> tuple[tuple[tuple[int, int], ...], ...]:
+        return self.layout.layer_slices
+
+
+def _compute_layout_namespace(
+    pools: list[KVPoolSpec],
+    tp_size: int,
+    user_namespace: str,
+) -> str:
+    """Encode pool geometry, dtype, and sharding into a short deterministic namespace prefix."""
+    desc = []
+    for pool in pools:
+        is_sharded, num_shards = pool.resolve_sharding(tp_size)
+        buf_descs = [
+            {
+                "dtype": str(buf.layer_tensors[0].dtype),
+                "rows": buf.rows_per_page,
+                "full_bytes": buf.full_page_bytes,
+                "shard_bytes": compute_shard_bytes(buf.full_page_bytes, num_shards),
+                "num_physical_layers": buf.num_physical_layers,
+                "mapping": sorted(buf.layer_mapping.items()),
+            }
+            for buf in pool.buffers
+        ]
+        desc.append(
+            {
+                "name": pool.name,
+                "page_tokens": pool.page_tokens,
+                "num_layers": pool.num_layers,
+                "rank_replicated": pool.rank_replicated,
+                "sharded": is_sharded,
+                "num_shards": num_shards,
+                # Replicated full-page pools stay shareable across TP sizes; head-sharded
+                # or tp_sharded pools bind to tp_size so mismatched TP ranks never collide.
+                "tp_size": 1 if (pool.rank_replicated and not is_sharded) else tp_size,
+                "buffers": buf_descs,
+            }
+        )
+    digest = hashlib.sha256(
+        json.dumps(desc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{user_namespace}:{digest}" if user_namespace else f"rivus:{digest}"
+
+
+def _build_pool_layout_meta(
+    pool_index: int, pool: KVPoolSpec, tp_size: int, tp_rank: int
+) -> _PoolLayoutMeta:
+    """Build pool metadata combining TP shard ID with ``PagePacker``'s packed layout."""
+    is_sharded, _ = pool.resolve_sharding(tp_size)
+    # Only rank-replicated full-page pools share shard_id 0; GQA/MHA ranks own distinct heads.
+    shard_id = tp_rank if (is_sharded or not pool.rank_replicated) else 0
+    return _PoolLayoutMeta(
+        pool_index=pool_index,
+        shard_id=shard_id,
+        layout=compute_packed_page_layout(pool, tp_size),
+    )

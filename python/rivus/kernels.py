@@ -11,13 +11,8 @@ _LOCK = threading.Lock()
 _KERNELS: ModuleType | None = None
 
 
-def _source_path() -> Path | None:
-    candidate = Path(__file__).resolve().parents[2] / "kernels" / "csrc" / "kv_ops.cu"
-    return candidate if candidate.is_file() else None
-
-
 def load_kernels() -> ModuleType:
-    """Import pre-built ``rivus._kernels`` or JIT-compile ``kernels/csrc/kv_ops.cu``."""
+    """Import pre-built ``rivus._kernels`` or JIT-compile ``csrc/kv_ops.cu``."""
     global _KERNELS
     if _KERNELS is not None:
         return _KERNELS
@@ -32,7 +27,7 @@ def load_kernels() -> ModuleType:
             src = _source_path()
             if src is None:
                 raise ImportError(
-                    "rivus._kernels extension is not installed and kernels/csrc/kv_ops.cu "
+                    "rivus._kernels extension is not installed and csrc/kv_ops.cu "
                     "was not found for JIT compilation"
                 ) from exc
 
@@ -46,3 +41,8 @@ def load_kernels() -> ModuleType:
             verbose=False,
         )
         return _KERNELS
+
+
+def _source_path() -> Path | None:
+    candidate = Path(__file__).resolve().parents[2] / "csrc" / "kv_ops.cu"
+    return candidate if candidate.is_file() else None

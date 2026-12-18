@@ -26,17 +26,24 @@ import sys
 from pathlib import Path
 
 SHARED_INFRA_PREFIXES = (
-    "cpp/include/rivus/",
-    "cpp/src/transport_runtime.cpp",
-    "cpp/src/rpc_server.cpp",
-    "cpp/src/mooncake_backend.cpp",
-    "kernels/csrc/",
-    "python/rivus/spec.py",
+    "csrc/include/rivus/",
+    "csrc/runtime/",
+    "csrc/hardware_profile.cpp",
+    "csrc/rpc_server.cpp",
+    "csrc/mooncake_backend.cpp",
+    "csrc/pybind.cpp",
+    "csrc/kv_ops.cu",
+    "python/rivus/kv_spec.py",
+    "python/rivus/page_packer.py",
+    "python/rivus/rate_policy.py",
+    "python/rivus/mooncake_control.py",
     "python/rivus/transport.py",
     "python/rivus/store.py",
-    "python/rivus/receiver.py",
-    "python/rivus/pd.py",
+    "python/rivus/prefix_load.py",
+    "python/rivus/pd_transfer.py",
+    "python/rivus/offload.py",
     "CMakeLists.txt",
+    "setup.py",
     "pyproject.toml",
     ".github/workflows/",
 )
@@ -185,16 +192,8 @@ def _scan_tooling_signals(
     tooling_files = sorted(
         f
         for f in changed_files
-        if f.startswith(
-            (
-                "requirements/",
-                "docker/",
-                "toolkits/",
-                "ray_utils/",
-                ".github/",
-                "tests/e2e_tests/",
-            )
-        )
+        if f.startswith((".github/", "tools/"))
+        or f in ("CMakeLists.txt", "setup.py", "pyproject.toml")
         or f.endswith(".sh")
     )
     if not tooling_files:
@@ -231,15 +230,12 @@ def _scan_tooling_signals(
                         "component_branches": env_model_branches,
                     }
                 )
-        elif path.startswith("requirements/") and path.endswith(".txt"):
-            src = _git(repo_root, "show", f"{head}:{path}", check=False)
-            chained = sum(1 for ln in src.splitlines() if ln.strip().startswith("-r "))
-            if chained > 0:
-                flagged.append({"path": path, "chained_r_includes": chained})
 
     return {
         "total_tooling_files": len(tooling_files),
-        "touches_install_sh": "requirements/install.sh" in changed_files,
+        "touches_build_files": any(
+            f in ("CMakeLists.txt", "setup.py", "pyproject.toml") for f in tooling_files
+        ),
         "touches_workflows": any(
             f.startswith(".github/workflows/") for f in tooling_files
         ),
@@ -252,26 +248,14 @@ def _scan_docs_signals(
 ) -> dict[str, object]:
     """Summarize docs information-architecture and ergonomics signals."""
     doc_files = sorted(
-        f
-        for f in changed_files
-        if f.startswith("docs/") or f in ("README.md", "README.zh-CN.md")
+        f for f in changed_files if f.startswith("docs/") or f == "README.md"
     )
     if not doc_files:
         return {}
 
-    en_docs = [
-        f for f in doc_files if f.startswith("docs/source-en/") or f == "README.md"
-    ]
-    zh_docs = [
-        f
-        for f in doc_files
-        if f.startswith("docs/source-zh/") or f == "README.zh-CN.md"
-    ]
-    index_docs = [f for f in doc_files if f.endswith("index.rst") or "/_" in f]
-
     dense_pages: list[dict[str, object]] = []
     for path in doc_files:
-        if not path.endswith(".rst"):
+        if not path.endswith(".md"):
             continue
         src = _git(repo_root, "show", f"{head}:{path}", check=False)
         max_para_words = 0
@@ -280,7 +264,7 @@ def _scan_docs_signals(
             stripped = raw.strip()
             if (
                 not stripped
-                or stripped.startswith(("..", "*", "|", ":", "#"))
+                or stripped.startswith(("```", "~~~", "-", "*", "|", ">", "#"))
                 or raw.startswith("   ")
             ):
                 max_para_words = max(max_para_words, cur_words)
@@ -293,9 +277,7 @@ def _scan_docs_signals(
 
     dense_pages.sort(key=lambda x: -int(x["max_para_words"]))  # type: ignore[arg-type]
     return {
-        "en_count": len(en_docs),
-        "zh_count": len(zh_docs),
-        "index_or_partial_touched": index_docs[:8],
+        "total_doc_files": len(doc_files),
         "dense_pages": dense_pages[:8],
     }
 
@@ -326,15 +308,15 @@ def _repo_root() -> Path:
 def _classify_file(path: str) -> str:
     if path.startswith(".agents/") or path.startswith(".claude/"):
         return "skills"
-    if path.startswith("docs/") or path in ("README.md", "README.zh-CN.md"):
+    if path.startswith("docs/") or path == "README.md":
         return "docs"
     if path.startswith("tests/"):
         return "tests"
     if path.startswith(SHARED_INFRA_PREFIXES):
         return "shared_infra"
-    if path.startswith(("requirements/", "docker/", ".github/")):
+    if path.startswith(".github/"):
         return "workflows_install"
-    if path.startswith(("cpp/", "kernels/", "python/", "examples/", "tools/")):
+    if path.startswith(("csrc/", "python/", "examples/", "tools/")):
         return "feature_code"
     return "other"
 
@@ -363,7 +345,8 @@ def _extract_contract_tokens(diff_text: str) -> list[tuple[str, str]]:
                 touched_envs.add(em)
         elif line.startswith("+"):
             m = re.match(
-                r"^\+\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", line
+                r"^\+\s*(?:async\s+)?(?:def|class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+                line,
             )
             if m:
                 added_defs.add(m.group(1))
@@ -407,7 +390,7 @@ def _find_untouched_consumers(
                 0
                 if p.startswith((".agents/", ".github/"))
                 else 1
-                if p.startswith(("cpp/", "kernels/", "python/", "tests/"))
+                if p.startswith(("csrc/", "python/", "tests/"))
                 else 2,
                 p,
             )
@@ -565,8 +548,9 @@ def _render_text(brief: dict[str, object]) -> str:
     if tooling_signals:
         lines.append("")
         lines.append(
-            f"Tooling & install signals: {tooling_signals['total_tooling_files']} files "
-            f"(install.sh={tooling_signals['touches_install_sh']}, workflows={tooling_signals['touches_workflows']})"
+            f"Tooling & build signals: {tooling_signals['total_tooling_files']} files "
+            f"(build_files={tooling_signals['touches_build_files']}, "
+            f"workflows={tooling_signals['touches_workflows']})"
         )
         for item in tooling_signals["flagged"]:  # type: ignore[attr-defined]
             lines.append(f"  - {item}")
@@ -574,14 +558,7 @@ def _render_text(brief: dict[str, object]) -> str:
     docs_signals: dict[str, object] = brief["docs_signals"]  # type: ignore[assignment]
     if docs_signals:
         lines.append("")
-        lines.append(
-            f"Docs & IA signals: en={docs_signals['en_count']}, zh={docs_signals['zh_count']}, "
-            f"index/partials={len(docs_signals['index_or_partial_touched'])}"  # type: ignore[arg-type]
-        )
-        if docs_signals["index_or_partial_touched"]:
-            lines.append(
-                f"  - index/partials: {', '.join(docs_signals['index_or_partial_touched'])}"  # type: ignore[arg-type]
-            )
+        lines.append(f"Docs signals: {docs_signals['total_doc_files']} markdown file(s)")
         if docs_signals["dense_pages"]:
             top_dense = ", ".join(
                 f"{d['path']} ({d['max_para_words']}w)"
@@ -613,10 +590,23 @@ def _render_text(brief: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _default_base(repo_root: Path) -> str:
+    for ref in ("origin/main", "upstream/main", "main", "HEAD"):
+        res = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            return ref
+    return "HEAD"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--base", default="upstream/main", help="Base ref to diff against."
+        "--base", default=None, help="Base ref to diff against (auto-detects main if omitted)."
     )
     parser.add_argument("--head", default="HEAD", help="Head ref to inspect.")
     parser.add_argument(
@@ -630,7 +620,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = _repo_root()
-    brief = build_brief(root, args.base, args.head, since=args.since)
+    base = args.base or _default_base(root)
+    brief = build_brief(root, base, args.head, since=args.since)
     if args.json:
         print(json.dumps(brief, indent=2))
     else:
