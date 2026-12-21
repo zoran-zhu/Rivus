@@ -9,7 +9,7 @@ import os
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from rivus.transport import format_host_port, infer_engine_endpoint, split_host_port
 
@@ -34,6 +34,7 @@ class MooncakeConfig:
     tenant_id: str = "default"
     enable_embedded_master: bool = False
     rpc_port_offset: int | None = None
+    prefer_local: bool | Literal["auto"] = "auto"
 
     def __post_init__(self) -> None:
         if not self.enable_embedded_master and not self.master_server_address:
@@ -52,6 +53,10 @@ class MooncakeConfig:
             raise ValueError("metadata_server must not be empty")
         if self.global_segment_size < 0 or self.local_buffer_size < 0:
             raise ValueError("segment and buffer sizes must be non-negative")
+        if not isinstance(self.prefer_local, bool) and self.prefer_local != "auto":
+            raise ValueError(
+                f"prefer_local must be a bool or 'auto', got {self.prefer_local!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MooncakeConfig:
@@ -67,6 +72,7 @@ class MooncakeConfig:
             "tenant_id": str,
             "enable_embedded_master": _parse_bool,
             "rpc_port_offset": lambda v: int(v) if v is not None else None,
+            "prefer_local": _parse_prefer_local,
         }
         kwargs = {k: fn(data[k]) for k, fn in converters.items() if k in data}
         return cls(**kwargs)
@@ -322,7 +328,7 @@ class MooncakeControlClient:
         buffer_ptrs: Sequence[int],
         sizes: Sequence[int],
         *,
-        prefer_local: bool = True,
+        prefer_local: bool | None = None,
     ) -> list[int]:
         """Write objects directly from registered GPU/CPU buffers using preferred_segments."""
         self._ensure_open()
@@ -333,7 +339,12 @@ class MooncakeControlClient:
             )
         if not keys:
             return []
-        cfg = self._make_replicate_config(prefer_local=prefer_local)
+        use_local = (
+            (self._config.prefer_local is not False)
+            if prefer_local is None
+            else prefer_local
+        )
+        cfg = self._make_replicate_config(prefer_local=use_local)
         return list(self._store.batch_put_from(list(keys), list(buffer_ptrs), list(sizes), cfg))
 
     def close(self) -> None:
@@ -452,6 +463,14 @@ def _parse_bool(value: Any) -> bool:
             return False
         raise ValueError(f"invalid boolean value {value!r}")
     return bool(value)
+
+
+def _parse_prefer_local(value: Any) -> bool | Literal["auto"]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"
+    return _parse_bool(value)
 
 
 def _peer_key(transport_endpoint: str) -> str:

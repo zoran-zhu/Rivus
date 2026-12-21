@@ -18,12 +18,12 @@ logger = logging.getLogger(__name__)
 PackPagesFn = Callable[
     [str, torch.Tensor, torch.cuda.Event | None], tuple[list[int], list[int]]
 ]
-PutPagesFn = Callable[[list[str], list[int], list[int]], list[int]]
+PutPagesFn = Callable[[str, list[str], list[int], list[int]], list[int]]
 AvailableBandwidthFn = Callable[[], int]
 
 
 class OffloadHandle:
-    """Explicit completion handle returned by ``RivusStore.offload``."""
+    """Explicit completion handle returned by ``RivusCache.offload``."""
 
     def __init__(self) -> None:
         self._event = threading.Event()
@@ -224,7 +224,7 @@ class PageOffloader:
                 )
                 chunk_bytes = sum(sizes)
                 t0 = time.perf_counter()
-                results = self._put_pages(chunk_keys, ptrs, sizes)
+                results = self._put_pages(task.pool_name, chunk_keys, ptrs, sizes)
                 if len(results) != len(chunk_keys) or any(rc != 0 for rc in results):
                     raise RuntimeError(
                         f"Mooncake batch_put_from failed for pool {task.pool_name!r}: {results}"

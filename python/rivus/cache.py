@@ -1,4 +1,4 @@
-"""Turnkey single-rank KV cache store combining Mooncake Store and RivusTransport."""
+"""Turnkey single-rank KV cache facade over RivusTransport and official Mooncake Store."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import threading
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -18,14 +18,12 @@ from rivus.mooncake_control import (
     MooncakeConfig,
     MooncakeControlClient,
     ReplicaLocation,
-    format_host_port,
-    split_host_port,
 )
 from rivus.offload import OffloadHandle, PageOffloader
 from rivus.page_packer import PackedPageLayout, compute_packed_page_layout
 from rivus.prefix_load import LoadHandle, LoadSource, RingConfig
 from rivus.rate_policy import ForwardBatchMeta, RatePolicy
-from rivus.transport import RivusTransport
+from rivus.transport import RivusTransport, format_host_port, split_host_port
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +43,8 @@ class LoadRequest:
             raise ValueError(f"LoadRequest.hit_pages must be non-negative, got {self.hit_pages}")
 
 
-class RivusStore:
-    """Single-rank turnkey KV store combining official Mooncake Store and RivusTransport."""
+class RivusCache:
+    """Single-rank Prefix KV cache facade backed by official Mooncake Store and RivusTransport."""
 
     def __init__(
         self,
@@ -68,7 +66,7 @@ class RivusStore:
         transport: RivusTransport | None = None,
     ) -> None:
         if not pools:
-            raise ValueError("RivusStore requires at least one KVPoolSpec")
+            raise ValueError("RivusCache requires at least one KVPoolSpec")
         if packer_max_pages <= 0 or max_queued_offloads <= 0:
             raise ValueError("packer_max_pages and max_queued_offloads must be positive")
 
@@ -100,16 +98,21 @@ class RivusStore:
             ):
                 raise ValueError(
                     f"injected transport TP ({transport.tp_rank}/{transport.tp_size}) does not "
-                    f"match RivusStore tp_group ({self._tp_rank}/{self._tp_size})"
+                    f"match RivusCache tp_group ({self._tp_rank}/{self._tp_size})"
                 )
         self._namespace = _compute_layout_namespace(self._pools, self._tp_size, namespace)
 
+        prefer_local_setting = (
+            control_client.config.prefer_local
+            if control_client is not None and hasattr(control_client, "config")
+            else mooncake_config.prefer_local
+        )
         self._pool_meta: dict[str, _PoolLayoutMeta] = {}
         for idx, pool in enumerate(self._pools):
             if pool.name in self._pool_meta:
                 raise ValueError(f"duplicate pool name {pool.name!r}")
             self._pool_meta[pool.name] = _build_pool_layout_meta(
-                idx, pool, self._tp_size, self._tp_rank
+                idx, pool, self._tp_size, self._tp_rank, prefer_local_setting
             )
 
         self._owns_control = control_client is None
@@ -183,7 +186,7 @@ class RivusStore:
             self._offloader = PageOffloader(
                 {pool.name: pool.device for pool in self._pools},
                 pack_pages=self._transport.pack_pages,
-                put_pages=self._control.batch_put_from,
+                put_pages=self._put_pages,
                 available_bytes_per_sec=self._transport.remaining_bandwidth,
                 max_pages_per_chunk=self._packer_max_pages,
                 max_queued_offloads=max_queued_offloads,
@@ -399,7 +402,7 @@ class RivusStore:
         self._ensure_open()
         offloader = self._offloader
         if offloader is None:
-            raise RuntimeError("RivusStore is closed")
+            raise RuntimeError("RivusCache is closed")
         scoped_keys = [self.format_key(pool_name, k) for k in keys]
         return offloader.submit(pool_name, scoped_keys, src_page_ids, ready_event)
 
@@ -433,7 +436,7 @@ class RivusStore:
         if first_error is not None:
             raise first_error
 
-    def __enter__(self) -> RivusStore:
+    def __enter__(self) -> RivusCache:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -441,7 +444,7 @@ class RivusStore:
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise RuntimeError("RivusStore is closed")
+            raise RuntimeError("RivusCache is closed")
 
     @staticmethod
     def _advertised_rpc_addr(
@@ -459,6 +462,19 @@ class RivusStore:
             return bound_addr
         host = split_host_port(local_hostname)[0]
         return format_host_port(host, port_str) if host else bound_addr
+
+    def _put_pages(
+        self,
+        pool_name: str,
+        keys: list[str],
+        buffer_ptrs: list[int],
+        sizes: list[int],
+    ) -> list[int]:
+        assert self._control is not None
+        meta = self._pool_meta[pool_name]
+        return self._control.batch_put_from(
+            keys, buffer_ptrs, sizes, prefer_local=meta.prefer_local
+        )
 
     def _get_layer_layouts(self) -> list[Any]:
         if self._cached_layer_layouts is not None:
@@ -573,7 +589,7 @@ class RivusStore:
             try:
                 self._transport.runtime.reset_peer(ep)
             except Exception as reset_exc:
-                logger.warning("RivusStore: reset_peer(%s) failed: %s", ep, reset_exc)
+                logger.warning("RivusCache: reset_peer(%s) failed: %s", ep, reset_exc)
 
 
 @dataclass(frozen=True)
@@ -581,6 +597,7 @@ class _PoolLayoutMeta:
     pool_index: int
     shard_id: int
     layout: PackedPageLayout
+    prefer_local: bool
 
     @property
     def page_object_bytes(self) -> int:
@@ -631,8 +648,23 @@ def _compute_layout_namespace(
     return f"{user_namespace}:{digest}" if user_namespace else f"rivus:{digest}"
 
 
+def _resolve_pool_prefer_local(
+    pool: KVPoolSpec, tp_size: int, setting: bool | Literal["auto"]
+) -> bool:
+    if isinstance(setting, bool):
+        return setting
+    is_sharded, _ = pool.resolve_sharding(tp_size)
+    # Replicated pools with tp_size > 1 only offload from rank 0; spreading pages across
+    # segments avoids concentrating all reads onto rank 0's single NIC.
+    return not (pool.rank_replicated and not is_sharded and tp_size > 1)
+
+
 def _build_pool_layout_meta(
-    pool_index: int, pool: KVPoolSpec, tp_size: int, tp_rank: int
+    pool_index: int,
+    pool: KVPoolSpec,
+    tp_size: int,
+    tp_rank: int,
+    prefer_local: bool | Literal["auto"] = "auto",
 ) -> _PoolLayoutMeta:
     """Build pool metadata combining TP shard ID with ``PagePacker``'s packed layout."""
     is_sharded, _ = pool.resolve_sharding(tp_size)
@@ -642,4 +674,5 @@ def _build_pool_layout_meta(
         pool_index=pool_index,
         shard_id=shard_id,
         layout=compute_packed_page_layout(pool, tp_size),
+        prefer_local=_resolve_pool_prefer_local(pool, tp_size, prefer_local),
     )

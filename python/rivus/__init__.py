@@ -1,16 +1,33 @@
-"""Rivus: standalone KV Cache data-plane transport engine on unmodified Mooncake."""
+"""Rivus: high-performance KV cache data-plane library for LLM serving."""
 
+from rivus.cache import LoadRequest, RivusCache
 from rivus.kv_spec import KVBuffer, KVPoolSpec
 from rivus.mooncake_control import MooncakeConfig
 from rivus.offload import OffloadHandle
-from rivus.pd_transfer import PDLayerSignal, PDReceivePool, PDReservation, PDReservedSlice
+from rivus.pd_transfer import (
+    PDLayerSignal,
+    PDReceivePool,
+    PDReservation,
+    PDReservedSlice,
+    PDSession,
+)
 from rivus.prefix_load import LoadHandle, LoadSource, RingConfig
-from rivus.rate_policy import UNLIMITED_RATE, ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
-from rivus.store import LoadRequest, RivusStore
+from rivus.rate_policy import (
+    UNLIMITED_RATE,
+    ComputeRatePolicy,
+    ComputeTimingSample,
+    ForwardBatchMeta,
+    RatePolicy,
+    UnlimitedRatePolicy,
+)
 from rivus.transport import RivusTransport
 
 __all__ = [
+    "RivusCache",
+    "RivusTransport",
     "UNLIMITED_RATE",
+    "ComputeRatePolicy",
+    "ComputeTimingSample",
     "ForwardBatchMeta",
     "KVBuffer",
     "KVPoolSpec",
@@ -23,9 +40,8 @@ __all__ = [
     "PDReceivePool",
     "PDReservation",
     "PDReservedSlice",
+    "PDSession",
     "RatePolicy",
     "RingConfig",
-    "RivusStore",
-    "RivusTransport",
     "UnlimitedRatePolicy",
 ]
