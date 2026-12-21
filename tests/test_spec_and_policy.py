@@ -136,7 +136,13 @@ def test_kv_pool_spec_sharding_modes():
 
     # Invalid sharding_mode.
     with pytest.raises(ValueError, match="invalid sharding_mode"):
-        KVPoolSpec(name="bad", buffers=[buf], page_tokens=4, num_layers=4, sharding_mode="other")  # type: ignore[arg-type]
+        KVPoolSpec(
+            name="bad",
+            buffers=[buf],
+            page_tokens=4,
+            num_layers=4,
+            sharding_mode="other",  # type: ignore[arg-type]
+        )
 
 
 def test_load_source_ring_config_and_unlimited_rate_policy():
@@ -210,3 +216,210 @@ def test_validate_packed_buffer_enforces_16b_pointer_alignment_and_helpers():
         normalize_pool_map(("kv",), {"kv": 1, "bad": 2}, context="test")
     with pytest.raises(ValueError, match="multi-pool"):
         normalize_pool_map(("kv", "swa"), 42, context="test")
+
+
+def test_compute_rate_policy_fit_predict_load_and_pd_rates():
+    from rivus.rate_policy import (
+        ComputeRatePolicy,
+        ComputeTimingSample,
+        estimate_pd_transfer_end_ms,
+    )
+
+    # Synthetic 4-layer ground truth: layer 0 has group0 weights, layers 1..3 share group1 weights.
+    w0 = (0.4, 0.8, 1.5, 0.2)
+    w1 = (0.3, 0.6, 1.2, 0.15)
+
+    def _synth_ms(prefixes: tuple[int, ...], extends: tuple[int, ...]) -> tuple[float, ...]:
+        q = sum(extends) / 1000.0
+        cross = sum(p * e for p, e in zip(prefixes, extends)) / 1e9
+        t0 = w0[0] + w0[1] * q + w0[2] * cross + w0[3] * q * q
+        t1 = w1[0] + w1[1] * q + w1[2] * cross + w1[3] * q * q
+        return (t0, t1, t1, t1)
+
+    shapes = [
+        ((0,), (1000,)),
+        ((0,), (4000,)),
+        ((4096,), (1000,)),
+        ((16384,), (2000,)),
+        ((8192, 8192), (1000, 1000)),
+        ((32768,), (4000,)),
+    ]
+    samples = [
+        ComputeTimingSample(p, e, _synth_ms(p, e)) for p, e in shapes
+    ]
+
+    policy = ComputeRatePolicy(wait_budget_ms=10.0, rate_margin=1.25)
+    assert isinstance(policy, RatePolicy)
+    assert not policy.fitted
+    assert policy.initial_bytes_per_sec() == UNLIMITED_RATE
+    # Unfitted policy returns None for load rates, but PD solver still works directly.
+    meta = ForwardBatchMeta(prefix_tokens=(8192,), extend_tokens=(2000,), total_tokens=2000)
+    assert policy.compute_load_rates(meta, [[1024] * 3], 1.0, 0.5, 4, 0.0) is None
+
+    # PD solver: tightest suffix is layers [1, 2] -> 30 MB in 6 ms = 5 GB/s; *1.25 = 6.25 GB/s.
+    pd_rate = policy.compute_pd_rate(
+        ready_ms=[0.0, 4.0, 7.0],
+        transfer_bytes=[10_000_000, 15_000_000, 15_000_000],
+        deadline_ms=10.0,
+        max_bytes_per_sec=50_000_000_000,
+    )
+    assert pd_rate == 6_250_000_000
+    assert estimate_pd_transfer_end_ms(
+        [0.0, 4.0, 7.0], [10_000_000, 15_000_000, 15_000_000], pd_rate
+    ) <= 10.0
+    # Infeasible deadline clamps to max_bytes_per_sec.
+    assert (
+        policy.compute_pd_rate([10.0], [1_000_000], deadline_ms=5.0, max_bytes_per_sec=999) == 999
+    )
+
+    # Fit and verify exact prediction inside domain and None outside domain.
+    assert policy.fit(samples) is policy
+    assert policy.fitted
+    pred = policy.predict_layer_ms(meta)
+    assert pred is not None
+    expected = _synth_ms((8192,), (2000,))
+    assert all(abs(a - b) < 1e-6 for a, b in zip(pred, expected))
+
+    out_of_range = ForwardBatchMeta(prefix_tokens=(65536,), extend_tokens=(2000,))
+    assert policy.predict_layer_ms(out_of_range) is None
+    assert policy.compute_load_rates(out_of_range, [[1024] * 3], 1.0, 0.5, 4, 0.0) is None
+
+    # Exhausted wait budget returns None (fall back to unlimited).
+    assert policy.compute_load_rates(meta, [[1024] * 3], 1.0, 10.0, 4, 0.0) is None
+
+    # Multi-source load rates (with and without restore_ms) keep wait within budget.
+    rem_bytes = [
+        [2_000_000, 2_000_000, 2_000_000],
+        [4_000_000, 4_000_000, 4_000_000],
+    ]
+    rates_zero_restore = policy.compute_load_rates(meta, rem_bytes, 1.0, 1.0, 2, 0.0)
+    rates_with_restore = policy.compute_load_rates(meta, rem_bytes, 1.0, 1.0, 2, 0.5)
+    assert rates_zero_restore is not None and len(rates_zero_restore) == 2
+    assert rates_with_restore is not None and len(rates_with_restore) == 2
+    assert rates_zero_restore[1] > rates_zero_restore[0] > 0
+    assert rates_with_restore[0] >= rates_zero_restore[0]
+
+    # Rank-deficient samples and invalid layer_groups are rejected.
+    with pytest.raises(ValueError, match="four feature coefficients"):
+        ComputeRatePolicy().fit([samples[0], samples[0]])
+    with pytest.raises(ValueError, match="partition"):
+        ComputeRatePolicy().fit(samples, layer_groups=[(0, 1), (1, 2, 3)])
+
+    # CUDA graph capture bucket mode requires graph_replay=True (or matching total_tokens).
+    graph_policy = ComputeRatePolicy(graph_capture_sizes=(1024, 2048, 4096)).fit(samples)
+    assert graph_policy.predict_layer_ms(meta, graph_replay=False) is None
+    assert graph_policy.predict_layer_ms(meta, graph_replay=True) is not None
+    graph_meta = ForwardBatchMeta(prefix_tokens=(8192,), extend_tokens=(2000,), total_tokens=2048)
+    assert graph_policy.compute_load_rates(graph_meta, rem_bytes, 1.0, 1.0, 2, 0.0) is not None
+
+
+def test_compute_rate_policy_online_observe_convergence_expansion_and_drift():
+    from rivus.rate_policy import ComputeRatePolicy, ComputeTimingSample
+
+    w0 = (0.4, 0.8, 1.5, 0.2)
+    w1 = (0.3, 0.6, 1.2, 0.15)
+
+    def _synth(
+        prefixes: tuple[int, ...], extends: tuple[int, ...], scale: float = 1.0
+    ) -> ComputeTimingSample:
+        q = sum(extends) / 1000.0
+        cross = sum(p * e for p, e in zip(prefixes, extends)) / 1e9
+        t0 = scale * (w0[0] + w0[1] * q + w0[2] * cross + w0[3] * q * q)
+        t1 = scale * (w1[0] + w1[1] * q + w1[2] * cross + w1[3] * q * q)
+        return ComputeTimingSample(prefixes, extends, (t0, t1, t1, t1))
+
+    policy = ComputeRatePolicy(
+        wait_budget_ms=10.0,
+        rate_margin=1.2,
+        max_samples=16,
+        converge_samples=6,
+        converge_rel_err=0.05,
+        outlier_rel_err=0.5,
+        drift_probe_interval=3,
+    )
+    in_meta = ForwardBatchMeta(prefix_tokens=(4096,), extend_tokens=(2000,))
+    assert not policy.fitted and not policy.converged
+    assert policy.needs_sample(in_meta) is True
+    assert policy.needs_sample(ForwardBatchMeta()) is False
+
+    # Stalled samples are ignored and never pollute the window.
+    assert policy.observe(_synth((0,), (1000,), scale=10.0), stalled=True) is False
+    assert policy.sample_count == 0
+
+    shapes = [
+        ((0,), (1000,)),
+        ((0,), (4000,)),
+        ((4096,), (1000,)),
+        ((16384,), (2000,)),
+        ((8192, 8192), (1000, 1000)),
+        ((16384,), (4000,)),
+    ]
+    # First 3 samples are rank-deficient (<4); 4th achieves full rank and fits immediately.
+    for idx, (p, e) in enumerate(shapes[:3]):
+        assert policy.observe(_synth(p, e)) is False
+        assert not policy.fitted
+        assert policy.sample_count == idx + 1
+
+    assert policy.observe(_synth(*shapes[3])) is True
+    assert policy.fitted
+    assert not policy.converged  # only 4 < converge_samples=6
+    assert policy.needs_sample(in_meta) is True
+
+    assert policy.observe(_synth(*shapes[4])) is True
+    assert not policy.converged
+    assert policy.observe(_synth(*shapes[5])) is True
+    assert policy.converged
+    assert policy.sample_count == 6
+
+    # Once converged, in-domain batches stop sampling except on drift_probe_interval=3.
+    assert [policy.needs_sample(in_meta) for _ in range(6)] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+        True,
+    ]
+
+    # Out-of-domain batch triggers on-demand sample and expands domain cleanly.
+    big_meta = ForwardBatchMeta(prefix_tokens=(65536,), extend_tokens=(2000,))
+    assert policy.predict_layer_ms(big_meta) is None
+    assert policy.needs_sample(big_meta) is True
+    assert policy.observe(_synth((65536,), (2000,))) is True
+    pred_big = policy.predict_layer_ms(big_meta)
+    assert pred_big is not None
+    expected_big = _synth((65536,), (2000,)).layer_ms
+    assert all(abs(a - b) < 1e-4 for a, b in zip(pred_big, expected_big))
+    assert policy.needs_sample(big_meta) is False
+
+    # Single transient spike is rejected without corrupting predictions; normal sample clears it.
+    before = policy.predict_layer_ms(in_meta)
+    assert before is not None
+    assert policy.observe(_synth((4096,), (2000,), scale=5.0)) is False
+    after = policy.predict_layer_ms(in_meta)
+    assert after == before
+    assert policy.observe(_synth((4096,), (2000,), scale=1.0)) is True
+    assert policy.converged
+
+    # Two consecutive shifted samples signal sustained regime drift and recalibrate.
+    assert policy.observe(_synth((0,), (1000,), scale=2.0)) is False  # first candidate
+    assert policy.observe(_synth((0,), (4000,), scale=2.0)) is False  # unfreezes & resets window
+    assert not policy.fitted and not policy.converged
+    assert policy.sample_count == 2
+    assert policy.observe(_synth((4096,), (1000,), scale=2.0)) is False
+    assert policy.observe(_synth((16384,), (2000,), scale=2.0)) is True
+    assert policy.fitted
+    pred_shifted = policy.predict_layer_ms(in_meta)
+    assert pred_shifted is not None
+    expected_shifted = _synth((4096,), (2000,), scale=2.0).layer_ms
+    assert all(abs(a - b) < 1e-4 for a, b in zip(pred_shifted, expected_shifted))
+
+    # Validation checks for online parameters and mismatched layer shapes.
+    with pytest.raises(ValueError, match="layer_ms length"):
+        policy.observe(ComputeTimingSample((0,), (1000,), (1.0, 1.0)))
+    with pytest.raises(ValueError, match="converge_samples"):
+        ComputeRatePolicy(max_samples=8, converge_samples=16)
+    with pytest.raises(ValueError, match="decay"):
+        ComputeRatePolicy(decay=0.0)
+    with pytest.raises(ValueError, match="drift_probe_interval"):
+        ComputeRatePolicy(drift_probe_interval=-1)
