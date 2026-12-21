@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rivus is a standalone KV Cache data-plane transport engine built on unmodified upstream Mooncake (`mooncake-transfer-engine` and `mooncake-store`), providing layer-wise GPU-direct prefix loading, GPU page packing/offload, and rail-scheduled PD transfers for LLM inference engines.
+Rivus is a high-performance KV cache data-plane library for LLM serving, providing layer-wise GPU-direct prefix loading, GPU page packing/offload, and rate-controlled PD transfers with unmodified upstream Mooncake (`mooncake-transfer-engine` and `mooncake-store`) supported out of the box.
 
 ## Key Documents
 

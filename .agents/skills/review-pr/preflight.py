@@ -38,7 +38,7 @@ SHARED_INFRA_PREFIXES = (
     "python/rivus/rate_policy.py",
     "python/rivus/mooncake_control.py",
     "python/rivus/transport.py",
-    "python/rivus/store.py",
+    "python/rivus/cache.py",
     "python/rivus/prefix_load.py",
     "python/rivus/pd_transfer.py",
     "python/rivus/offload.py",

@@ -80,7 +80,7 @@ After any structural refactor (extracting a module, moving cleanup steps), re-ve
 *(C++ Core Guidelines; Clean Code)*
 
 - **Eliminate redundancy**: flag duplicated logic across parallel paths
-  (`RivusTransport`/`RivusStore`, Prefix/PD, `tp_sharded`/`replicated`),
+  (`RivusTransport`/`RivusCache`, Prefix/PD, `tp_sharded`/`replicated`),
   redundant cached state that can drift, dead code, unused parameters, and
   no-op branches.
 - **Flatten control flow**: prefer early returns / guard clauses over deep

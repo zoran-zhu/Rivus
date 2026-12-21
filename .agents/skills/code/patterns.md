@@ -7,13 +7,13 @@ This file captures the architectural invariants and engineering patterns that ke
 - **Three clean layers**:
   1. `RdmaBackend` (`csrc/include/rivus/rdma_backend.h`) isolates `mooncake::TransferEngine` (and allows future NIXL/UCX backends).
   2. `TransportRuntime` + `csrc/kv_ops.cu` + `RivusTransport` form the control-plane-agnostic, single-rank KV data plane.
-  3. `RivusStore` (`python/rivus/store.py`) + `mooncake_control.py` + `offload.py` provide the default turnkey facade over unmodified official `MooncakeDistributedStore`.
+  3. `RivusCache` (`python/rivus/cache.py`) + `mooncake_control.py` + `offload.py` provide the default turnkey facade over unmodified official `MooncakeDistributedStore`.
 - **No inference engine imports in core**: `csrc/` and `python/rivus/` must never import `sglang`, `vllm`, or `tvm::ffi`. All engine-specific integration stays under `examples/`.
 - **No Mooncake source patches**: configure official `TransferEngine` via env vars before init, share handles via `get_engine_ptr()`, and use official `batch_get_replica_desc` / `batch_put_from` APIs.
 
 ## 2. Single-Rank Core & Optional TP Group
 
-- **Control-plane TP sync belongs to the inference engine**: `RivusStore` and `RivusTransport` do not create gloo process groups to synchronize lookup hit lengths or offload completions across TP ranks.
+- **Control-plane TP sync belongs to the inference engine**: `RivusCache` and `RivusTransport` do not create gloo process groups to synchronize lookup hit lengths or offload completions across TP ranks.
 - **Data-plane `tp_group` is opt-in**: only passed when `tp_sharded` (or TP-sharded PD) needs NCCL `AllGather` reconstruction.
 
 ## 3. Resource Ownership & DMA Drain Safety

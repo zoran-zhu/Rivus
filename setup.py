@@ -1,9 +1,9 @@
 """Optional CUDA extension build hook for ``rivus._kernels``.
 
-Package metadata lives in ``pyproject.toml``. By default ``pip install .``
-installs the pure-Python package cleanly (with automatic JIT fallback for
-``csrc/kv_ops.cu``). Set ``RIVUS_BUILD_KERNELS=1`` or run
-``python setup.py build_ext`` to pre-build ``rivus._kernels`` AOT.
+Package metadata lives in ``pyproject.toml``. Editable installs (``pip install -e .``)
+compile ``csrc/kv_ops.cu`` lazily via PyTorch JIT on first use. For non-editable installs
+or pre-built kernels, set ``RIVUS_BUILD_KERNELS=1`` or run ``python setup.py build_ext``
+to build ``rivus._kernels`` AOT.
 """
 
 import os

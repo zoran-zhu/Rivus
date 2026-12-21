@@ -14,7 +14,7 @@ Domain-specific review lenses for Rivus PRs:
 
 ## 3. Python Package (`python/rivus/`)
 - **Layering**: `RivusTransport` stays control-plane-agnostic and single-rank; `tp_group` is optional and only used for data-plane NCCL `AllGather`.
-- **Official Mooncake Store integration**: `RivusStore` binds NUMA before `store.setup(...)`, uses `preferred_segments` (never `prefer_alloc_in_same_node=True` on `batch_put_from`), and handles Lease/epoch refresh cleanly.
+- **Official Mooncake Store integration**: `RivusCache` binds NUMA before `store.setup(...)`, uses `preferred_segments` (never `prefer_alloc_in_same_node=True` on `batch_put_from`), and handles Lease/epoch refresh cleanly.
 - **Explicit handles**: `start_load(requests) -> LoadHandle` and `offload(...) -> OffloadHandle` leave no leaked pending state on exceptions or cancellations.
 
 ## 4. Docs & Examples (`docs/`, `examples/`)

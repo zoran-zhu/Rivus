@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rivus"
 version = "0.1.0"
-description = "Standalone KV Cache data-plane transport engine built on unmodified Mooncake"
+description = "High-performance KV cache data-plane library for LLM serving"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "pybind11>=2.11",
     "pytest>=8.0",
     "ruff>=0.6",
 ]
