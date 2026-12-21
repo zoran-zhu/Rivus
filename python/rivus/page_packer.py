@@ -198,24 +198,25 @@ class PagePacker:
         buf_staging: list[torch.Tensor] = []
         page_object_bytes = 0
 
-        for idx, buf in enumerate(pool.buffers):
-            validate_packed_buffer(pool.name, idx, buf, "PagePacker")
-            full_bytes = buf.full_page_bytes
-            shard_bytes = compute_shard_bytes(full_bytes, num_shards)
-            ptrs = torch.tensor(
-                [t.data_ptr() for t in buf.layer_tensors],
-                dtype=torch.int64,
-                device=self._device,
-            )
-            staging = torch.empty(
-                (self._max_pages, buf.num_physical_layers, shard_bytes),
-                dtype=torch.uint8,
-                device=self._device,
-            )
-            buf_ptrs.append(ptrs)
-            full_page_bytes_list.append(full_bytes)
-            buf_staging.append(staging)
-            page_object_bytes += buf.num_physical_layers * shard_bytes
+        with torch.cuda.stream(self._stream):
+            for idx, buf in enumerate(pool.buffers):
+                validate_packed_buffer(pool.name, idx, buf, "PagePacker")
+                full_bytes = buf.full_page_bytes
+                shard_bytes = compute_shard_bytes(full_bytes, num_shards)
+                ptrs = torch.tensor(
+                    [t.data_ptr() for t in buf.layer_tensors],
+                    dtype=torch.int64,
+                    device=self._device,
+                )
+                staging = torch.empty(
+                    (self._max_pages, buf.num_physical_layers, shard_bytes),
+                    dtype=torch.uint8,
+                    device=self._device,
+                )
+                buf_ptrs.append(ptrs)
+                full_page_bytes_list.append(full_bytes)
+                buf_staging.append(staging)
+                page_object_bytes += buf.num_physical_layers * shard_bytes
 
         if len(pool.buffers) == 1:
             unified_staging = None

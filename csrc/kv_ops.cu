@@ -81,7 +81,7 @@ __global__ void GatherPagedToContiguousKernel(const uint64_t* __restrict__ src_b
 __global__ void ScatterContiguousToPagedKernel(const uint64_t* __restrict__ dst_buf_ptrs,
     const int64_t* __restrict__ dst_page_ids, const char* __restrict__ src_contiguous,
     int64_t num_shards, int64_t num_pages, int64_t num_layers, int64_t full_page_bytes,
-    int64_t shard_bytes, int64_t rank_stride) {
+    int64_t shard_bytes, int64_t rank_stride_bytes) {
     const int64_t shard_items = shard_bytes / kVec16Align;
     const int64_t full_items = full_page_bytes / kVec16Align;
     const int64_t item_start = static_cast<int64_t>(blockIdx.z) * blockDim.x + threadIdx.x;
@@ -99,7 +99,8 @@ __global__ void ScatterContiguousToPagedKernel(const uint64_t* __restrict__ dst_
                 if (dst_item_base >= full_items) break;
                 const int64_t remaining = full_items - dst_item_base;
                 const int64_t copy_items = shard_items < remaining ? shard_items : remaining;
-                const auto* src_vec = reinterpret_cast<const uint4*>(row_src + shard * rank_stride);
+                const auto* src_vec =
+                    reinterpret_cast<const uint4*>(row_src + shard * rank_stride_bytes);
                 for (int64_t item = item_start; item < copy_items; item += item_stride) {
                     dst_vec[dst_item_base + item] = src_vec[item];
                 }
@@ -119,7 +120,7 @@ __global__ void ScatterContiguousToPagedKernel(const uint64_t* __restrict__ dst_
 template <bool kMultiShard>
 __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_page_ptrs,
     const int64_t* __restrict__ dst_index_tables, const int64_t* __restrict__ region_meta,
-    int64_t num_regions, int64_t page_tokens, int64_t num_shards, int64_t rank_stride) {
+    int64_t num_regions, int64_t page_tokens, int64_t num_shards, int64_t rank_stride_bytes) {
     const int64_t lane = threadIdx.x % kWarpSize;
     const int64_t warps_per_block = blockDim.x / kWarpSize;
     const int64_t worker = static_cast<int64_t>(blockIdx.x) * warps_per_block +
@@ -165,8 +166,8 @@ __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_pag
                 const int64_t first_shard = row_start / shard_bytes;
                 const int64_t last_shard = (row_start + row_bytes - 1) / shard_bytes;
                 if (first_shard == last_shard) {
-                    const auto* row_src = reinterpret_cast<const uint2*>(
-                        src + first_shard * rank_stride + (row_start - first_shard * shard_bytes));
+                    const auto* row_src = reinterpret_cast<const uint2*>(src +
+                        first_shard * rank_stride_bytes + (row_start - first_shard * shard_bytes));
                     for (int64_t item = lane; item < vec_items; item += kWarpSize) {
                         dst[item] = row_src[item];
                     }
@@ -174,7 +175,7 @@ __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_pag
                     for (int64_t item = lane; item < vec_items; item += kWarpSize) {
                         const int64_t offset = row_start + item * kVec8Align;
                         const int64_t src_offset =
-                            (offset / shard_bytes) * rank_stride + (offset % shard_bytes);
+                            (offset / shard_bytes) * rank_stride_bytes + (offset % shard_bytes);
                         dst[item] = *reinterpret_cast<const uint2*>(src + src_offset);
                     }
                 }
@@ -244,7 +245,7 @@ void ScatterContiguousToPaged(torch::Tensor dst_buf_ptrs, torch::Tensor dst_page
     const int64_t num_pages = src_contiguous.size(1);
     const int64_t num_layers = src_contiguous.size(2);
     const int64_t shard_bytes = src_contiguous.size(3);
-    const int64_t rank_stride = src_contiguous.stride(0);
+    const int64_t rank_stride_bytes = src_contiguous.stride(0);
     const auto device = src_contiguous.device();
 
     TORCH_CHECK(dst_buf_ptrs.is_cuda() && dst_buf_ptrs.is_contiguous() && dst_buf_ptrs.dim() == 1 &&
@@ -264,7 +265,8 @@ void ScatterContiguousToPaged(torch::Tensor dst_buf_ptrs, torch::Tensor dst_page
         "num_shards * shard_bytes must cover full_page_bytes");
     TORCH_CHECK(src_contiguous.stride(3) == 1 && src_contiguous.stride(2) == shard_bytes &&
             src_contiguous.stride(1) == num_layers * shard_bytes &&
-            rank_stride >= num_pages * num_layers * shard_bytes && rank_stride % kVec16Align == 0,
+            rank_stride_bytes >= num_pages * num_layers * shard_bytes &&
+            rank_stride_bytes % kVec16Align == 0,
         "src_contiguous must be contiguous within each shard with a 16-byte aligned rank stride");
 
     if (num_pages == 0) return;
@@ -281,13 +283,13 @@ void ScatterContiguousToPaged(torch::Tensor dst_buf_ptrs, torch::Tensor dst_page
     ScatterContiguousToPagedKernel<<<grid, threads, 0, stream>>>(
         static_cast<const uint64_t*>(dst_buf_ptrs.data_ptr()), dst_page_ids.data_ptr<int64_t>(),
         static_cast<const char*>(src_contiguous.data_ptr()), num_shards, num_pages, num_layers,
-        full_page_bytes, shard_bytes, rank_stride);
+        full_page_bytes, shard_bytes, rank_stride_bytes);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_tables,
     torch::Tensor region_meta, int64_t page_tokens, int64_t block_quota, int64_t num_shards,
-    int64_t rank_stride) {
+    int64_t rank_stride_bytes) {
     TORCH_CHECK(src_page_ptrs.is_cuda() && src_page_ptrs.is_contiguous() &&
             src_page_ptrs.dim() == 2 && IsPointerDtype(src_page_ptrs.scalar_type()),
         "src_page_ptrs must be a 2D contiguous int64/uint64 CUDA tensor [num_pages, num_regions]");
@@ -305,7 +307,7 @@ void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_
             region_meta.size(0) == num_regions && region_meta.size(1) == 5,
         "region_meta must be a 2D contiguous int64 CUDA tensor [num_regions, 5]");
     TORCH_CHECK(num_regions > 0 && page_tokens > 0 && block_quota > 0 && num_shards > 0 &&
-            (num_shards == 1 || (rank_stride > 0 && rank_stride % kVec8Align == 0)),
+            (num_shards == 1 || (rank_stride_bytes > 0 && rank_stride_bytes % kVec8Align == 0)),
         "invalid scatter_strided_to_paged dimensions or shard configuration");
 
     if (num_pages == 0) return;
@@ -321,13 +323,13 @@ void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_
             <<<static_cast<unsigned int>(blocks), kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t*>(src_page_ptrs.data_ptr()),
                 dst_index_tables.data_ptr<int64_t>(), region_meta.data_ptr<int64_t>(), num_regions,
-                page_tokens, num_shards, rank_stride);
+                page_tokens, num_shards, rank_stride_bytes);
     } else {
         ScatterStridedToPagedKernel<true>
             <<<static_cast<unsigned int>(blocks), kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t*>(src_page_ptrs.data_ptr()),
                 dst_index_tables.data_ptr<int64_t>(), region_meta.data_ptr<int64_t>(), num_regions,
-                page_tokens, num_shards, rank_stride);
+                page_tokens, num_shards, rank_stride_bytes);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -1183,3 +1183,91 @@ def test_load_receiver_multisource_tp_sharded_canonical_and_close_no_deadlock(mo
         receiver.finish_load(h2)
     finally:
         receiver.close()
+
+
+def test_rivus_transport_pd_session_and_register_memory():
+    pytest.importorskip("rivus._C")
+
+    pool, _ = _make_pool("kv", 2, 4, 4, 32)
+    reg_calls: list[tuple[int, int]] = []
+    unreg_calls: list[int] = []
+    pushed: list[tuple[int, list[int], list[int], list[int], int]] = []
+    rate_updates: list[tuple[int, int]] = []
+    ended: list[int] = []
+
+    class _FakePDRuntime:
+        source_epoch = None
+
+        def __init__(self) -> None:
+            from rivus import _C
+
+            self.source_epoch = _C.Epoch(1, 1)
+            self._next_sid = 10
+
+        def start_direct_push_session(self, _cfg):
+            from types import SimpleNamespace
+
+            sid = self._next_sid
+            self._next_sid += 1
+            return SimpleNamespace(session_id=sid)
+
+        def push_ranges(self, sid, src_addrs, dst_addrs, sizes, timeout_ms):
+            pushed.append((sid, src_addrs, dst_addrs, sizes, timeout_ms))
+
+        def set_session_rate(self, sid, bps):
+            rate_updates.append((sid, bps))
+
+        def end_session(self, sid):
+            ended.append(sid)
+
+        def drain_all_sessions(self):
+            pass
+
+    rt = _FakePDRuntime()
+    with RivusTransport(
+        [pool],
+        nic="mlx5_0",
+        runtime=rt,
+        start_rpc_server=False,
+        receiver_endpoint="127.0.0.1:16639",
+        register_gpu_memory=lambda ptr, sz: reg_calls.append((ptr, sz)),
+        unregister_gpu_memory=lambda ptr: unreg_calls.append(ptr),
+    ) as tx:
+        # 1) register_memory is idempotent on exact match and rejects size mismatch.
+        tx.register_memory(0x100000, 4096)
+        tx.register_memory(0x100000, 4096)
+        tx.register_memory(0x200000, 8192)
+        with pytest.raises(ValueError, match="already registered"):
+            tx.register_memory(0x100000, 8192)
+        tx.unregister_memory(0x100000)
+        tx.unregister_memory(0x100000)  # idempotent no-op
+        assert (0x100000, 4096) in reg_calls
+        assert (0x200000, 8192) in reg_calls
+        assert unreg_calls.count(0x100000) == 1
+
+        # 2) Multi-layer PDSession reuses one sid, supports set_rate & empty push, closes once.
+        with tx.open_pd_session("decode-0", "req-layers", rate_bytes_per_sec=1_000_000) as sess:
+            assert sess.request_id == "req-layers"
+            assert not sess.closed
+            sess.push([], [], [])
+            sess.push([0x10], [0x20], [64], timeout_s=5.0)
+            sess.set_rate(2_000_000)
+            sess.push([0x30], [0x40], [128], timeout_s=5.0)
+        assert sess.closed
+        sess.close()  # idempotent
+        with pytest.raises(RuntimeError, match="closed"):
+            sess.push([0x10], [0x20], [64])
+
+        # 3) Pre-open cancel_pd rejects the upcoming session cleanly.
+        tx.cancel_pd("req-cancelled")
+        with pytest.raises(RuntimeError, match="cancelled"):
+            tx.open_pd_session("decode-0", "req-cancelled")
+
+    # 0x200000 was not manually unregistered -> transport.close() must auto-unregister it.
+    assert 0x200000 in unreg_calls
+    assert pushed == [
+        (10, [0x10], [0x20], [64], 5000),
+        (10, [0x30], [0x40], [128], 5000),
+    ]
+    assert rate_updates == [(10, 2_000_000)]
+    assert ended == [10]

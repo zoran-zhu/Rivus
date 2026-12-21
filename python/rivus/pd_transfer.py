@@ -31,6 +31,103 @@ logger = logging.getLogger(__name__)
 _MAX_PENDING_PD_CANCELS = 1024
 
 
+@dataclass(frozen=True)
+class PDReservedSlice:
+    """Allocated contiguous receive slice for one target KV buffer."""
+
+    name: str
+    start_page: int
+    num_pages: int
+    addr: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class PDReservation:
+    """Immutable public handle for one reserved PD receive allocation."""
+
+    request_id: str
+    slices: dict[str, PDReservedSlice]
+
+
+class PDSession:
+    """Request-scoped PD push session sharing one rail reservation across layers."""
+
+    def __init__(self, sender: PDSender, runtime: Any, request_id: str, sid: int) -> None:
+        self._sender = sender
+        self._runtime = runtime
+        self._request_id = request_id
+        self._sid = sid
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def request_id(self) -> str:
+        return self._request_id
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def push(
+        self,
+        src_addrs: Sequence[int],
+        dst_addrs: Sequence[int],
+        sizes: Sequence[int],
+        *,
+        timeout_s: float = 30.0,
+    ) -> None:
+        """Push one batch of contiguous PD KV ranges (e.g. one layer) on this session."""
+        if not (len(src_addrs) == len(dst_addrs) == len(sizes)):
+            raise ValueError(
+                f"src_addrs ({len(src_addrs)}), dst_addrs ({len(dst_addrs)}), and sizes "
+                f"({len(sizes)}) must have equal length"
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"timeout_s must be finite and positive, got {timeout_s}")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"PDSession {self._request_id!r} is closed")
+        if not src_addrs:
+            return
+        timeout_ms = max(1, int(round(timeout_s * 1000.0)))
+        self._runtime.push_ranges(
+            self._sid, list(src_addrs), list(dst_addrs), list(sizes), timeout_ms
+        )
+
+    def set_rate(self, rate_bytes_per_sec: int) -> None:
+        """Update the target rate (bytes/s) for subsequent pushes on this session."""
+        if not (0 < rate_bytes_per_sec <= UNLIMITED_RATE):
+            raise ValueError(f"rate_bytes_per_sec out of range: {rate_bytes_per_sec}")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"PDSession {self._request_id!r} is closed")
+        self._runtime.set_session_rate(self._sid, int(rate_bytes_per_sec))
+
+    def close(self) -> None:
+        """End the underlying ``DirectPush`` session (idempotent)."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._sender._release_session(self._request_id, self._sid)
+
+    def __enter__(self) -> PDSession:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self.close()
+        except Exception as end_exc:
+            if exc_type is None:
+                raise
+            logger.error(
+                "Rivus: PDSession(%r).close() failed after error: %s",
+                self._request_id,
+                end_exc,
+            )
+
+
 class PDSender:
     """Manages PD ``DirectPush`` sessions and request-scoped cancellation on one rail."""
 
@@ -43,31 +140,21 @@ class PDSender:
         self._cancelled_ids: dict[str, None] = {}
         self._cancel_executor: ThreadPoolExecutor | None = None
 
-    def send(
+    def open_session(
         self,
         peer_endpoint: str,
-        src_addrs: Sequence[int],
-        dst_addrs: Sequence[int],
-        sizes: Sequence[int],
         request_id: str,
         *,
         rate_bytes_per_sec: int = UNLIMITED_RATE,
-        timeout_s: float = 30.0,
         background: bool = False,
-    ) -> None:
-        """Push contiguous PD KV ranges over the shared rail ``RateController``."""
+    ) -> PDSession:
+        """Open a request-scoped ``PDSession`` for multi-layer or multi-chunk pushes."""
         from rivus import _C
 
         if not request_id:
             raise ValueError("request_id must not be empty")
-        if not (len(src_addrs) == len(dst_addrs) == len(sizes)):
-            raise ValueError(
-                f"src_addrs ({len(src_addrs)}), dst_addrs ({len(dst_addrs)}), and sizes "
-                f"({len(sizes)}) must have equal length"
-            )
-        if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError(f"timeout_s must be finite and positive, got {timeout_s}")
-        timeout_ms = max(1, int(round(timeout_s * 1000.0)))
+        if not (0 < rate_bytes_per_sec <= UNLIMITED_RATE):
+            raise ValueError(f"rate_bytes_per_sec out of range: {rate_bytes_per_sec}")
 
         with self._lock:
             if self._closed:
@@ -101,29 +188,44 @@ class PDSender:
             else:
                 self._sessions[request_id] = sid
 
-        primary_error: BaseException | None = None
-        try:
-            if abort_reason is not None:
-                raise RuntimeError(abort_reason)
-            self._runtime.push_ranges(
-                sid, list(src_addrs), list(dst_addrs), list(sizes), timeout_ms
-            )
-        except BaseException as exc:
-            primary_error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._sessions.get(request_id) == sid:
-                    del self._sessions[request_id]
-                self._cancelled_ids.pop(request_id, None)
+        if abort_reason is not None:
             try:
                 self._runtime.end_session(sid)
             except Exception as end_exc:
-                if primary_error is None:
-                    raise
                 logger.error(
-                    "Rivus: end_session(sid=%d) failed after PDSender.send error: %s", sid, end_exc
+                    "Rivus: end_session(sid=%d) failed during open abort: %s", sid, end_exc
                 )
+            raise RuntimeError(abort_reason)
+
+        return PDSession(self, self._runtime, request_id, sid)
+
+    def send(
+        self,
+        peer_endpoint: str,
+        src_addrs: Sequence[int],
+        dst_addrs: Sequence[int],
+        sizes: Sequence[int],
+        request_id: str,
+        *,
+        rate_bytes_per_sec: int = UNLIMITED_RATE,
+        timeout_s: float = 30.0,
+        background: bool = False,
+    ) -> None:
+        """Push contiguous PD KV ranges over the shared rail ``RateController``."""
+        if not (len(src_addrs) == len(dst_addrs) == len(sizes)):
+            raise ValueError(
+                f"src_addrs ({len(src_addrs)}), dst_addrs ({len(dst_addrs)}), and sizes "
+                f"({len(sizes)}) must have equal length"
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(f"timeout_s must be finite and positive, got {timeout_s}")
+        with self.open_session(
+            peer_endpoint,
+            request_id,
+            rate_bytes_per_sec=rate_bytes_per_sec,
+            background=background,
+        ) as session:
+            session.push(src_addrs, dst_addrs, sizes, timeout_s=timeout_s)
 
     def cancel(self, request_id: str, wait: bool = False) -> None:
         """Cancel an active (or racing) PD send session by ``request_id``."""
@@ -163,6 +265,8 @@ class PDSender:
                 return
             self._closed = True
             active_sids = list(self._sessions.values())
+            self._sessions.clear()
+            self._cancelled_ids.clear()
             executor = self._cancel_executor
             self._cancel_executor = None
         for sid in active_sids:
@@ -179,41 +283,12 @@ class PDSender:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    @staticmethod
-    def _resolve_request_id(request: str | PDReservation) -> str:
-        return request.request_id if isinstance(request, PDReservation) else request
-
-    def _alloc_range(self, state: _TargetState, num_pages: int) -> int:
-        """First-fit allocation of ``num_pages`` contiguous pages (requires ``self._lock``)."""
-        if num_pages == 0:
-            return 0
-        for idx, (start, end) in enumerate(state.free_ranges):
-            if end - start >= num_pages:
-                state.free_ranges[idx : idx + 1] = (
-                    [(start + num_pages, end)] if start + num_pages < end else []
-                )
-                return start
-        raise RuntimeError(
-            f"PDReceivePool out of contiguous capacity for target {state.name!r}: "
-            f"requested={num_pages}, free_ranges={state.free_ranges}"
-        )
-
-    @staticmethod
-    def _free_range(state: _TargetState, start: int, num_pages: int) -> None:
-        """Return ``[start, start + num_pages)`` and coalesce adjacent free ranges."""
-        if num_pages == 0:
-            return
-        end = start + num_pages
-        ranges = state.free_ranges
-        idx = bisect_left(ranges, (start, end))
-        if idx > 0 and ranges[idx - 1][1] == start:
-            idx -= 1
-            start = ranges[idx][0]
-            del ranges[idx]
-        if idx < len(ranges) and end == ranges[idx][0]:
-            end = ranges[idx][1]
-            del ranges[idx]
-        ranges.insert(idx, (start, end))
+    def _release_session(self, request_id: str, sid: int) -> None:
+        with self._lock:
+            if self._sessions.get(request_id) == sid:
+                del self._sessions[request_id]
+            self._cancelled_ids.pop(request_id, None)
+        self._runtime.end_session(sid)
 
 
 class PDLayerSignal:
@@ -274,25 +349,6 @@ class PDLayerSignal:
     def reset(self) -> None:
         """Reset completion counter back to 0 before reusing for a new request."""
         self._tensor.zero_()
-
-
-@dataclass(frozen=True)
-class PDReservedSlice:
-    """Allocated contiguous receive slice for one target KV buffer."""
-
-    name: str
-    start_page: int
-    num_pages: int
-    addr: int
-    size_bytes: int
-
-
-@dataclass(frozen=True)
-class PDReservation:
-    """Immutable public handle for one reserved PD receive allocation."""
-
-    request_id: str
-    slices: dict[str, PDReservedSlice]
 
 
 class PDReceivePool:
@@ -571,6 +627,13 @@ class PDReceivePool:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+    def _release_session(self, request_id: str, sid: int) -> None:
+        with self._lock:
+            if self._sessions.get(request_id) == sid:
+                del self._sessions[request_id]
+            self._cancelled_ids.pop(request_id, None)
+        self._runtime.end_session(sid)
 
     def _build_raw_targets(
         self, pools: list[KVPoolSpec], capacity_pages: dict[str, int]

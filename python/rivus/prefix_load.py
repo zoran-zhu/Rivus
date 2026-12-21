@@ -905,22 +905,22 @@ class LoadReceiver:
         is_canonical_sharded = self._num_shards > 1 and self._is_canonical_ring_layout(
             handle, positions_by_source
         )
-        if self._num_shards > 1:
-            self._prepare_canonical_sharded(handle, is_canonical_ring=is_canonical_sharded)
-
-        if self._num_shards > 1 and is_canonical_sharded:
-            assert self._gather_ring is not None
-            ring_base = self._gather_ring.data_ptr()
-            slot_stride = handle._canonical_slot_bytes * self._num_shards
-        else:
-            ring_base = self._ring.data_ptr()
-            slot_stride = handle._ring_slot_bytes
-        slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * slot_stride
-
         patterns: dict[Any, tuple[torch.Tensor, ...]] = {}
         slot_tables: list[tuple[torch.Tensor, ...]] = []
 
         with torch.cuda.stream(self._prepare_stream):
+            if self._num_shards > 1:
+                self._prepare_canonical_sharded(handle, is_canonical_ring=is_canonical_sharded)
+
+            if self._num_shards > 1 and is_canonical_sharded:
+                assert self._gather_ring is not None
+                ring_base = self._gather_ring.data_ptr()
+                slot_stride = handle._canonical_slot_bytes * self._num_shards
+            else:
+                ring_base = self._ring.data_ptr()
+                slot_stride = handle._ring_slot_bytes
+            slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * slot_stride
+
             for layer in range(self._num_layers):
                 pattern_key = (
                     self._active_regions_by_layer[layer],
@@ -1127,24 +1127,24 @@ class LoadReceiver:
                 self._flags_u64[:num_s, self._num_layers :] = DOORBELL_ERROR
 
             drained = self._end_all_sessions(handle)
-            if not transferred:
-                for stream in (self._prepare_stream, self._load_stream):
-                    try:
-                        stream.synchronize()
-                    except Exception as sync_exc:
-                        if handle._error is None or isinstance(handle._error, _LoadCancelled):
-                            handle._error = sync_exc
             if not drained:
                 err = RuntimeError("Rivus source session drain failed; receive ring quarantined")
                 if handle._error is None or isinstance(handle._error, _LoadCancelled):
                     handle._error = err
-            # Release heavy GPU/C++ references before signalling done; synchronize with
-            # _restore_lock so sharded wait_layer never observes cleared slot tables.
+            # Synchronize under _restore_lock so any in-flight sharded wait_layer finishes
+            # enqueuing on _load_stream before GPU streams drain and runtime refs are released.
             with self._restore_lock:
+                if not transferred:
+                    for stream in (self._prepare_stream, self._load_stream):
+                        try:
+                            stream.synchronize()
+                        except Exception as sync_exc:
+                            if handle._error is None or isinstance(handle._error, _LoadCancelled):
+                                handle._error = sync_exc
                 handle._release_runtime_refs()
+                handle._done.set()
             for ev in handle._layer_ready:
                 ev.set()
-            handle._done.set()
 
     def _end_all_sessions(self, handle: LoadHandle) -> bool:
         if not handle._sessions:

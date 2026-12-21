@@ -11,7 +11,7 @@ import torch
 
 from rivus.kv_spec import KVPoolSpec, RegisterFn, UnregisterFn
 from rivus.page_packer import PagePacker
-from rivus.pd_transfer import PDReceivePool, PDSender
+from rivus.pd_transfer import PDReceivePool, PDSender, PDSession
 from rivus.prefix_load import LoadHandle, LoadReceiver, LoadSource, RingConfig
 from rivus.rate_policy import UNLIMITED_RATE, ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
 
@@ -100,6 +100,8 @@ class RivusTransport:
         self._pd_sender = PDSender(self._runtime, self._nic)
         self._pd_pools: weakref.WeakSet[PDReceivePool] = weakref.WeakSet()
         self._pd_pools_lock = threading.Lock()
+        self._user_mrs: dict[int, int] = {}
+        self._user_mrs_lock = threading.Lock()
 
         try:
             if start_rpc_server:
@@ -255,6 +257,56 @@ class RivusTransport:
             raise RuntimeError("RivusTransport is closed")
         return pool
 
+    def register_memory(self, addr: int, size_bytes: int) -> None:
+        """Register an external GPU/host memory range for RDMA (idempotent on exact match)."""
+        self._ensure_open()
+        if addr <= 0 or size_bytes <= 0:
+            raise ValueError(f"addr ({addr}) and size_bytes ({size_bytes}) must be positive")
+        reg_fn = self._register_gpu_memory or self._register_host_memory
+        if reg_fn is None:
+            return
+        with self._user_mrs_lock:
+            self._ensure_open()
+            prev = self._user_mrs.get(addr)
+            if prev is not None:
+                if prev != size_bytes:
+                    raise ValueError(
+                        f"memory addr 0x{addr:x} already registered with {prev} bytes, "
+                        f"got {size_bytes}"
+                    )
+                return
+            reg_fn(addr, size_bytes)
+            self._user_mrs[addr] = size_bytes
+
+    def unregister_memory(self, addr: int) -> None:
+        """Unregister a memory range previously registered via ``register_memory``."""
+        unreg_fn = self._unregister_gpu_memory or self._unregister_host_memory
+        with self._user_mrs_lock:
+            if addr not in self._user_mrs:
+                return
+            try:
+                if unreg_fn is not None:
+                    unreg_fn(addr)
+            finally:
+                self._user_mrs.pop(addr, None)
+
+    def open_pd_session(
+        self,
+        peer_endpoint: str,
+        request_id: str,
+        *,
+        rate_bytes_per_sec: int = UNLIMITED_RATE,
+        background: bool = False,
+    ) -> PDSession:
+        """Open a request-scoped ``PDSession`` sharing one rail reservation across layers."""
+        self._ensure_open()
+        return self._pd_sender.open_session(
+            peer_endpoint,
+            request_id,
+            rate_bytes_per_sec=rate_bytes_per_sec,
+            background=background,
+        )
+
     def send_pd(
         self,
         peer_endpoint: str,
@@ -326,6 +378,14 @@ class RivusTransport:
             self._packer = None
         if packer is not None:
             _run(packer.close)
+
+        unreg_fn = self._unregister_gpu_memory or self._unregister_host_memory
+        with self._user_mrs_lock:
+            user_addrs = list(self._user_mrs)
+            self._user_mrs.clear()
+        if unreg_fn is not None:
+            for addr in user_addrs:
+                _run(lambda a=addr: unreg_fn(a))
 
         if first_error is not None:
             raise first_error
