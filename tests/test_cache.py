@@ -888,3 +888,273 @@ def test_prefer_local_resolution_and_replicate_config():
     assert _resolve_pool_prefer_local(gqa, tp_size=8, setting="auto") is True
     assert _resolve_pool_prefer_local(mla_rep, tp_size=8, setting=True) is True
     assert _resolve_pool_prefer_local(mla_auto, tp_size=8, setting=False) is False
+
+
+def test_sglang_linker_shard_topology_for_tp_and_prefill_cp():
+    from examples.sglang.rivus_linker import _ParallelTopology, _select_shard_topology
+
+    P = _ParallelTopology
+    select = _select_shard_topology
+
+    # 1) Plain non-CP: GQA and MLA both shard/partition on attn_tp_group.
+    gqa_tp = select(
+        P("attn_tp", 2, 8, None, 0, 1, "tp", 2, 8, 1, False, False),
+        base_rank_replicated=False,
+        pp_rank=0,
+    )
+    assert (gqa_tp.group, gqa_tp.rank, gqa_tp.size, gqa_tp.rank_replicated) == (
+        "attn_tp",
+        2,
+        8,
+        False,
+    )
+    assert gqa_tp.namespace_suffix == "pp0"
+
+    mla_tp = select(
+        P("attn_tp", 3, 8, None, 0, 1, "tp", 3, 8, 1, False, False),
+        base_rank_replicated=True,
+        pp_rank=1,
+    )
+    assert (mla_tp.group, mla_tp.rank, mla_tp.size, mla_tp.rank_replicated) == (
+        "attn_tp",
+        3,
+        8,
+        True,
+    )
+    assert mla_tp.namespace_suffix == "pp1"
+
+    # 2) GQA + plain Prefill CP (C=4, T=2): shard across attn_cp_group, isolate heads by attn_tp.
+    gqa_cp = select(
+        P("attn_tp", 1, 2, "attn_cp", 2, 4, "tp", 5, 8, 1, False, False),
+        base_rank_replicated=False,
+        pp_rank=0,
+    )
+    assert (gqa_cp.group, gqa_cp.rank, gqa_cp.size, gqa_cp.rank_replicated) == (
+        "attn_cp",
+        2,
+        4,
+        True,
+    )
+    assert gqa_cp.namespace_suffix == "tp1of2:pp0"
+    assert gqa_cp.offload_owner_eligible is True
+
+    # 3) MLA + plain Prefill CP (C=8, T=1): shard across attn_cp_group.
+    mla_cp_only = select(
+        P("attn_tp", 0, 1, "attn_cp", 5, 8, "tp", 5, 8, 1, False, False),
+        base_rank_replicated=True,
+        pp_rank=0,
+    )
+    assert (mla_cp_only.group, mla_cp_only.rank, mla_cp_only.size, mla_cp_only.rank_replicated) == (
+        "attn_cp",
+        5,
+        8,
+        True,
+    )
+    assert mla_cp_only.namespace_suffix == "pp0"
+
+    # 4) MLA + plain Prefill CP (C=4, T=2, D=1): shard across full tp_group (C * T = 8).
+    mla_cp_tp = select(
+        P("attn_tp", 1, 2, "attn_cp", 2, 4, "tp", 5, 8, 1, False, False),
+        base_rank_replicated=True,
+        pp_rank=0,
+    )
+    assert (mla_cp_tp.group, mla_cp_tp.rank, mla_cp_tp.size, mla_cp_tp.rank_replicated) == (
+        "tp",
+        5,
+        8,
+        True,
+    )
+    assert mla_cp_tp.namespace_suffix == "pp0"
+    assert mla_cp_tp.offload_owner_eligible is True
+
+    # 5) Three-axis MLA (D=2, C=4, T=2): shard across CP and only offload from attn_tp_rank == 0.
+    mla_3d_owner = select(
+        P("attn_tp", 0, 2, "attn_cp", 3, 4, "tp", 6, 16, 2, False, False),
+        base_rank_replicated=True,
+        pp_rank=0,
+    )
+    mla_3d_peer = select(
+        P("attn_tp", 1, 2, "attn_cp", 3, 4, "tp", 7, 16, 2, False, False),
+        base_rank_replicated=True,
+        pp_rank=0,
+    )
+    assert (mla_3d_owner.group, mla_3d_owner.size, mla_3d_owner.offload_owner_eligible) == (
+        "attn_cp",
+        4,
+        True,
+    )
+    assert (mla_3d_peer.group, mla_3d_peer.size, mla_3d_peer.offload_owner_eligible) == (
+        "attn_cp",
+        4,
+        False,
+    )
+    assert mla_3d_owner.namespace_suffix == mla_3d_peer.namespace_suffix == "pp0"
+
+    # 6) DSA layer-split CP must stay isolated per cp_rank.
+    dsa_split = select(
+        P("attn_tp", 1, 2, "attn_cp", 2, 4, "tp", 5, 8, 1, True, False),
+        base_rank_replicated=True,
+        pp_rank=0,
+    )
+    assert (dsa_split.group, dsa_split.rank, dsa_split.size, dsa_split.namespace_suffix) == (
+        "attn_tp",
+        1,
+        2,
+        "cp2:pp0",
+    )
+
+
+def test_live_official_mooncake_embedded_master_control_client():
+    """Smoke test against unmodified official MooncakeDistributedStore + TransferEngine."""
+    pytest.importorskip("mooncake.engine")
+    pytest.importorskip("mooncake.store")
+
+    cfg = MooncakeConfig(
+        local_hostname="127.0.0.1",
+        metadata_server="P2PHANDSHAKE",
+        protocol="tcp",
+        global_segment_size=16 * 1024 * 1024,
+        local_buffer_size=4 * 1024 * 1024,
+        enable_embedded_master=True,
+    )
+    with MooncakeControlClient(cfg) as client:
+        assert client.transfer_engine is not None
+        assert client.transport_endpoint.startswith("127.0.0.1:")
+        assert client.segment_name.startswith("127.0.0.1:")
+
+        client.publish_peer("127.0.0.1:23456", 99, 100)
+        resolved = client.resolve_peer(client.transport_endpoint, refresh=True)
+        assert resolved == PeerEndpoint(client.transport_endpoint, "127.0.0.1:23456", 99, 100)
+
+        buf = torch.arange(4096, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+        rc = client.transfer_engine.register_memory(buf.data_ptr(), buf.numel())
+        assert rc == 0
+        try:
+            put_rcs = client.batch_put_from(
+                ["rivus:live:page0"], [buf.data_ptr()], [buf.numel()], prefer_local=True
+            )
+            assert put_rcs == [0]
+            hits = client.lookup_replicas(["rivus:live:page0", "rivus:live:missing"])
+            assert list(hits.keys()) == ["rivus:live:page0"]
+            loc = hits["rivus:live:page0"]
+            assert loc.transport_endpoint == client.transport_endpoint
+            assert loc.size_bytes == buf.numel()
+            assert loc.buffer_address != 0
+            raw = ctypes.string_at(loc.buffer_address, loc.size_bytes)
+            assert raw == bytes(buf.numpy().tobytes())
+        finally:
+            client.transfer_engine.unregister_memory(buf.data_ptr())
+
+
+def test_sglang_rivus_linker_pool_specs_and_lifecycle():
+    from types import SimpleNamespace
+
+    from examples.sglang.rivus_linker import RivusDirectLinker, build_kv_pool_specs
+
+    # 1) MHA pool (k_buffer + v_buffer -> 2 buffers, rank_replicated=False).
+    mha = SimpleNamespace(
+        k_buffer=[torch.zeros((16, 32), dtype=torch.uint8) for _ in range(3)],
+        v_buffer=[torch.zeros((16, 32), dtype=torch.uint8) for _ in range(3)],
+    )
+    mha_specs = build_kv_pool_specs(mha, page_tokens=4)
+    assert len(mha_specs) == 1
+    assert mha_specs[0].name == "kv"
+    assert len(mha_specs[0].buffers) == 2
+    assert not mha_specs[0].rank_replicated
+
+    # 2) DSA pool (kv_buffer + sparse index_k_with_scale_buffer with skip_topk_layers).
+    dsa = SimpleNamespace(
+        kv_buffer=[torch.zeros((16, 64), dtype=torch.uint8) for _ in range(4)],
+        index_k_with_scale_buffer=[torch.zeros((16, 16), dtype=torch.uint8) for _ in range(2)],
+        skip_topk_layers=[True, False, True, False],
+    )
+    dsa_specs = build_kv_pool_specs(dsa, page_tokens=4)
+    assert len(dsa_specs[0].buffers) == 2
+    assert dsa_specs[0].rank_replicated
+    assert dsa_specs[0].buffers[1].layer_mapping == {1: 0, 3: 1}
+
+    with pytest.raises(ValueError, match="does not support KV pool"):
+        build_kv_pool_specs(SimpleNamespace(), page_tokens=4)
+
+    # 3) RivusDirectLinker lifecycle (lookup -> load -> wait -> finish -> offload).
+    events: list[tuple[Any, ...]] = []
+
+    class _FakeOffloadHandle:
+        done = True
+        ok = True
+
+        def wait(self, timeout_s=None):
+            return True
+
+    class _FakeCache:
+        transport = object()
+
+        def lookup(self, rid, keys):
+            events.append(("lookup", rid, keys))
+            return len(keys["kv"])
+
+        def cancel_lookup(self, rid):
+            events.append(("cancel_lookup", rid))
+
+        def start_load(self, requests):
+            events.append(("start_load", [(r.request_id, r.hit_pages) for r in requests]))
+            return "load-handle-0"
+
+        def wait_layer(self, handle, layer):
+            events.append(("wait_layer", handle, layer))
+
+        def finish_load(self, handle):
+            events.append(("finish_load", handle))
+
+        def offload(self, pool_name, keys, page_ids, ready_event=None):
+            events.append(("offload", pool_name, list(keys), page_ids.tolist()))
+            return _FakeOffloadHandle()
+
+        def close(self):
+            events.append(("close",))
+
+    params = SimpleNamespace(
+        page_size=4,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: mha),
+    )
+    linker = RivusDirectLinker(
+        SimpleNamespace(tp_size=1, model_path="demo"),
+        params,
+        cache=_FakeCache(),
+        extra_config={},
+    )
+
+    lookup_t = SimpleNamespace(name="kv", keys=["h0", "h1"], device_indices=None)
+    assert linker.lookup("r0", [lookup_t]) == [1, 2]
+
+    load_t = SimpleNamespace(
+        name="kv",
+        keys=["h0", "h1"],
+        device_indices=torch.arange(8, dtype=torch.int64),
+    )
+    assert linker.load("r0", [load_t]) is True
+    idx = linker.start_layer_wise_loading()
+    assert idx == 0
+    linker.layer_done_counter.set_consumer(idx)
+    linker.layer_done_counter.wait_until(0)
+    linker.layer_done_counter.wait_until(2)
+    assert linker.finish_layer_wise_loading(idx) is True
+
+    offload_t = SimpleNamespace(
+        name="kv",
+        keys=["h2"],
+        device_indices=torch.tensor([8, 9, 10, 11], dtype=torch.int64),
+    )
+    assert linker.offload([offload_t]) is True
+    assert linker.num_completed_offloads() == 1
+    assert linker.pop_completed_offload() is True
+    linker.close()
+
+    assert events == [
+        ("lookup", "r0", {"kv": ["h0", "h1"]}),
+        ("start_load", [("r0", 2)]),
+        ("wait_layer", "load-handle-0", 0),
+        ("wait_layer", "load-handle-0", 2),
+        ("finish_load", "load-handle-0"),
+        ("offload", "kv", ["h2"], [2]),
+    ]

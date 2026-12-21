@@ -1,0 +1,754 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SGLang direct L3 Prefix cache linker backed by standalone ``RivusCache``.
+
+Drop this file into SGLang's storage module and register ``"rivus"`` in SGLang's
+external linker factory (see ``README.md``).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from rivus import KVBuffer, KVPoolSpec, LoadRequest, MooncakeConfig, RingConfig, RivusCache
+
+try:
+    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import UnifiedCacheLinker
+except ImportError:
+    UnifiedCacheLinker = object  # type: ignore[misc, assignment]
+
+logger = logging.getLogger(__name__)
+
+
+class RivusDirectLinker(UnifiedCacheLinker):
+    """Thin SGLang ``UnifiedCacheLinker`` delegating Prefix KV I/O to ``RivusCache``."""
+
+    def __init__(
+        self,
+        server_args: Any,
+        params: Any,
+        *,
+        components: set[Any] | None = None,
+        cache: Any = None,
+        extra_config: dict[str, Any] | None = None,
+    ) -> None:
+        self.page_size = int(params.page_size)
+        self._page_offsets = torch.arange(self.page_size)
+
+        cfg = dict(extra_config) if extra_config is not None else _load_sglang_extra_config()
+        sharding_mode = str(cfg.pop("sharding_mode", "auto"))
+
+        kvcache = params.token_to_kv_pool_allocator.get_kvcache()
+        pool_group = _try_resolve_hybrid_pool_group(
+            kvcache=kvcache,
+            params=params,
+            components=components or set(),
+            page_size=self.page_size,
+        )
+        raw_specs = (
+            None
+            if pool_group is not None
+            else build_kv_pool_specs(
+                kvcache, page_tokens=self.page_size, sharding_mode=sharding_mode
+            )
+        )
+        base_rank_replicated = (
+            bool(pool_group.rank_replicated)
+            if pool_group is not None
+            else all(spec.rank_replicated for spec in (raw_specs or ()))
+        )
+
+        pp_rank = int(getattr(params, "pp_rank", 0) or 0)
+        parallel_topo = _resolve_parallel_topology(params, server_args)
+        shard_topo = _select_shard_topology(
+            parallel_topo,
+            base_rank_replicated=base_rank_replicated,
+            pp_rank=pp_rank,
+        )
+
+        self._bindings = _build_pool_bindings(
+            pool_group=pool_group,
+            raw_specs=raw_specs,
+            shard_topo=shard_topo,
+            sharding_mode=sharding_mode,
+        )
+
+        if cache is not None:
+            self._cache = cache
+            self._owns_cache = False
+        else:
+            nic = str(cfg.pop("nic", cfg.get("device_name", "")))
+            if not nic:
+                raise ValueError(
+                    "Rivus linker requires 'nic' (or 'device_name') in "
+                    "--hicache-storage-backend-extra-config."
+                )
+            model_path = _resolve_model_path(server_args)
+            namespace = str(cfg.pop("namespace", f"{model_path}:{shard_topo.namespace_suffix}"))
+            ring_cfg = _extract_ring_config(cfg)
+            rpc_host = str(cfg.pop("rpc_host", "0.0.0.0"))
+            rpc_port = int(cfg.pop("rpc_port", 0))
+            hardware_profile_path = cfg.pop("hardware_profile_path", None)
+            packer_max_pages = int(cfg.pop("packer_max_pages", 64))
+            max_queued_offloads = int(cfg.pop("max_queued_offloads", 64))
+            mooncake_cfg = MooncakeConfig.from_dict(cfg)
+            self._cache = RivusCache(
+                [b.spec for b in self._bindings],
+                mooncake_cfg,
+                nic=nic,
+                namespace=namespace,
+                tp_group=shard_topo.group if shard_topo.size > 1 else None,
+                ring_config=ring_cfg,
+                hardware_profile_path=hardware_profile_path,
+                rpc_host=rpc_host,
+                rpc_port=rpc_port,
+                packer_max_pages=packer_max_pages,
+                max_queued_offloads=max_queued_offloads,
+            )
+            self._owns_cache = True
+
+        self.layer_done_counter = _RivusLayerCounter(self._cache)
+        self._pending_loads: dict[str, LoadRequest] = {}
+        self._pending_offloads: deque[tuple[Any, ...] | None] = deque()
+        self._closed = False
+
+    @property
+    def cache(self) -> Any:
+        return self._cache
+
+    @property
+    def transport(self) -> Any:
+        """Underlying ``RivusTransport`` (reusable by PD adapters on the same NIC rail)."""
+        return self._cache.transport
+
+    def lookup(self, rid: str, transfers: Sequence[Any]) -> list[int]:
+        by_pool = {_pool_key(t.name): t for t in transfers}
+        keys_by_pool: dict[str, list[str]] = {}
+        for binding in self._bindings:
+            src = by_pool.get(binding.source_pool)
+            if src is None or not src.keys:
+                return []
+            keys_by_pool[binding.spec.name] = list(src.keys)
+
+        hit_pages = self._cache.lookup(rid, keys_by_pool)
+        return list(range(1, hit_pages + 1))
+
+    def cancel_lookup(self, rid: str) -> None:
+        self._cache.cancel_lookup(rid)
+
+    def load(self, rid: str, transfers: Sequence[Any]) -> bool:
+        if rid in self._pending_loads:
+            raise RuntimeError(f"Rivus load for rid={rid} is already queued.")
+        by_pool = {_pool_key(t.name): t for t in transfers}
+        dst_by_pool: dict[str, torch.Tensor] = {}
+        hit_pages: int | None = None
+        for binding in self._bindings:
+            src = by_pool.get(binding.source_pool)
+            if src is None or not src.keys or src.device_indices is None:
+                return False
+            pages = len(src.keys)
+            if hit_pages is None:
+                hit_pages = pages
+            elif pages != hit_pages:
+                return False
+            indices = src.device_indices
+            if binding.index_mapper is not None:
+                indices = binding.index_mapper(indices)
+            dst_by_pool[binding.spec.name] = indices.to(
+                device=binding.spec.device, dtype=torch.int64
+            )
+        if not hit_pages:
+            return False
+        self._pending_loads[rid] = LoadRequest(
+            request_id=rid,
+            hit_pages=hit_pages,
+            dst_token_indices=dst_by_pool,
+        )
+        return True
+
+    def cancel_queued_load(self, rid: str) -> bool:
+        removed = self._pending_loads.pop(rid, None) is not None
+        if removed:
+            self._cache.cancel_lookup(rid)
+        return removed
+
+    def start_layer_wise_loading(self) -> int:
+        if not self._pending_loads:
+            return -1
+        requests = list(self._pending_loads.values())
+        self._pending_loads.clear()
+        try:
+            handle = self._cache.start_load(requests)
+        except BaseException:
+            logger.exception("Rivus start_load failed for %d request(s)", len(requests))
+            return self.layer_done_counter.register(None, failed=True)
+        return self.layer_done_counter.register(handle)
+
+    def finish_layer_wise_loading(self, counter_index: int) -> bool:
+        return self.layer_done_counter.finish(counter_index)
+
+    def offload(self, transfers: Sequence[Any]) -> bool:
+        by_pool = {_pool_key(t.name): t for t in transfers}
+        tasks: list[tuple[str, list[str], torch.Tensor]] = []
+        for binding in self._bindings:
+            src = by_pool.get(binding.source_pool)
+            if src is None or not src.keys or src.device_indices is None:
+                continue
+            if not binding.offload_owner:
+                continue
+            indices = src.device_indices
+            if binding.index_mapper is not None:
+                indices = binding.index_mapper(indices)
+            page_ids = self._extract_page_ids(indices, binding.spec.device)
+            tasks.append((binding.spec.name, list(src.keys), page_ids))
+
+        if not tasks:
+            has_any = any(
+                by_pool.get(b.source_pool) is not None and bool(by_pool[b.source_pool].keys)
+                for b in self._bindings
+            )
+            if not has_any:
+                return False
+            self._pending_offloads.append(None)
+            return True
+
+        ready_event = _record_ready_event(self._bindings[0].spec.device)
+        handles = tuple(
+            self._cache.offload(pool_name, keys, page_ids, ready_event=ready_event)
+            for pool_name, keys, page_ids in tasks
+        )
+        self._pending_offloads.append(handles)
+        return True
+
+    def num_completed_offloads(self) -> int:
+        count = 0
+        for item in self._pending_offloads:
+            if item is None or all(h.done for h in item):
+                count += 1
+            else:
+                break
+        return count
+
+    def pop_completed_offload(self) -> bool:
+        item = self._pending_offloads.popleft()
+        if item is None:
+            return True
+        return all(h.ok for h in item)
+
+    def reset(self) -> None:
+        first_error: Exception | None = None
+
+        def _capture(fn: Callable[[], Any]) -> None:
+            nonlocal first_error
+            try:
+                fn()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+
+        pending_rids = list(self._pending_loads)
+        self._pending_loads.clear()
+        for rid in pending_rids:
+            _capture(lambda r=rid: self._cache.cancel_lookup(r))
+
+        _capture(self.layer_done_counter.reset)
+
+        pending_offloads = list(self._pending_offloads)
+        self._pending_offloads.clear()
+        for item in pending_offloads:
+            if item is not None:
+                for handle in item:
+                    _capture(handle.wait)
+
+        if first_error is not None:
+            raise first_error
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        first_error: Exception | None = None
+        try:
+            self.reset()
+        except Exception as exc:
+            first_error = exc
+        if self._owns_cache:
+            try:
+                self._cache.close()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def _extract_page_ids(self, indices: torch.Tensor, device: torch.device) -> torch.Tensor:
+        slots = indices.detach().to(device="cpu", dtype=torch.int64).flatten()
+        if slots.numel() % self.page_size != 0:
+            raise ValueError(
+                f"Expected token indices multiple of page_size={self.page_size}, "
+                f"got {slots.numel()}."
+            )
+        pages = slots.reshape(-1, self.page_size)
+        starts = pages[:, 0]
+        if torch.any(starts.remainder(self.page_size)) or not torch.equal(
+            pages, starts[:, None] + self._page_offsets
+        ):
+            raise ValueError("Rivus offload requires page-aligned contiguous token slots.")
+        return starts.div(self.page_size, rounding_mode="floor").to(device=device)
+
+
+def build_kv_pool_specs(
+    kvcache: Any,
+    *,
+    page_tokens: int,
+    sharding_mode: str = "auto",
+) -> list[KVPoolSpec]:
+    """Convert a standard SGLang KV pool (MHA, MLA, or DSA) into ``KVPoolSpec``s."""
+    if hasattr(kvcache, "k_buffer") and hasattr(kvcache, "v_buffer"):
+        k_tensors = list(kvcache.k_buffer)
+        v_tensors = list(kvcache.v_buffer)
+        num_layers = len(k_tensors)
+        mapping = {layer: layer for layer in range(num_layers)}
+        return [
+            KVPoolSpec(
+                name="kv",
+                buffers=[
+                    KVBuffer(k_tensors, mapping, rows_per_page=page_tokens),
+                    KVBuffer(v_tensors, mapping, rows_per_page=page_tokens),
+                ],
+                page_tokens=page_tokens,
+                num_layers=num_layers,
+                rank_replicated=False,
+                sharding_mode=sharding_mode,  # type: ignore[arg-type]
+            )
+        ]
+
+    if hasattr(kvcache, "kv_buffer"):
+        kv_tensors = list(kvcache.kv_buffer)
+        num_layers = len(kv_tensors)
+        mapping = {layer: layer for layer in range(num_layers)}
+        buffers = [KVBuffer(kv_tensors, mapping, rows_per_page=page_tokens)]
+        index_buf = getattr(kvcache, "index_k_with_scale_buffer", None)
+        if index_buf:
+            idx_tensors = list(index_buf)
+            skip_flags = getattr(kvcache, "skip_topk_layers", None)
+            if skip_flags is not None:
+                active = [layer for layer, skip in enumerate(skip_flags) if not skip]
+                idx_mapping = {layer: phys for phys, layer in enumerate(active)}
+            else:
+                idx_mapping = {layer: layer for layer in range(len(idx_tensors))}
+            rows_per_page = (
+                1
+                if idx_tensors[0].shape[0] * page_tokens == kv_tensors[0].shape[0]
+                else page_tokens
+            )
+            buffers.append(KVBuffer(idx_tensors, idx_mapping, rows_per_page=rows_per_page))
+        return [
+            KVPoolSpec(
+                name="kv",
+                buffers=buffers,
+                page_tokens=page_tokens,
+                num_layers=num_layers,
+                rank_replicated=True,
+                sharding_mode=sharding_mode,  # type: ignore[arg-type]
+            )
+        ]
+
+    raise ValueError(f"RivusDirectLinker does not support KV pool {type(kvcache).__name__!r}")
+
+
+@dataclass(frozen=True)
+class _ParallelTopology:
+    attn_tp_group: Any
+    attn_tp_rank: int
+    attn_tp_size: int
+    attn_cp_group: Any
+    attn_cp_rank: int
+    attn_cp_size: int
+    tp_group: Any
+    tp_rank: int
+    tp_size: int
+    attn_dp_size: int
+    dsa_layer_split: bool
+    cp_tp_group_sharing: bool
+
+
+@dataclass(frozen=True)
+class _ShardTopology:
+    group: Any
+    rank: int
+    size: int
+    rank_replicated: bool
+    namespace_suffix: str
+    offload_owner_eligible: bool = True
+
+
+@dataclass(frozen=True)
+class _PoolBinding:
+    spec: KVPoolSpec
+    source_pool: str
+    offload_owner: bool
+    index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None
+
+
+class _RivusLayerCounter:
+    """Layer transfer counter bridging SGLang KV pools' wait hook to ``RivusCache``."""
+
+    def __init__(self, cache: Any) -> None:
+        self._cache = cache
+        self._next_index = 0
+        self.consumer_index = -1
+        self._handles: dict[int, Any] = {}
+        self._failed: set[int] = set()
+
+    def register(self, handle: Any | None, *, failed: bool = False) -> int:
+        idx = self._next_index
+        self._next_index += 1
+        if handle is not None:
+            self._handles[idx] = handle
+        if failed:
+            self._failed.add(idx)
+        return idx
+
+    def set_consumer(self, index: int) -> None:
+        self.consumer_index = index
+
+    def wait_until(self, threshold: int) -> None:
+        idx = self.consumer_index
+        if idx < 0 or idx in self._failed:
+            return
+        handle = self._handles.get(idx)
+        if handle is None:
+            return
+        # Never raise into forward; record failure so finish_loads aborts across TP ranks.
+        try:
+            self._cache.wait_layer(handle, threshold)
+        except BaseException:
+            self._failed.add(idx)
+            logger.exception("Rivus layer-wise wait failed at layer %d", threshold)
+
+    def finish(self, index: int) -> bool:
+        handle = self._handles.pop(index, None)
+        failed = index in self._failed
+        self._failed.discard(index)
+        if handle is None:
+            return not failed
+        try:
+            self._cache.finish_load(handle)
+        except BaseException:
+            logger.exception("Rivus finish_load failed for batch %d", index)
+            return False
+        return not failed
+
+    def reset(self) -> None:
+        handles = list(self._handles.values())
+        self._handles.clear()
+        self._failed.clear()
+        self.consumer_index = -1
+        for handle in handles:
+            try:
+                self._cache.cancel_load(handle)
+            except BaseException:
+                logger.exception("Rivus cancel_load failed during reset")
+            try:
+                self._cache.finish_load(handle)
+            except BaseException:
+                logger.exception("Rivus finish_load failed during reset")
+
+
+def _pool_key(name: Any) -> str:
+    return str(name.value) if hasattr(name, "value") else str(name)
+
+
+def _record_ready_event(device: torch.device) -> torch.cuda.Event | None:
+    if device.type != "cuda":
+        return None
+    event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream(device))
+    return event
+
+
+def _extract_ring_config(cfg: dict[str, Any]) -> RingConfig | None:
+    keys = ("ring_bytes", "ring_slots", "max_pages")
+    kwargs = {k: int(cfg.pop(k)) for k in keys if k in cfg}
+    return RingConfig(**kwargs) if kwargs else None
+
+
+def _group_rank_and_size(group: Any, fallback_rank: int, fallback_size: int) -> tuple[int, int]:
+    if (
+        group is not None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        return (
+            int(torch.distributed.get_rank(group=group)),
+            int(torch.distributed.get_world_size(group=group)),
+        )
+    return fallback_rank, fallback_size
+
+
+def _coordinator_device_group(coord: Any) -> Any:
+    if coord is None:
+        return None
+    return getattr(coord, "device_group", None)
+
+
+def _resolve_parallel_topology(params: Any, server_args: Any) -> _ParallelTopology:
+    """Resolve SGLang attention TP/CP/DP topology and NCCL device groups."""
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        p = get_parallel()
+        return _ParallelTopology(
+            attn_tp_group=_coordinator_device_group(getattr(p, "attn_tp_group", None)),
+            attn_tp_rank=int(getattr(p, "attn_tp_rank", 0) or 0),
+            attn_tp_size=int(getattr(p, "attn_tp_size", 1) or 1),
+            attn_cp_group=_coordinator_device_group(getattr(p, "attn_cp_group", None)),
+            attn_cp_rank=int(getattr(p, "attn_cp_rank", 0) or 0),
+            attn_cp_size=int(getattr(p, "attn_cp_size", 1) or 1),
+            tp_group=_coordinator_device_group(getattr(p, "tp_group", None)),
+            tp_rank=int(getattr(p, "tp_rank", 0) or 0),
+            tp_size=int(getattr(p, "tp_size", 1) or 1),
+            attn_dp_size=int(getattr(p, "attn_dp_size", 1) or 1),
+            dsa_layer_split=bool(getattr(p, "enable_dsa_cache_layer_split", False)),
+            cp_tp_group_sharing=bool(getattr(p, "enable_cp_tp_group_sharing", False)),
+        )
+    except Exception:
+        pass
+
+    attn_tp_group = getattr(params, "attn_tp_cache_group", None) or getattr(
+        params, "tp_cache_group", None
+    )
+    attn_cp_group = getattr(params, "attn_cp_cache_group", None)
+    tp_group = getattr(params, "tp_cache_group", None) or attn_tp_group
+    attn_cp_rank, attn_cp_size = _group_rank_and_size(
+        attn_cp_group,
+        int(getattr(params, "attn_cp_rank", 0) or 0),
+        int(getattr(params, "attn_cp_size", 1) or 1),
+    )
+    fallback_tp = int(getattr(server_args, "tp_size", 1) or 1)
+    attn_dp_size = int(getattr(server_args, "attn_dp_size", 1) or 1)
+    fallback_attn_tp = max(1, fallback_tp // max(1, attn_dp_size * attn_cp_size))
+    attn_tp_rank, attn_tp_size = _group_rank_and_size(attn_tp_group, 0, fallback_attn_tp)
+    tp_rank, tp_size = _group_rank_and_size(tp_group, 0, fallback_tp)
+    return _ParallelTopology(
+        attn_tp_group=attn_tp_group,
+        attn_tp_rank=attn_tp_rank,
+        attn_tp_size=attn_tp_size,
+        attn_cp_group=attn_cp_group,
+        attn_cp_rank=attn_cp_rank,
+        attn_cp_size=attn_cp_size,
+        tp_group=tp_group,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        attn_dp_size=attn_dp_size,
+        dsa_layer_split=bool(getattr(server_args, "enable_dsa_cache_layer_split", False)),
+        cp_tp_group_sharing=bool(getattr(server_args, "enable_cp_tp_group_sharing", False)),
+    )
+
+
+def _select_shard_topology(
+    topo: _ParallelTopology,
+    *,
+    base_rank_replicated: bool,
+    pp_rank: int,
+) -> _ShardTopology:
+    """Choose the KV replica/shard group so plain Prefill CP reuses TP-style sharding."""
+    if topo.attn_cp_size > 1 and (topo.dsa_layer_split or topo.cp_tp_group_sharing):
+        return _ShardTopology(
+            group=topo.attn_tp_group,
+            rank=topo.attn_tp_rank,
+            size=topo.attn_tp_size,
+            rank_replicated=base_rank_replicated,
+            namespace_suffix=f"cp{topo.attn_cp_rank}:pp{pp_rank}",
+        )
+
+    if topo.attn_cp_size > 1:
+        if not base_rank_replicated:
+            # GQA under plain Prefill CP replicates each attn-TP head partition across CP ranks.
+            suffix = (
+                f"tp{topo.attn_tp_rank}of{topo.attn_tp_size}:pp{pp_rank}"
+                if topo.attn_tp_size > 1
+                else f"pp{pp_rank}"
+            )
+            return _ShardTopology(
+                group=topo.attn_cp_group,
+                rank=topo.attn_cp_rank,
+                size=topo.attn_cp_size,
+                rank_replicated=True,
+                namespace_suffix=suffix,
+            )
+        if topo.attn_tp_size == 1:
+            return _ShardTopology(
+                group=topo.attn_cp_group,
+                rank=topo.attn_cp_rank,
+                size=topo.attn_cp_size,
+                rank_replicated=True,
+                namespace_suffix=f"pp{pp_rank}",
+            )
+        if topo.attn_dp_size == 1 and topo.tp_size == topo.attn_cp_size * topo.attn_tp_size:
+            return _ShardTopology(
+                group=topo.tp_group,
+                rank=topo.tp_rank,
+                size=topo.tp_size,
+                rank_replicated=True,
+                namespace_suffix=f"pp{pp_rank}",
+            )
+        # Three-axis DP > 1, CP > 1, attn_tp > 1: shard across CP and offload only from attn_tp 0.
+        return _ShardTopology(
+            group=topo.attn_cp_group,
+            rank=topo.attn_cp_rank,
+            size=topo.attn_cp_size,
+            rank_replicated=True,
+            namespace_suffix=f"pp{pp_rank}",
+            offload_owner_eligible=(topo.attn_tp_rank == 0),
+        )
+
+    return _ShardTopology(
+        group=topo.attn_tp_group,
+        rank=topo.attn_tp_rank,
+        size=topo.attn_tp_size,
+        rank_replicated=base_rank_replicated,
+        namespace_suffix=f"pp{pp_rank}",
+    )
+
+
+def _resolve_model_path(server_args: Any) -> str:
+    try:
+        from sglang.srt.runtime_context import get_model
+
+        return str(get_model().model_path)
+    except Exception:
+        return str(getattr(server_args, "model_path", ""))
+
+
+def _load_sglang_extra_config() -> dict[str, Any]:
+    try:
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.runtime_context import get_memory
+
+        extra, *_ = HybridCacheController.parse_storage_backend_extra_config(
+            get_memory().hicache_storage_backend_extra_config
+        )
+        return dict(extra or {})
+    except Exception:
+        return {}
+
+
+def _try_resolve_hybrid_pool_group(
+    *,
+    kvcache: Any,
+    params: Any,
+    components: set[Any],
+    page_size: int,
+) -> Any | None:
+    if not components:
+        return None
+    try:
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            resolve_hybrid_device_pool_group,
+        )
+
+        return resolve_hybrid_device_pool_group(
+            kvcache=kvcache,
+            page_size=page_size,
+            params=params,
+            components=components,
+        )
+    except (ImportError, ValueError, AttributeError):
+        return None
+
+
+def _build_pool_bindings(
+    *,
+    pool_group: Any | None,
+    raw_specs: list[KVPoolSpec] | None,
+    shard_topo: _ShardTopology,
+    sharding_mode: str,
+) -> list[_PoolBinding]:
+    if pool_group is not None:
+        return _bindings_from_pool_group(
+            pool_group, shard_topo=shard_topo, sharding_mode=sharding_mode
+        )
+
+    bindings: list[_PoolBinding] = []
+    for base_spec in raw_specs or ():
+        spec = (
+            base_spec
+            if base_spec.rank_replicated == shard_topo.rank_replicated
+            else KVPoolSpec(
+                name=base_spec.name,
+                buffers=base_spec.buffers,
+                page_tokens=base_spec.page_tokens,
+                num_layers=base_spec.num_layers,
+                rank_replicated=shard_topo.rank_replicated,
+                sharding_mode=base_spec.sharding_mode,
+            )
+        )
+        is_sharded, _ = spec.resolve_sharding(shard_topo.size)
+        offload_owner = shard_topo.offload_owner_eligible and (
+            is_sharded or (not spec.rank_replicated) or shard_topo.rank == 0
+        )
+        bindings.append(
+            _PoolBinding(spec=spec, source_pool=spec.name, offload_owner=offload_owner)
+        )
+    return bindings
+
+
+def _bindings_from_pool_group(
+    pool_group: Any,
+    *,
+    shard_topo: _ShardTopology,
+    sharding_mode: str,
+) -> list[_PoolBinding]:
+    bindings: list[_PoolBinding] = []
+    for entry in pool_group.entries:
+        spec = KVPoolSpec(
+            name=_pool_key(entry.name),
+            buffers=_buffers_from_device_entry(entry),
+            page_tokens=entry.page_size,
+            num_layers=pool_group.num_layers,
+            rank_replicated=shard_topo.rank_replicated,
+            sharding_mode=sharding_mode,  # type: ignore[arg-type]
+        )
+        is_sharded, _ = spec.resolve_sharding(shard_topo.size)
+        offload_owner = shard_topo.offload_owner_eligible and (
+            is_sharded or (not spec.rank_replicated) or shard_topo.rank == 0
+        )
+        bindings.append(
+            _PoolBinding(
+                spec=spec,
+                source_pool=_pool_key(entry.indices_from_pool),
+                offload_owner=offload_owner,
+                index_mapper=entry._index_mapper,
+            )
+        )
+    return bindings
+
+
+def _buffers_from_device_entry(entry: Any) -> list[KVBuffer]:
+    rows_per_page = entry._row_span
+    buffers: list[KVBuffer] = []
+    for component in entry.components:
+        max_slots = max(
+            (len(v) if isinstance(v, Sequence) else 1 for v in entry.layer_mapping.values()),
+            default=1,
+        )
+        for slot in range(max_slots):
+            mapping: dict[int, int] = {}
+            for layer, mapped in entry.layer_mapping.items():
+                if isinstance(mapped, Sequence):
+                    if slot < len(mapped):
+                        mapping[layer] = int(mapped[slot])
+                elif slot == 0:
+                    mapping[layer] = int(mapped)
+            if mapping:
+                buffers.append(KVBuffer(list(component), mapping, rows_per_page))
+    return buffers
