@@ -1,6 +1,6 @@
-# Rivus
+# Rivus: Fastest KV Cache Transport for LLM Serving
 
-Rivus is a high-performance KV cache data-plane library for LLM serving that makes cluster-wide CPU memory (both local and remote DRAM) fast enough to act like GPU memory during inference.
+Rivus is a high-performance KV cache data-plane library that makes cluster-wide CPU memory (local and remote DRAM) fast enough to act like GPU memory during inference.
 It provides a unified, high-throughput transfer layer for core LLM serving workflows: KV loading, offloading, and disaggregated Prefill/Decode (PD) transfer.
 
 ## Key Features
