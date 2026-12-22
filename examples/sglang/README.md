@@ -37,6 +37,35 @@ Drop-in external Prefix cache linker for SGLang's `UnifiedCacheLinker` interface
      --hicache-storage-backend-extra-config '{"master_server_address":"<MASTER_IP>:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"<LOCAL_IP>","device_name":"mlx5_0","protocol":"rdma"}'
    ```
 
+## Online Compute-Aware Rate Control (`rate_policy: "compute"`)
+
+By default, `RivusDirectLinker` uses `UnlimitedRatePolicy` (`rate_policy: "unlimited"`). To throttle foreground Prefix loads to match the model's per-layer compute time (leaving headroom for concurrent loads, PD transfers, and background offloads), enable `"rate_policy": "compute"` in `--hicache-storage-backend-extra-config`:
+
+```json
+{
+  "master_server_address": "<MASTER_IP>:50051",
+  "local_hostname": "<LOCAL_IP>",
+  "device_name": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9",
+  "rate_policy": "compute",
+  "wait_budget_ms": 10.0,
+  "rate_margin": 1.3,
+  "converge_samples": 16,
+  "converge_rel_err": 0.05
+}
+```
+
+Additional supported keys: `outlier_rel_err`, `decay`, `max_samples`, and `drift_probe_interval`.
+
+### Optional `scheduler.py` Hooks
+
+`ComputeRatePolicy` learns a 4-feature least-squares layer-time model online from real forward passes and computes each batch's per-source target rates after layer 0 completes. Wire the four lightweight hooks on `RivusDirectLinker` in SGLang's scheduler/model runner:
+
+1. **Attach per-layer CUDA Event hooks** once after model load (`attach_model_layers(layers)`): measures pure per-layer GPU time, forwards `on_first_layer_begin`/`on_first_layer_end` on layer 0, and automatically subtracts any `wait_layer` stall so network waits never bias the compute model.
+2. **Pass upcoming batch shape** right before `start_layer_wise_loading()` (`set_next_batch_meta(prefix_tokens, extend_tokens)`): attaches `ForwardBatchMeta` to the load handle so `on_first_layer_end()` can compute the per-source rate budget after layer 0 finishes.
+3. **Bracket each forward pass** (`begin_forward(prefix_tokens, extend_tokens)` before `run_batch()`, `end_forward()` in `finally`): feeds online samples to `ComputeRatePolicy.observe(...)` until convergence, then auto-skips timing overhead for in-domain shapes (and automatically re-samples out-of-domain shapes).
+
+All four methods are no-ops when `rate_policy` is `"unlimited"`. See [`rivus_linker.py`](rivus_linker.py) for exact signatures.
+
 ## Shared-Rail PD Notes
 
 When combining Prefix caching with disaggregated Prefill/Decode serving, pass `linker.transport` into your PD transfer backend so Prefix loads, background offloads, and PD transfers share one `TransferEngine` and NIC `RateController`:
