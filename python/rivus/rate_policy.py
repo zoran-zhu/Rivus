@@ -201,7 +201,7 @@ class ComputeRatePolicy:
 
         groups = _normalize_layer_groups(num_layers, layer_groups)
         encoded = [_encode_sample(s, groups) for s in samples]
-        model, _ = _solve_model(encoded, groups, num_layers, decay=1.0)
+        model, _, _ = _solve_model(encoded, groups, num_layers, decay=1.0, outlier_rel_err=None)
         if model is None:
             raise ValueError("samples do not identify all four feature coefficients")
 
@@ -294,15 +294,19 @@ class ComputeRatePolicy:
                 self._drift_candidate = None
 
             self._samples.append(entry)
-            new_model, mean_rel_err = _solve_model(
-                self._samples, groups, num_layers, decay=self._decay
+            new_model, mean_rel_err, inlier_count = _solve_model(
+                self._samples,
+                groups,
+                num_layers,
+                decay=self._decay,
+                outlier_rel_err=self._outlier_rel_err,
             )
             if new_model is None:
                 return False
 
             self._model = new_model
             self._converged = (
-                len(self._samples) >= self._converge_samples
+                inlier_count >= self._converge_samples
                 and mean_rel_err <= self._converge_rel_err
             )
             return True
@@ -475,6 +479,7 @@ class _WindowSample:
 class _FittedModel:
     coefficients: np.ndarray
     layer_groups: tuple[tuple[int, ...], ...]
+    group_weights: np.ndarray
     num_layers: int
     max_prefix: int
     max_extend: int
@@ -515,12 +520,37 @@ def _entry_in_domain(entry: _WindowSample, model: _FittedModel) -> bool:
     )
 
 
+def _group_weights(groups: tuple[tuple[int, ...], ...], num_layers: int) -> np.ndarray:
+    return np.asarray([len(g) / num_layers for g in groups], dtype=np.float64)
+
+
 def _entry_relative_error(entry: _WindowSample, model: _FittedModel) -> float:
     pred = np.asarray(entry.features, dtype=np.float64) @ model.coefficients
     target = np.asarray(entry.targets, dtype=np.float64)
     if not np.all(np.isfinite(pred)) or np.any(pred <= 0):
         return float("inf")
-    return float(np.mean(np.abs(pred - target) / np.maximum(np.minimum(pred, target), 1e-9)))
+    return float(
+        (np.abs(pred - target) / np.maximum(np.minimum(pred, target), 1e-9)) @ model.group_weights
+    )
+
+
+def _nnls4(features: np.ndarray, target: np.ndarray) -> np.ndarray | None:
+    """Exact non-negative least squares for 4 physical compute features on one target vector."""
+    best_c: np.ndarray | None = None
+    best_res = float("inf")
+    for mask in range(1, 16):
+        cols = [j for j in range(4) if (mask >> j) & 1]
+        c_sub = np.linalg.lstsq(features[:, cols], target, rcond=None)[0]
+        if not np.all(np.isfinite(c_sub)) or np.any(c_sub < 0):
+            continue
+        r = features[:, cols] @ c_sub - target
+        res = float(r @ r)
+        if res < best_res:
+            best_res = res
+            cand = np.zeros(4, dtype=np.float64)
+            cand[cols] = c_sub
+            best_c = cand
+    return best_c
 
 
 def _solve_model(
@@ -529,35 +559,85 @@ def _solve_model(
     num_layers: int,
     *,
     decay: float,
-) -> tuple[_FittedModel | None, float]:
+    outlier_rel_err: float | None = None,
+) -> tuple[_FittedModel | None, float, int]:
     n = len(samples)
     if n < 4:
-        return None, float("inf")
+        return None, float("inf"), 0
     features = np.asarray([s.features for s in samples], dtype=np.float64)
     if int(np.linalg.matrix_rank(features)) != 4:
-        return None, float("inf")
+        return None, float("inf"), 0
     targets = np.asarray([s.targets for s in samples], dtype=np.float64)
-    if decay < 1.0:
-        weights = np.power(decay, np.arange(n - 1, -1, -1, dtype=np.float64))
+    base_w = (
+        np.power(decay, np.arange(n - 1, -1, -1, dtype=np.float64))
+        if decay < 1.0
+        else np.ones(n, dtype=np.float64)
+    )
+
+    group_weights = _group_weights(groups, num_layers)
+    weights = base_w
+    coeffs: np.ndarray | None = None
+    iters = 6 if (outlier_rel_err is not None and n >= 5) else 1
+    # Relative-error scaling (1 / y) prevents a huge cold-start JIT spike from
+    # hijacking iteration 0 of IRLS while directly optimizing relative accuracy.
+    inv_scale = (
+        1.0 / np.maximum(targets, 1e-6) if outlier_rel_err is not None else np.ones_like(targets)
+    )
+    for _ in range(iters):
         sqrt_w = np.sqrt(weights)[:, None]
-        coeffs = np.linalg.lstsq(features * sqrt_w, targets * sqrt_w, rcond=None)[0]
-    else:
-        coeffs = np.linalg.lstsq(features, targets, rcond=None)[0]
-    if not np.all(np.isfinite(coeffs)):
-        return None, float("inf")
+        scaled_t = targets * inv_scale * sqrt_w
+        coeffs = np.zeros((4, targets.shape[1]), dtype=np.float64)
+        for g in range(targets.shape[1]):
+            col_scale = inv_scale[:, g : g + 1] * sqrt_w
+            cg = _nnls4(features * col_scale, scaled_t[:, g])
+            if cg is None or not np.all(np.isfinite(cg)):
+                return None, float("inf"), 0
+            coeffs[:, g] = cg
+        if iters == 1:
+            break
+        preds = features @ coeffs
+        denom = np.maximum(np.minimum(np.maximum(preds, 1e-9), targets), 1e-9)
+        rel = (np.abs(preds - targets) / denom) @ group_weights
+        assert outlier_rel_err is not None
+        huber_k = min(0.25, outlier_rel_err * 0.5)
+        rob_w = np.where(
+            rel <= huber_k,
+            1.0,
+            np.where(rel <= outlier_rel_err, huber_k / rel, 1e-4 / np.maximum(rel * rel, 1e-9)),
+        )
+        weights = base_w * rob_w
+
+    assert coeffs is not None
     preds = features @ coeffs
     if not np.all(np.isfinite(preds)) or np.any(preds <= 0):
-        return None, float("inf")
-    mean_rel_err = float(np.mean(np.abs(preds - targets) / np.maximum(targets, 1e-9)))
+        return None, float("inf"), 0
+
+    rel_per_sample = (np.abs(preds - targets) / np.maximum(targets, 1e-9)) @ group_weights
+    if outlier_rel_err is not None and n >= 5:
+        inlier_mask = rel_per_sample <= outlier_rel_err
+        if int(inlier_mask.sum()) >= 4:
+            inlier_samples = [s for s, ok in zip(samples, inlier_mask) if ok]
+            mean_rel_err = float(np.mean(rel_per_sample[inlier_mask]))
+            inlier_count = int(inlier_mask.sum())
+        else:
+            inlier_samples = list(samples)
+            mean_rel_err = float(np.mean(rel_per_sample))
+            inlier_count = n
+    else:
+        inlier_samples = list(samples)
+        mean_rel_err = float(np.mean(rel_per_sample))
+        inlier_count = n
+
     model = _FittedModel(
         coefficients=coeffs,
         layer_groups=groups,
+        group_weights=group_weights,
         num_layers=num_layers,
-        max_prefix=max(s.max_prefix for s in samples),
-        max_extend=max(s.total_extend for s in samples),
-        max_batch=max(s.batch_size for s in samples),
+        max_prefix=max(s.max_prefix for s in inlier_samples),
+        max_extend=max(s.total_extend for s in inlier_samples),
+        max_batch=max(s.batch_size for s in inlier_samples),
     )
-    return model, mean_rel_err
+    return model, mean_rel_err, inlier_count
 
 
 def _batch_features(

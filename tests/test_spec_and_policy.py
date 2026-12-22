@@ -423,3 +423,34 @@ def test_compute_rate_policy_online_observe_convergence_expansion_and_drift():
         ComputeRatePolicy(decay=0.0)
     with pytest.raises(ValueError, match="drift_probe_interval"):
         ComputeRatePolicy(drift_probe_interval=-1)
+
+
+def test_compute_rate_policy_cold_start_warmup_outlier_recovery():
+    from rivus.rate_policy import ComputeRatePolicy, ComputeTimingSample
+
+    w0 = (3.0, 0.02, 4.0, 0.07)
+
+    def _synth(p: int, e: int, scale: float = 1.0) -> ComputeTimingSample:
+        q = e / 1000.0
+        cross = (p * e) / 1e9
+        t = scale * (w0[0] + w0[1] * q + w0[2] * cross + w0[3] * q * q)
+        return ComputeTimingSample((p,), (e,), (t, t, t, t))
+
+    policy = ComputeRatePolicy(converge_samples=6, converge_rel_err=0.05, outlier_rel_err=0.5)
+    # Cold-start JIT warmup spike (70x slower) arrives before any model is fitted.
+    policy.observe(_synth(0, 4, scale=70.0))
+    for p, e in [
+        (0, 512),
+        (0, 4096),
+        (4096, 512),
+        (16384, 4096),
+        (32768, 512),
+        (32768, 4096),
+    ]:
+        policy.observe(_synth(p, e))
+    assert policy.fitted
+    assert policy.converged
+    pred = policy.predict_layer_ms(ForwardBatchMeta((16384,), (2048,)))
+    assert pred is not None
+    expected = _synth(16384, 2048).layer_ms
+    assert all(abs(a - b) / b < 0.02 for a, b in zip(pred, expected))
