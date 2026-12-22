@@ -24,6 +24,9 @@ CPP_FORBIDDEN_RE = re.compile(r'#\s*include\s*[<"](?:sgl_kernel|tvm/ffi)/')
 CPP_CORE_CUDA_TORCH_RE = re.compile(
     r'#\s*include\s*[<"](?:torch/|ATen/|c10/|cuda(?:_runtime(?:_api)?|_fp16|_bf16)?\.h)'
 )
+CPP_CORE_BACKEND_OR_BINDING_RE = re.compile(
+    r'#\s*include\s*[<"](?:rivus/backends/|pybind11/)'
+)
 CUDA_EXTS = {".cu", ".cuh"}
 CPP_EXTS = {".h", ".hpp", ".c", ".cc", ".cpp", ".cu", ".cuh"}
 
@@ -115,9 +118,15 @@ def check_boundaries(paths: list[str]) -> list[route.Finding]:
                             "core python/rivus/ must not import inference engines (move integration to examples/)",
                         )
                     )
-        elif path.startswith("csrc/") and Path(path).suffix in CPP_EXTS:
+        elif path.startswith(("include/", "src/")) and Path(path).suffix in CPP_EXTS:
             p = Path(path)
-            is_cuda_kernel = p.parent == Path("csrc") and p.suffix in CUDA_EXTS
+            is_cuda_kernel = path.startswith("src/kernels/cuda/")
+            is_ascend_kernel = path.startswith("src/kernels/ascend/")
+            is_device_kernel = is_cuda_kernel or is_ascend_kernel
+            is_core_cpp = path.startswith("src/core/") or (
+                path.startswith("include/rivus/")
+                and not path.startswith("include/rivus/backends/")
+            )
             if p.suffix in CUDA_EXTS and not is_cuda_kernel:
                 findings.append(
                     route.Finding(
@@ -125,7 +134,7 @@ def check_boundaries(paths: list[str]) -> list[route.Finding]:
                         path,
                         None,
                         "code/boundary",
-                        "CUDA sources under csrc/ must live at top-level csrc/*.cu (never inside csrc/include/ or csrc/runtime/)",
+                        "CUDA sources must live under src/kernels/cuda/ (never inside include/, src/core/, or src/backends/)",
                     )
                 )
             lines = (route.REPO_ROOT / path).read_text(encoding="utf-8").splitlines()
@@ -137,17 +146,27 @@ def check_boundaries(paths: list[str]) -> list[route.Finding]:
                             path,
                             lineno,
                             "code/boundary",
-                            "csrc/ must not include sgl_kernel or tvm/ffi headers",
+                            "include/ and src/ must not include sgl_kernel or tvm/ffi headers",
                         )
                     )
-                elif not is_cuda_kernel and CPP_CORE_CUDA_TORCH_RE.search(line):
+                elif not is_device_kernel and CPP_CORE_CUDA_TORCH_RE.search(line):
                     findings.append(
                         route.Finding(
                             "critical",
                             path,
                             lineno,
                             "code/boundary",
-                            "non-CUDA csrc/ must remain pure C++20 (keep PyTorch/CUDA includes in top-level csrc/*.cu)",
+                            "non-kernel include/ and src/ must remain pure C++20 (keep PyTorch/CUDA includes under src/kernels/)",
+                        )
+                    )
+                elif is_core_cpp and CPP_CORE_BACKEND_OR_BINDING_RE.search(line):
+                    findings.append(
+                        route.Finding(
+                            "critical",
+                            path,
+                            lineno,
+                            "code/boundary",
+                            "core headers and src/core/ must not include optional backends or pybind11",
                         )
                     )
     return findings

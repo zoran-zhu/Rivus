@@ -12,7 +12,7 @@
 #include <tuple>
 #include <utility>
 
-#include "runtime/constants.h"
+#include "core/constants.h"
 
 #ifdef __linux__
 #include <sched.h>

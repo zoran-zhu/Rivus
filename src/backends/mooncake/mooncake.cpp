@@ -1,4 +1,4 @@
-#include "rivus/mooncake_backend.h"
+#include "rivus/backends/mooncake.h"
 
 #include <cstdint>
 #include <fstream>

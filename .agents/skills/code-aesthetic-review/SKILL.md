@@ -57,7 +57,7 @@ After any structural refactor (extracting a module, moving cleanup steps), re-ve
 - **Anti-over-engineering**: flag speculative abstractions, unused hooks, or
   knobs built for hypothetical future needs.
 - **Boundary hygiene**: verify public vs. internal header separation
-  (`csrc/include/rivus/` vs. `csrc/runtime/` vs. `csrc/kv_ops.cu`), Python `__all__` / package
+  (`include/rivus/` vs. `src/core/` vs. `src/backends/` vs. `src/kernels/`), Python `__all__` / package
   boundaries, and absence of circular or cross-layer dependencies.
 
 ### Lens B: Naming Clarity & Domain Consistency

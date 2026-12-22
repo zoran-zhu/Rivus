@@ -16,11 +16,11 @@
 #include <utility>
 #include <vector>
 
-#include "rivus/rate_controller.h"
+#include "core/buffer_pool.h"
+#include "core/constants.h"
+#include "core/copy.h"
+#include "core/rate_controller.h"
 #include "rivus/transport_runtime.h"
-#include "runtime/buffer_pool.h"
-#include "runtime/constants.h"
-#include "runtime/copy.h"
 
 namespace rivus {
 

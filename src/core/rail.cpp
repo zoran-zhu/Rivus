@@ -8,7 +8,7 @@
 #include <thread>
 #include <utility>
 
-#include "runtime/state.h"
+#include "core/state.h"
 
 #ifdef __linux__
 #include <dlfcn.h>

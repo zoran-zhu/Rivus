@@ -18,22 +18,22 @@ find_package(Threads REQUIRED)
 
 # Pure C++ core data plane (zero Mooncake or inference-engine coupling).
 set(RIVUS_CORE_SOURCES
-    csrc/hardware_profile.cpp
-    csrc/rpc_server.cpp
-    csrc/runtime/copy.cpp
-    csrc/runtime/direct_push.cpp
-    csrc/runtime/gather_push.cpp
-    csrc/runtime/rail.cpp
-    csrc/runtime/transport_runtime.cpp
+    src/core/copy.cpp
+    src/core/direct_push.cpp
+    src/core/gather_push.cpp
+    src/core/hardware_profile.cpp
+    src/core/rail.cpp
+    src/core/rpc_server.cpp
+    src/core/transport_runtime.cpp
 )
 
 add_library(rivus_core STATIC ${RIVUS_CORE_SOURCES})
 target_include_directories(rivus_core
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/csrc/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(rivus_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_options(rivus_core PRIVATE
@@ -61,7 +61,7 @@ if(RIVUS_WITH_MOONCAKE)
         message(FATAL_ERROR
             "RIVUS_WITH_MOONCAKE=ON requires MOONCAKE_INCLUDE_DIR and MOONCAKE_LIBRARY")
     endif()
-    add_library(rivus_mooncake STATIC csrc/mooncake_backend.cpp)
+    add_library(rivus_mooncake STATIC src/backends/mooncake/mooncake.cpp)
     target_include_directories(rivus_mooncake PRIVATE ${MOONCAKE_INCLUDE_DIR})
     target_link_libraries(rivus_mooncake PUBLIC rivus_core ${MOONCAKE_LIBRARY})
     target_compile_definitions(rivus_mooncake PUBLIC RIVUS_WITH_MOONCAKE=1)
@@ -72,7 +72,7 @@ endif()
 if(RIVUS_BUILD_PYTHON)
     set(PYBIND11_FINDPYTHON ON)
     find_package(pybind11 REQUIRED)
-    pybind11_add_module(_C csrc/pybind.cpp)
+    pybind11_add_module(_C src/bindings/pybind.cpp)
     target_link_libraries(_C PRIVATE rivus)
     target_compile_options(_C PRIVATE -Wall -Wextra -Wno-unused-parameter)
     set_target_properties(_C PROPERTIES
@@ -97,16 +97,19 @@ if(RIVUS_BUILD_TESTS)
     endif()
 
     function(rivus_add_test name source)
+        cmake_parse_arguments(ARG "WHITEBOX" "" "" ${ARGN})
         add_executable(${name} ${source})
-        target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
+        if(ARG_WHITEBOX)
+            target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        endif()
         target_link_libraries(${name} PRIVATE rivus_core ${RIVUS_TEST_LIBS})
         target_compile_options(${name} PRIVATE -Wall -Wextra -Wno-unused-parameter)
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
 
-    rivus_add_test(test_kv_gather tests/cpp/test_kv_gather.cpp)
-    rivus_add_test(test_gather_buffer_pool tests/cpp/test_gather_buffer_pool.cpp)
-    rivus_add_test(test_rate_controller tests/cpp/test_rate_controller.cpp)
+    rivus_add_test(test_kv_gather tests/cpp/test_kv_gather.cpp WHITEBOX)
+    rivus_add_test(test_gather_buffer_pool tests/cpp/test_gather_buffer_pool.cpp WHITEBOX)
+    rivus_add_test(test_rate_controller tests/cpp/test_rate_controller.cpp WHITEBOX)
     rivus_add_test(test_hardware_profile tests/cpp/test_hardware_profile.cpp)
     rivus_add_test(test_transport_runtime tests/cpp/test_transport_runtime.cpp)
     rivus_add_test(test_rpc_server tests/cpp/test_rpc_server.cpp)

@@ -1,4 +1,4 @@
-"""Unit tests for Rivus layer-agnostic CUDA KV primitives (csrc/kv_ops.cu)."""
+"""Unit tests for Rivus layer-agnostic CUDA KV primitives (src/kernels/cuda/kv_ops.cu)."""
 
 from __future__ import annotations
 

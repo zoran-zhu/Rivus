@@ -12,7 +12,7 @@ Only run this when the user explicitly asks to post or update a GitHub review.
      "body": "**Approve** · no findings · head `1234567` · base `main@abcdef0`\n\nReady to merge.\n\n### Reproduction\n\n- Result: **Passed** — ctest 6/6 and pytest passed.\n- Setup: local CPU + GPU dev machine.\n\n### Findings\n\nNo findings.\n",
      "comments": [
        {"path": "python/rivus/transport.py", "line": 42, "body": "<inline comment>"},
-       {"path": "csrc/runtime/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "<inline comment>"}
+       {"path": "src/core/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "<inline comment>"}
      ]
    }
    ```

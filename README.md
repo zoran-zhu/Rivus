@@ -40,7 +40,7 @@ Install and verify Rivus in this repository following the Build & Install sectio
 
 #### 1. Python Package & CUDA Kernels
 
-With an editable install (`pip install -e .`), `csrc/kv_ops.cu` compiles lazily via PyTorch JIT on first use. For non-editable installs or pre-built kernels, build `rivus._kernels` ahead of time (AOT) with `RIVUS_BUILD_KERNELS=1`:
+With an editable install (`pip install -e .`), `src/kernels/cuda/kv_ops.cu` compiles lazily via PyTorch JIT on first use. For non-editable installs or pre-built kernels, build `rivus._kernels` ahead of time (AOT) with `RIVUS_BUILD_KERNELS=1`:
 
 ```bash
 pip install -e .

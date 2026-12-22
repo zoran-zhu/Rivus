@@ -13,7 +13,7 @@
 #include "rivus/transport_runtime.h"
 
 #ifdef RIVUS_WITH_MOONCAKE
-#include "rivus/mooncake_backend.h"
+#include "rivus/backends/mooncake.h"
 #endif
 
 namespace py = pybind11;

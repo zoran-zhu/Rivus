@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "runtime/buffer_pool.h"
+#include "core/buffer_pool.h"
 
 namespace rivus {
 namespace {

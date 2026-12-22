@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "rivus/protocol.h"
-#include "rivus/rate_controller.h"
 #include "rivus/rdma_backend.h"
 #include "rivus/status.h"
 
@@ -50,6 +49,9 @@ struct GatherConfig {
     // Enables AVX-512 vectorized copy for 256-byte strided rows on x86_64.
     bool avx512_enabled = false;
 };
+
+// Default per-rail transmit bandwidth cap (50 GB/s = 400 Gbps).
+inline constexpr uint64_t kDefaultRailBandwidthBytesPerSec = 50'000'000'000ULL;
 
 // Per-rail bandwidth allocation and token-bucket rate control settings.
 struct RateConfig {

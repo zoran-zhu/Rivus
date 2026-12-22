@@ -4,7 +4,7 @@
 #include <numeric>
 #include <vector>
 
-#include "runtime/copy.h"
+#include "core/copy.h"
 
 namespace rivus {
 namespace {

@@ -5,6 +5,7 @@
 #include <span>
 
 #include "rivus/protocol.h"
+#include "rivus/transport_runtime.h"
 
 namespace rivus {
 
@@ -42,9 +43,6 @@ inline uint64_t ComputeRemainingBandwidth(
     if (allocated >= capacity_bytes_per_sec) return 0;
     return capacity_bytes_per_sec - static_cast<uint64_t>(allocated);
 }
-
-// Default per-rail transmit bandwidth cap (50 GB/s = 400 Gbps).
-inline constexpr uint64_t kDefaultRailBandwidthBytesPerSec = 50'000'000'000ULL;
 
 // Token bucket enforcing per-flow and per-rail transmit rate limits.
 class TokenBucket {

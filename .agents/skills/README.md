@@ -8,7 +8,7 @@ An area skill owns part of the repository. It tells an agent what to read before
 
 | Skill | Owns |
 |---|---|
-| [code](code/SKILL.md) | `csrc/`, `python/`, `tests/`, `examples/`, `tools/`, `.github/`, `CMakeLists.txt`, `setup.py`, `pyproject.toml` |
+| [code](code/SKILL.md) | `include/`, `src/`, `python/`, `tests/`, `examples/`, `tools/`, `.github/`, `CMakeLists.txt`, `setup.py`, `pyproject.toml` |
 | [docs](docs/SKILL.md) | `docs/`, `README.md` |
 
 A workflow skill acts on a pull request and uses the area skills.

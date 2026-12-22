@@ -5,10 +5,10 @@ This file captures the architectural invariants and engineering patterns that ke
 ## 1. Strict Layering & Zero Upstream Forks
 
 - **Three clean layers**:
-  1. `RdmaBackend` (`csrc/include/rivus/rdma_backend.h`) isolates `mooncake::TransferEngine` (and allows future NIXL/UCX backends).
-  2. `TransportRuntime` + `csrc/kv_ops.cu` + `RivusTransport` form the control-plane-agnostic, single-rank KV data plane.
+  1. `RdmaBackend` (`include/rivus/rdma_backend.h`) isolates transport backends (`src/backends/mooncake/`, and future NIXL/UCX/Ascend backends).
+  2. `TransportRuntime` + `src/kernels/cuda/kv_ops.cu` + `RivusTransport` form the control-plane-agnostic, single-rank KV data plane.
   3. `RivusCache` (`python/rivus/cache.py`) + `mooncake_control.py` + `offload.py` provide the default turnkey facade over unmodified official `MooncakeDistributedStore`.
-- **No inference engine imports in core**: `csrc/` and `python/rivus/` must never import `sglang`, `vllm`, or `tvm::ffi`. All engine-specific integration stays under `examples/`.
+- **No inference engine imports in core**: `include/`, `src/`, and `python/rivus/` must never import `sglang`, `vllm`, or `tvm::ffi`. All engine-specific integration stays under `examples/`.
 - **No Mooncake source patches**: configure official `TransferEngine` via env vars before init, share handles via `get_engine_ptr()`, and use official `batch_get_replica_desc` / `batch_put_from` APIs.
 
 ## 2. Single-Rank Core & Optional TP Group
@@ -51,5 +51,5 @@ Rivus C++ follows Google C++ Style (`.clang-format`: 4-space indent, 100-column 
   - Document thread ownership on multi-threaded state (`Shared between rail runner and gather workers (atomic)` vs `Accessed exclusively by the rail runner thread`). On private helpers requiring a caller-held lock, annotate the specific mutex (`// requires mutex_`, `// requires rail.control_mutex`) instead of using a generic `Locked` suffix.
   - Public C++ APIs return `Status` / `Expected<T>` without throwing; internal constructors (`GatherChunkLayout`) may throw only if caught and converted to `Status` at the public boundary; `assert` guards internal invariants only.
 - **Header organization**:
-  - `csrc/include/rivus/` contains only public headers (`status.h`, `protocol.h`, `rdma_backend.h`, `mooncake_backend.h`, `rate_controller.h`, `transport_runtime.h`, `hardware_profile.h`, `rpc_server.h`). Internal runtime headers and sources live under `csrc/runtime/` as `PRIVATE` CMake includes, and PyTorch/CUDA primitives live exclusively in top-level `csrc/*.cu` (`csrc/kv_ops.cu`).
+  - `include/rivus/` contains only public core headers (`status.h`, `protocol.h`, `rdma_backend.h`, `transport_runtime.h`, `hardware_profile.h`, `rpc_server.h`), with optional backend factory headers under `include/rivus/backends/` (`mooncake.h`). Private core headers and sources live under `src/core/` as `PRIVATE` CMake includes, backend implementations live under `src/backends/<name>/`, pybind11 bindings live in `src/bindings/pybind.cpp`, and PyTorch/CUDA primitives live under `src/kernels/cuda/` (`src/kernels/cuda/kv_ops.cu`).
   - Keep headers self-contained, prefer forward declarations where possible (`rpc_server.h`), isolate SIMD intrinsics (`<immintrin.h>`) inside `.cpp` files, and treat `ErrorCode` numeric values (`status.h`) and RPC serialization order (`protocol.h` / `rpc_server.cpp`) as wire-stable (append-only or bump protocol version).

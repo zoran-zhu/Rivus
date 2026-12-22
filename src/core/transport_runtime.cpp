@@ -6,7 +6,7 @@
 #include <random>
 #include <thread>
 
-#include "runtime/state.h"
+#include "core/state.h"
 
 namespace rivus {
 namespace {

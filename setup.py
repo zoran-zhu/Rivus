@@ -1,7 +1,7 @@
 """Optional CUDA extension build hook for ``rivus._kernels``.
 
 Package metadata lives in ``pyproject.toml``. Editable installs (``pip install -e .``)
-compile ``csrc/kv_ops.cu`` lazily via PyTorch JIT on first use. For non-editable installs
+compile ``src/kernels/cuda/kv_ops.cu`` lazily via PyTorch JIT on first use. For non-editable installs
 or pre-built kernels, set ``RIVUS_BUILD_KERNELS=1`` or run ``python setup.py build_ext``
 to build ``rivus._kernels`` AOT.
 """
@@ -23,7 +23,7 @@ if _BUILD_KERNELS:
     ext_modules = [
         CUDAExtension(
             name="rivus._kernels",
-            sources=["csrc/kv_ops.cu"],
+            sources=["src/kernels/cuda/kv_ops.cu"],
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++20"],
                 "nvcc": ["-O3", "-std=c++20"],

@@ -2,7 +2,7 @@
 
 #include <vector>
 
-#include "rivus/rate_controller.h"
+#include "core/rate_controller.h"
 
 namespace rivus {
 namespace {

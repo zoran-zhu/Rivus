@@ -5,7 +5,7 @@
 #include <thread>
 #include <utility>
 
-#include "runtime/state.h"
+#include "core/state.h"
 
 namespace rivus {
 

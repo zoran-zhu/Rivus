@@ -26,13 +26,11 @@ import sys
 from pathlib import Path
 
 SHARED_INFRA_PREFIXES = (
-    "csrc/include/rivus/",
-    "csrc/runtime/",
-    "csrc/hardware_profile.cpp",
-    "csrc/rpc_server.cpp",
-    "csrc/mooncake_backend.cpp",
-    "csrc/pybind.cpp",
-    "csrc/kv_ops.cu",
+    "include/rivus/",
+    "src/core/",
+    "src/backends/",
+    "src/bindings/",
+    "src/kernels/",
     "python/rivus/kv_spec.py",
     "python/rivus/page_packer.py",
     "python/rivus/rate_policy.py",
@@ -316,7 +314,7 @@ def _classify_file(path: str) -> str:
         return "shared_infra"
     if path.startswith(".github/"):
         return "workflows_install"
-    if path.startswith(("csrc/", "python/", "examples/", "tools/")):
+    if path.startswith(("include/", "src/", "python/", "examples/", "tools/")):
         return "feature_code"
     return "other"
 
@@ -390,7 +388,7 @@ def _find_untouched_consumers(
                 0
                 if p.startswith((".agents/", ".github/"))
                 else 1
-                if p.startswith(("csrc/", "python/", "tests/"))
+                if p.startswith(("include/", "src/", "python/", "tests/"))
                 else 2,
                 p,
             )

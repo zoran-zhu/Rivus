@@ -10,7 +10,7 @@ The payload is the JSON body of GitHub's create-review API
         "body": "<the review: verdict, findings, reproduction>",
         "comments": [
             {"path": "python/rivus/transport.py", "line": 42, "side": "RIGHT", "body": "..."},
-            {"path": "csrc/runtime/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "..."},
+            {"path": "src/core/transport_runtime.cpp", "start_line": 10, "line": 12, "body": "..."},
         ],
     }
 
@@ -66,7 +66,7 @@ TEMPLATE = """\
 
 | ID | Severity | Category | Location | Summary | Status | Posted |
 |---|---|---|---|---|---|---|
-| F1 | critical | correctness | `csrc/runtime/transport_runtime.cpp:42` | <one line> | confirmed | inline |
+| F1 | critical | correctness | `src/core/transport_runtime.cpp:42` | <one line> | confirmed | inline |
 | F2 | major | docs | `README.md:11` | <one line> | confirmed | here |
 
 #### F2 · major · docs: <plain title>
