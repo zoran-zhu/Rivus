@@ -16,7 +16,21 @@ from rivus.transport import format_host_port, infer_engine_endpoint, split_host_
 logger = logging.getLogger(__name__)
 
 _PEER_KEY_PREFIX = "rivus:peer:"
-_BYTE_UNITS = (("tb", 1 << 40), ("gb", 1 << 30), ("mb", 1 << 20), ("kb", 1 << 10))
+_BYTE_UNITS = (
+    ("tib", 1 << 40),
+    ("gib", 1 << 30),
+    ("mib", 1 << 20),
+    ("kib", 1 << 10),
+    ("tb", 1 << 40),
+    ("gb", 1 << 30),
+    ("mb", 1 << 20),
+    ("kb", 1 << 10),
+    ("t", 1 << 40),
+    ("g", 1 << 30),
+    ("m", 1 << 20),
+    ("k", 1 << 10),
+    ("b", 1),
+)
 _REPLICATE_CONFIG_CLS: type[Any] | None = None
 
 
@@ -151,6 +165,12 @@ class MooncakeControlClient:
                     if callable(getattr(self._transfer_engine, "get_engine", None))
                     else self._transfer_engine
                 )
+                setup_kwargs: dict[str, Any] = {
+                    "engine": inner_engine,
+                    "tenant_id": config.tenant_id,
+                }
+                if config.enable_embedded_master:
+                    setup_kwargs["enable_embedded_master"] = True
                 rc = st.setup(
                     config.local_hostname,
                     config.metadata_server,
@@ -159,9 +179,7 @@ class MooncakeControlClient:
                     config.protocol,
                     config.device_name,
                     config.master_server_address,
-                    engine=inner_engine,
-                    tenant_id=config.tenant_id,
-                    enable_embedded_master=config.enable_embedded_master,
+                    **setup_kwargs,
                 )
                 if rc != 0:
                     raise RuntimeError(f"MooncakeDistributedStore.setup failed with rc={rc}")
@@ -210,7 +228,12 @@ class MooncakeControlClient:
         ).encode("utf-8")
         # Remove any stale record from a previous process on the same endpoint before put.
         self._remove_key_best_effort(key)
-        rc = self._store.put(key, payload)
+        # Pin peer metadata to this rank's own segment so remote node crashes or LRU
+        # eviction never wipe a live rank's discovery record.
+        has_local_segment = self._config.global_segment_size > 0 and bool(self._segment_name)
+        rc = self._put_with_config(key, payload, prefer_local=has_local_segment, hard_pin=True)
+        if rc != 0 and has_local_segment:
+            rc = self._put_with_config(key, payload, prefer_local=False, hard_pin=True)
         if rc != 0:
             raise RuntimeError(f"Mooncake store.put({key!r}) failed with rc={rc}")
         peer = PeerEndpoint(
@@ -388,12 +411,23 @@ class MooncakeControlClient:
             except Exception:
                 pass
 
-    def _make_replicate_config(self, *, prefer_local: bool) -> Any:
+    def _put_with_config(
+        self, key: str, payload: bytes, *, prefer_local: bool, hard_pin: bool = False
+    ) -> int:
+        cfg = self._make_replicate_config(prefer_local=prefer_local, hard_pin=hard_pin)
+        try:
+            return int(self._store.put(key, payload, cfg))
+        except TypeError:
+            return int(self._store.put(key, payload))
+
+    def _make_replicate_config(self, *, prefer_local: bool, hard_pin: bool = False) -> Any:
         cfg = _get_replicate_config_cls()()
         cfg.replica_num = 1
         # Official RealClient::batch_put_from rejects prefer_alloc_in_same_node=True.
         cfg.prefer_alloc_in_same_node = False
         cfg.preferred_segments = [self._segment_name] if prefer_local and self._segment_name else []
+        if hard_pin and hasattr(cfg, "with_hard_pin"):
+            cfg.with_hard_pin = True
         return cfg
 
 
@@ -503,3 +537,4 @@ class _FallbackReplicateConfig:
     replica_num: int = 1
     prefer_alloc_in_same_node: bool = False
     preferred_segments: list[str] | None = None
+    with_hard_pin: bool = False

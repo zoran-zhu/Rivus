@@ -110,6 +110,9 @@ uint64_t TransportRuntime::RemainingBandwidth(const std::string& rail_hint) cons
 }
 
 Expected<TransportRuntime::Rail*> TransportRuntime::GetOrCreateRail(const std::string& rail_hint) {
+    if (closed_.load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::kCancelled, "transport runtime is closed");
+    }
     const std::string name = ResolveRailName(rail_hint);
     if (!rail_hint.empty() && !nic_info_.empty() && nic_info_.find(name) == nic_info_.end()) {
         return Status::Error(ErrorCode::kInvalidArgument, "unknown rail_hint: " + rail_hint);

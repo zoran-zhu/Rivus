@@ -7,8 +7,10 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import numpy as np
@@ -53,7 +55,7 @@ class RingConfig:
     ring_slots: int = 4
     max_sources: int = 16
     max_pages: int = 4096
-    scatter_blocks: int = 32
+    scatter_blocks: int | None = None
     transfer_timeout_s: float = 30.0
 
     def __post_init__(self) -> None:
@@ -63,8 +65,10 @@ class RingConfig:
             raise ValueError(
                 f"ring_bytes ({self.ring_bytes}) is too small for {self.ring_slots} slots"
             )
-        if self.max_sources <= 0 or self.max_pages <= 0 or self.scatter_blocks <= 0:
-            raise ValueError("max_sources, max_pages, and scatter_blocks must be positive")
+        if self.max_sources <= 0 or self.max_pages <= 0:
+            raise ValueError("max_sources and max_pages must be positive")
+        if self.scatter_blocks is not None and self.scatter_blocks <= 0:
+            raise ValueError(f"scatter_blocks must be positive, got {self.scatter_blocks}")
         if not math.isfinite(self.transfer_timeout_s) or self.transfer_timeout_s <= 0:
             raise ValueError(
                 f"transfer_timeout_s must be finite and positive, got {self.transfer_timeout_s}"
@@ -204,26 +208,40 @@ class LoadReceiver:
             raise ValueError(f"LoadReceiver requires CUDA tensors, got {self._device}")
         self._num_layers = first.num_layers
         self._page_tokens = first.page_tokens
+        self._scatter_blocks = (
+            self._cfg.scatter_blocks
+            if self._cfg.scatter_blocks is not None
+            else 16 * int(torch.cuda.get_device_properties(self._device).multi_processor_count)
+        )
 
         self._init_regions(pools, tp_group)
-        self._allocate_buffers()
+        self._gather_group, self._owns_gather_group = (
+            _create_gather_group(tp_group, self._device, self._cfg.transfer_timeout_s)
+            if self._num_shards > 1
+            else (tp_group, False)
+        )
+        try:
+            self._allocate_buffers()
 
-        self._prepare_stream = torch.cuda.Stream(device=self._device)
-        self._load_stream = torch.cuda.Stream(device=self._device)
-        self._load_queue: queue.Queue[LoadHandle | None] = queue.Queue()
-        self._queue_lock = threading.Lock()
-        self._active_handle: LoadHandle | None = None
-        self._active_lock = threading.Lock()
-        self._restore_lock = threading.Lock()
-        self._rpc_clients: dict[str, Any] = {}
-        self._rpc_lock = threading.Lock()
-        self._quarantined = False
-        self._closed = False
-        self._stopped = False
-        self._registered_mrs: list[tuple[UnregisterFn, int]] = []
+            self._prepare_stream = torch.cuda.Stream(device=self._device)
+            self._load_stream = torch.cuda.Stream(device=self._device)
+            self._load_queue: queue.Queue[LoadHandle | None] = queue.Queue()
+            self._queue_lock = threading.Lock()
+            self._active_handle: LoadHandle | None = None
+            self._active_lock = threading.Lock()
+            self._restore_lock = threading.Lock()
+            self._rpc_clients: dict[str, Any] = {}
+            self._rpc_lock = threading.Lock()
+            self._quarantined = False
+            self._closed = False
+            self._stopped = False
+            self._registered_mrs: list[tuple[UnregisterFn, int]] = []
 
-        self._register_all_mrs()
-        self._start_worker()
+            self._register_all_mrs()
+            self._start_worker()
+        except BaseException:
+            self._destroy_gather_group()
+            raise
 
     @property
     def num_layers(self) -> int:
@@ -313,6 +331,18 @@ class LoadReceiver:
                 else idx_tensor.to(device=self._device, non_blocking=True).contiguous()
             )
 
+        canonical_layer_bytes: list[int] = []
+        canonical_slot_bytes = 0
+        if self._num_shards > 1:
+            canonical_layer_bytes, canonical_slot_bytes, _ = self._compute_canonical_sharded_layout(
+                num_pages_by_pool
+            )
+            if canonical_slot_bytes > self._slot_capacity_bytes:
+                raise ValueError(
+                    f"required canonical sharded slot_bytes ({canonical_slot_bytes}) exceeds "
+                    f"receiver capacity ({self._slot_capacity_bytes})"
+                )
+
         indices_ready = torch.cuda.Event()
         indices_ready.record(torch.cuda.current_stream(self._device))
 
@@ -327,13 +357,20 @@ class LoadReceiver:
             num_pages_by_pool=num_pages_by_pool,
             max_num_pages=max(num_pages_by_pool.values(), default=0),
         )
+        handle._canonical_layer_bytes = canonical_layer_bytes
+        handle._canonical_slot_bytes = canonical_slot_bytes
         with self._queue_lock:
             self.check_health()
             self._load_queue.put(handle)
         return handle
 
     def wait_layer(self, handle: LoadHandle, layer: int) -> None:
-        """Order the current CUDA stream after ``layer`` has been scattered into KV pools."""
+        """Order the current CUDA stream after ``layer`` has been scattered into KV pools.
+
+        In ``tp_sharded`` mode (``num_shards > 1``), transfer failures participate in a dummy
+        ``all_gather_into_tensor`` (skipping KV scatter) so sibling TP ranks never deadlock on
+        NCCL; the underlying error is then raised by ``finish_load(handle)``.
+        """
         if not (0 <= layer < handle.num_layers):
             raise ValueError(f"layer {layer} out of range [0, {handle.num_layers})")
 
@@ -346,8 +383,6 @@ class LoadReceiver:
             while handle._next_sharded_layer <= layer:
                 cur = handle._next_sharded_layer
                 self._wait_event(handle._layer_ready[cur], handle)
-                if handle._error is not None:
-                    raise handle._error
                 if handle._cancelled.is_set():
                     raise RuntimeError(f"Rivus load cancelled before layer {cur}")
 
@@ -355,9 +390,21 @@ class LoadReceiver:
                     if self._closed:
                         self.cancel_load(handle)
                         raise RuntimeError("LoadReceiver closed during wait_layer")
+                    if handle._cancelled.is_set():
+                        raise RuntimeError(f"Rivus load cancelled before layer {cur}")
                     if handle._error is not None:
-                        raise handle._error
-                    if handle._done.is_set() or handle._cancelled.is_set():
+                        if isinstance(handle._error, _LoadCancelled):
+                            raise RuntimeError(f"Rivus load cancelled before layer {cur}")
+                        # A sibling shard rank may have succeeded on layer `cur` and enqueued
+                        # `all_gather_into_tensor` on `_gather_group`. Participate with a dummy
+                        # slice (skipping KV scatter) so NCCL never deadlocks; `finish_load`
+                        # still drains `_load_stream` and raises `handle._error`.
+                        event = self._dummy_sharded_allgather_on_stream(handle, cur)
+                        handle._layer_events[cur] = event
+                        handle._layer_consumed[cur].set()
+                        handle._next_sharded_layer = cur + 1
+                        continue
+                    if handle._done.is_set():
                         raise RuntimeError(f"Rivus load cancelled before layer {cur}")
                     try:
                         event = self._restore_layer_on_stream(handle, cur)
@@ -384,6 +431,13 @@ class LoadReceiver:
             if handle._next_sharded_layer < handle.num_layers:
                 self.cancel_load(handle)
         self._wait_event(handle._done, handle, break_on_done=False)
+        if (
+            self._num_shards > 1
+            and handle._error is not None
+            and not isinstance(handle._error, _LoadCancelled)
+        ):
+            # Drain any dummy AllGather collectives enqueued by `wait_layer` after `_done`.
+            self._load_stream.synchronize()
         handle._layer_events = [None] * handle._num_layers
         if handle._error is not None and not isinstance(handle._error, _LoadCancelled):
             raise handle._error
@@ -450,6 +504,7 @@ class LoadReceiver:
 
         _run(self._prepare_stream.synchronize)
         _run(self._load_stream.synchronize)
+        _run(self._destroy_gather_group)
 
         with self._rpc_lock:
             clients = list(self._rpc_clients.values())
@@ -968,11 +1023,9 @@ class LoadReceiver:
                 return False
         return True
 
-    def _prepare_canonical_sharded(
-        self, handle: LoadHandle, *, is_canonical_ring: bool
-    ) -> None:
-        """Build rank-invariant canonical sharded layout so multi-source AllGather aligns."""
-        assert self._gather_ring is not None
+    def _compute_canonical_sharded_layout(
+        self, num_pages_by_pool: dict[str, int]
+    ) -> tuple[list[int], int, list[dict[int, int]]]:
         canonical_layer_bytes: list[int] = [0] * self._num_layers
         region_offsets_by_layer: list[dict[int, int]] = []
         for layer in range(self._num_layers):
@@ -981,20 +1034,23 @@ class LoadReceiver:
             for r_idx in self._active_regions_by_layer[layer]:
                 region = self._regions[r_idx]
                 reg_offsets[r_idx] = offset
-                offset += handle._num_pages_by_pool[region.pool_name] * region.shard_page_bytes
+                offset += num_pages_by_pool[region.pool_name] * region.shard_page_bytes
             canonical_layer_bytes[layer] = offset
             region_offsets_by_layer.append(reg_offsets)
-
         canonical_slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(canonical_layer_bytes, default=0))
-        if canonical_slot_bytes > self._slot_capacity_bytes:
-            raise ValueError(
-                f"required canonical sharded slot_bytes ({canonical_slot_bytes}) exceeds "
-                f"receiver capacity ({self._slot_capacity_bytes})"
-            )
-        handle._canonical_layer_bytes = canonical_layer_bytes
-        handle._canonical_slot_bytes = canonical_slot_bytes
+        return canonical_layer_bytes, canonical_slot_bytes, region_offsets_by_layer
+
+    def _prepare_canonical_sharded(
+        self, handle: LoadHandle, *, is_canonical_ring: bool
+    ) -> None:
+        """Build rank-invariant canonical sharded layout so multi-source AllGather aligns."""
+        assert self._gather_ring is not None
         if is_canonical_ring:
             return
+
+        _, canonical_slot_bytes, region_offsets_by_layer = self._compute_canonical_sharded_layout(
+            handle._num_pages_by_pool
+        )
 
         if self._canonical_slot_buf is None:
             self._canonical_slot_buf = torch.empty(
@@ -1102,7 +1158,9 @@ class LoadReceiver:
                 req = _C.GatherPushRequest()
                 req.source = source
                 req.target_ring = ring_desc
-                req.rail_hint = self._rail_hint
+                # Remote peers own their own NIC/rail; sending the receiver's local rail_hint
+                # fails when a cross-rank source runs on a different NIC (e.g. mlx5_0 -> mlx5_1).
+                req.rail_hint = self._rail_hint if source.source_rpc_addr == "local" else ""
                 req.requested_bytes_per_sec = initial_rate
 
                 reply = self._source_client(source.source_rpc_addr).start_gather_push_session(req)
@@ -1204,9 +1262,11 @@ class LoadReceiver:
         source_flags: np.ndarray,
         layer: int,
         transfer_started: float,
+        pending_credits: deque[tuple[int, torch.cuda.Event]],
     ) -> None:
         expected_doorbell = layer + 1
         while True:
+            self._drain_ready_credits(pending_credits, handle, source_flags)
             if handle._cancelled.is_set():
                 raise _LoadCancelled(f"Rivus load cancelled before layer {layer}")
             if time.perf_counter() - transfer_started > self._cfg.transfer_timeout_s:
@@ -1222,6 +1282,27 @@ class LoadReceiver:
             if np.all(vals == expected_doorbell):
                 return
             time.sleep(0.0005)
+
+    def _drain_ready_credits(
+        self,
+        pending_credits: deque[tuple[int, torch.cuda.Event]],
+        handle: LoadHandle,
+        source_flags: np.ndarray,
+        *,
+        block_one: bool = False,
+    ) -> None:
+        ring_slots = self._cfg.ring_slots
+        while pending_credits:
+            done_layer, ev = pending_credits[0]
+            if not ev.query():
+                if not block_one:
+                    return
+                ev.synchronize()
+                block_one = False
+            pending_credits.popleft()
+            if done_layer == 0 and handle._layer0_start_event is not None:
+                handle._restore_ms = float(handle._layer0_start_event.elapsed_time(ev))
+            source_flags[:, self._num_layers + (done_layer % ring_slots)] = done_layer + 1
 
     def _wait_and_scatter(self, handle: LoadHandle, transfer_started: float) -> None:
         num_sources = len(handle._sessions)
@@ -1241,12 +1322,19 @@ class LoadReceiver:
             (int(t.numel()) for t in handle._dst_token_indices.values()), default=0
         )
         handle._scatter_blocks = min(
-            self._cfg.scatter_blocks, max(1, history_tokens // _TOKENS_PER_SCATTER_BLOCK)
+            self._scatter_blocks, max(1, history_tokens // _TOKENS_PER_SCATTER_BLOCK)
         )
 
         ring_slots = self._cfg.ring_slots
+        pending_credits: deque[tuple[int, torch.cuda.Event]] = deque()
         for layer in range(self._num_layers):
-            self._wait_for_layer_doorbells(handle, source_flags, layer, transfer_started)
+            if len(pending_credits) >= ring_slots:
+                self._drain_ready_credits(
+                    pending_credits, handle, source_flags, block_one=True
+                )
+            self._wait_for_layer_doorbells(
+                handle, source_flags, layer, transfer_started, pending_credits
+            )
             if layer == 0:
                 handle._startup_wait_ms = (time.perf_counter() - transfer_started) * 1e3
 
@@ -1262,17 +1350,40 @@ class LoadReceiver:
                 event = handle._layer_events[layer]
 
             if event is not None:
-                event.synchronize()
-                if layer == 0 and handle._layer0_start_event is not None:
-                    handle._restore_ms = float(handle._layer0_start_event.elapsed_time(event))
+                pending_credits.append((layer, event))
+                self._drain_ready_credits(pending_credits, handle, source_flags)
+            else:
+                source_flags[:, self._num_layers + (layer % ring_slots)] = layer + 1
 
-            source_flags[:, self._num_layers + (layer % ring_slots)] = layer + 1
+        while pending_credits:
+            self._drain_ready_credits(pending_credits, handle, source_flags, block_one=True)
+
+    def _dummy_sharded_allgather_on_stream(
+        self, handle: LoadHandle, layer: int
+    ) -> torch.cuda.Event:
+        assert self._gather_ring is not None
+        event = torch.cuda.Event(blocking=True)
+        slot = layer % self._cfg.ring_slots
+        canon_bytes = handle._canonical_layer_bytes[layer]
+        with torch.cuda.stream(self._load_stream):
+            if canon_bytes > 0 and handle._max_num_pages > 0:
+                local_start = slot * handle._canonical_slot_bytes
+                local_slice = self._ring[local_start : local_start + canon_bytes]
+                gather_start = slot * handle._canonical_slot_bytes * self._num_shards
+                gather_slice = self._gather_ring[
+                    gather_start : gather_start + canon_bytes * self._num_shards
+                ]
+                torch.distributed.all_gather_into_tensor(
+                    gather_slice, local_slice, group=self._gather_group
+                )
+            event.record(self._load_stream)
+        return event
 
     def _restore_layer_on_stream(
         self, handle: LoadHandle, layer: int
     ) -> torch.cuda.Event:
         kernels = load_kernels()
-        event = torch.cuda.Event(enable_timing=(layer == 0))
+        event = torch.cuda.Event(blocking=True, enable_timing=(layer == 0))
         slot = layer % self._cfg.ring_slots
         layer_bytes = handle._layer_bytes[layer]
 
@@ -1308,7 +1419,7 @@ class LoadReceiver:
                         gather_start : gather_start + canon_bytes * self._num_shards
                     ]
                     torch.distributed.all_gather_into_tensor(
-                        gather_slice, local_slice, group=self._tp_group
+                        gather_slice, local_slice, group=self._gather_group
                     )
                     rank_stride = canon_bytes
                 else:
@@ -1329,6 +1440,19 @@ class LoadReceiver:
         if layer == 0 and start_ev is not None:
             handle._layer0_start_event = start_ev
         return event
+
+    def _destroy_gather_group(self) -> None:
+        if not self._owns_gather_group:
+            return
+        self._owns_gather_group = False
+        group = self._gather_group
+        self._gather_group = self._tp_group
+        if (
+            group is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            torch.distributed.destroy_process_group(group)
 
     def _unregister_all_mrs(self) -> Exception | None:
         first_error: Exception | None = None
@@ -1362,6 +1486,66 @@ class _OpenedSession:
     session_id: int
     layer_offsets: list[int]
     layer_bytes: list[int]
+
+
+def _create_gather_group(
+    tp_group: Any, device: torch.device, timeout_s: float
+) -> tuple[Any, bool]:
+    """Create a dedicated NCCL communicator so AllGather never serializes with forward."""
+    if (
+        tp_group is None
+        or not (torch.distributed.is_available() and torch.distributed.is_initialized())
+        or not isinstance(tp_group, torch.distributed.ProcessGroup)
+    ):
+        return tp_group, False
+
+    ranks = list(torch.distributed.get_process_group_ranks(tp_group))
+    if len(ranks) <= 1:
+        return tp_group, False
+
+    timeout = timedelta(seconds=max(30.0, float(timeout_s)))
+    world_size = torch.distributed.get_world_size()
+    dedicated: Any = None
+    if len(ranks) == world_size:
+        dedicated = torch.distributed.new_group(ranks=ranks, backend="nccl", timeout=timeout)
+    elif hasattr(torch.distributed, "split_group"):
+        try:
+            dedicated = torch.distributed.split_group(
+                parent_pg=tp_group,
+                split_ranks=[list(range(len(ranks)))],
+                timeout=timeout,
+                backend="nccl",
+            )
+        except Exception as exc:
+            logger.debug("Rivus: split_group fallback to world new_group: %s", exc)
+            dedicated = None
+
+    if dedicated is None:
+        all_groups: list[tuple[int, ...] | None] = [None] * world_size
+        my_ranks = tuple(ranks)
+        torch.distributed.all_gather_object(all_groups, my_ranks)
+        unique_groups = sorted({g for g in all_groups if g is not None})
+        for grp_ranks in unique_groups:
+            pg = torch.distributed.new_group(
+                ranks=list(grp_ranks), backend="nccl", timeout=timeout
+            )
+            if grp_ranks == my_ranks:
+                dedicated = pg
+
+    if dedicated is None:
+        return tp_group, False
+
+    # Eagerly initialize the NCCL communicator outside the first request's critical path.
+    try:
+        with torch.cuda.device(device):
+            probe_out = torch.empty(len(ranks), dtype=torch.uint8, device=device)
+            probe_in = torch.zeros(1, dtype=torch.uint8, device=device)
+            torch.distributed.all_gather_into_tensor(probe_out, probe_in, group=dedicated)
+            torch.cuda.synchronize(device)
+    except BaseException:
+        torch.distributed.destroy_process_group(dedicated)
+        raise
+    return dedicated, True
 
 
 def _is_drained_end_session_error(exc: BaseException) -> bool:

@@ -111,8 +111,8 @@ public:
         const auto status = engine_->submitTransfer(batch, reqs);
         if (!status.ok()) {
             (void)engine_->freeBatchID(batch);
-            return Status::Error(
-                ErrorCode::kTransferFailed, "mooncake submitTransfer failed: " + status.message());
+            return Status::Error(ErrorCode::kTransferFailed,
+                "mooncake submitTransfer failed: " + std::string(status.message()));
         }
         const auto handle = static_cast<BatchHandle>(batch);
         {
@@ -139,7 +139,7 @@ public:
                 engine_->getTransferStatus(static_cast<mooncake::BatchID>(batch), i, status);
             if (!result.ok()) {
                 return Status::Error(ErrorCode::kTransferFailed,
-                    "mooncake getTransferStatus failed: " + result.message());
+                    "mooncake getTransferStatus failed: " + std::string(result.message()));
             }
             switch (status.s) {
                 case mooncake::TransferStatusEnum::COMPLETED:
@@ -160,7 +160,7 @@ public:
         const auto status = engine_->freeBatchID(static_cast<mooncake::BatchID>(batch));
         if (!status.ok()) {
             return Status::Error(ErrorCode::kTransferFailed,
-                "mooncake freeBatchID busy/failed: " + status.message());
+                "mooncake freeBatchID busy/failed: " + std::string(status.message()));
         }
         std::lock_guard<std::mutex> lock(mutex_);
         batch_sizes_.erase(batch);
@@ -169,9 +169,9 @@ public:
 
     std::vector<NicDeviceInfo> ListLocalNics() const override {
         std::vector<NicDeviceInfo> nics;
-        auto* meta = engine_->getMetadata();
+        auto meta = engine_->getMetadata();
         if (!meta) return nics;
-        const auto desc = meta->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        const auto desc = meta->getSegmentDescByID(mooncake::LOCAL_SEGMENT_ID);
         if (!desc) return nics;
         nics.reserve(desc->devices.size());
         for (size_t i = 0; i < desc->devices.size(); ++i) {
@@ -186,9 +186,9 @@ public:
 
     std::vector<RegisteredRegion> ListLocalMemoryRegions() const override {
         std::vector<RegisteredRegion> regions;
-        auto* meta = engine_->getMetadata();
+        auto meta = engine_->getMetadata();
         if (!meta) return regions;
-        const auto desc = meta->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        const auto desc = meta->getSegmentDescByID(mooncake::LOCAL_SEGMENT_ID);
         if (!desc) return regions;
         regions.reserve(desc->buffers.size());
         for (const auto& buf : desc->buffers) {

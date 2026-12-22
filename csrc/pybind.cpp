@@ -337,6 +337,7 @@ PYBIND11_MODULE(_C, m) {
             py::arg("peer_endpoint"))
         .def("drain_all_sessions", &rivus::TransportRuntime::DrainAllSessions,
             py::call_guard<py::gil_scoped_release>())
+        .def("close", &rivus::TransportRuntime::Close, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("source_epoch", &rivus::TransportRuntime::source_epoch);
 
     py::class_<rivus::RpcServer>(m, "RpcServer")

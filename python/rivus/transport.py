@@ -365,7 +365,11 @@ class RivusTransport:
             _run(self._receiver.close)
 
         if self._owns_runtime and self._runtime is not None:
-            _run(self._runtime.drain_all_sessions)
+            close_rt = getattr(self._runtime, "close", None)
+            if callable(close_rt):
+                _run(close_rt)
+            else:
+                _run(self._runtime.drain_all_sessions)
 
         with self._pd_pools_lock:
             pd_pools = list(self._pd_pools)

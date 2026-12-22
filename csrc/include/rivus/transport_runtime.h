@@ -124,6 +124,7 @@ public:
     // Lifecycle and peer recovery.
     Status ResetPeer(const std::string& peer_endpoint);
     void DrainAllSessions();
+    void Close();
 
     Epoch source_epoch() const noexcept { return source_epoch_; }
     const TransportRuntimeConfig& config() const noexcept { return config_; }
@@ -191,6 +192,7 @@ private:
     std::unordered_set<SegmentHandle> retired_segments_;
     std::map<std::string, std::unordered_set<int>> warmed_endpoints_;
     std::atomic<uint64_t> next_session_id_{1};
+    std::atomic<bool> closed_{false};
 };
 
 }  // namespace rivus

@@ -44,9 +44,20 @@ TransportRuntime::TransportRuntime(
     cached_backend_regions_ = backend_->ListLocalMemoryRegions();
 }
 
-TransportRuntime::~TransportRuntime() {
+TransportRuntime::~TransportRuntime() { Close(); }
+
+void TransportRuntime::Close() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+    }
     DrainAllSessions();
-    for (auto& [_, rail] : rails_) {
+    std::map<std::string, std::unique_ptr<Rail>> rails_to_destroy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rails_to_destroy.swap(rails_);
+    }
+    for (auto& [_, rail] : rails_to_destroy) {
         StopRailThreads(*rail);
     }
     // Clear any sessions that timed out during DrainAllSessions while worker/runner threads are
@@ -62,16 +73,21 @@ TransportRuntime::~TransportRuntime() {
         gather_sessions_.clear();
         direct_sessions_.clear();
     }
-    for (auto& [_, rail] : rails_) {
+    for (auto& [_, rail] : rails_to_destroy) {
         ReleaseRailResources(*rail);
     }
+    rails_to_destroy.clear();
 
     std::unordered_set<SegmentHandle> to_close;
-    for (const auto& [_, handle] : segment_cache_) to_close.insert(handle);
-    for (SegmentHandle handle : retired_segments_) to_close.insert(handle);
-    segment_cache_.clear();
-    retired_segments_.clear();
-    segment_refs_.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& [_, handle] : segment_cache_) to_close.insert(handle);
+        for (SegmentHandle handle : retired_segments_) to_close.insert(handle);
+        segment_cache_.clear();
+        retired_segments_.clear();
+        segment_refs_.clear();
+        warmed_endpoints_.clear();
+    }
     for (SegmentHandle handle : to_close) {
         (void)backend_->CloseSegment(handle);
     }
@@ -81,10 +97,15 @@ TransportRuntime::~TransportRuntime() {
         (void)backend_->UnregisterMemory(reinterpret_cast<void*>(base));
     }
     mr_registered_bases_.clear();
+    explicit_regions_.clear();
+    cached_backend_regions_.clear();
 }
 
 Status TransportRuntime::RegisterSourceRegion(
     uint64_t base_addr, uint64_t size_bytes, bool register_mr) {
+    if (closed_.load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::kCancelled, "transport runtime is closed");
+    }
     if (base_addr == 0 || size_bytes == 0) {
         return Status::Error(
             ErrorCode::kInvalidArgument, "source region base_addr and size_bytes must be non-zero");
@@ -95,6 +116,9 @@ Status TransportRuntime::RegisterSourceRegion(
     // Check duplicates BEFORE calling backend_->RegisterMemory so a duplicate call never
     // rolls back and unregisters an already-active MR for the same base_addr.
     std::lock_guard<std::mutex> lock(region_mutex_);
+    if (closed_.load(std::memory_order_acquire)) {
+        return Status::Error(ErrorCode::kCancelled, "transport runtime is closed");
+    }
     for (const auto& existing : explicit_regions_) {
         if (existing.base_addr == base_addr) {
             return Status::Error(

@@ -352,7 +352,11 @@ class RivusCache:
         return handle
 
     def wait_layer(self, handle: LoadHandle, layer: int) -> None:
-        """Block until ``layer`` is ready on GPU, recovering stale peer caches on peer errors."""
+        """Block until ``layer`` is ready on GPU, recovering stale peer caches on peer errors.
+
+        In ``tp_sharded`` mode, transfer failures defer raising (and peer cache recovery) until
+        ``finish_load(handle)`` so sibling TP ranks stay aligned on NCCL ``AllGather``.
+        """
         self._ensure_open()
         assert self._transport is not None
         try:

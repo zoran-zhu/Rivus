@@ -804,6 +804,29 @@ def test_prefix_receiver_tp_sharded_allgather_and_mid_layer_cancel():
         assert handle2.done and handle2.cancelled and not handle2.ok
         assert not receiver.quarantined
 
+        # Asymmetric transfer error in tp_sharded: wait_layer must still participate in
+        # all_gather_into_tensor for every layer (without scattering) so sibling ranks do not
+        # deadlock on NCCL, and finish_load must still raise the transfer error.
+        for layer_t in dst_layers:
+            layer_t.zero_()
+        sim_runtime.abort_at_layer = 0
+        allgather_layers_seen = [0]
+
+        def count_all_gather(output_tensor, input_tensor, group=None):
+            allgather_layers_seen[0] += 1
+            output_tensor.zero_()
+
+        with patch("torch.distributed.all_gather_into_tensor", side_effect=count_all_gather):
+            handle3 = receiver.start_load([src], {"mla": dst_tokens})
+            for layer in range(num_layers):
+                receiver.wait_layer(handle3, layer)
+            with pytest.raises(RuntimeError, match="aborted"):
+                receiver.finish_load(handle3)
+        assert allgather_layers_seen[0] == num_layers
+        for layer_t in dst_layers:
+            assert int(layer_t.sum().item()) == 0
+        assert not receiver.quarantined
+
 
 def test_prefix_receiver_custom_rate_policy_callback():
     """Verify on_first_layer_begin/end passes first_layer_ms to RatePolicy and updates rate."""
