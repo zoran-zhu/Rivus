@@ -306,6 +306,42 @@ class MooncakeControlClient:
         with self._peer_lock:
             self._peer_cache.pop(transport_endpoint, None)
 
+    def batch_exists(self, keys: Sequence[str]) -> list[bool]:
+        """Check whether each key exists in Mooncake Store without fetching descriptors."""
+        self._ensure_open()
+        if not keys:
+            return []
+        unique_keys = list(dict.fromkeys(keys))
+        batch_is_exist = getattr(self._store, "batch_is_exist", None)
+        if callable(batch_is_exist):
+            raw = batch_is_exist(unique_keys)
+            if len(raw) != len(unique_keys):
+                raise RuntimeError(
+                    f"Mooncake batch_is_exist returned {len(raw)} entries for "
+                    f"{len(unique_keys)} keys"
+                )
+            err_count = 0
+            first_err = 0
+            exists_map: dict[str, bool] = {}
+            for key, raw_val in zip(unique_keys, raw):
+                code = int(raw_val)
+                if code < 0:
+                    if err_count == 0:
+                        first_err = code
+                    err_count += 1
+                exists_map[key] = code == 1
+            if err_count > 0:
+                logger.warning(
+                    "Rivus: Mooncake batch_is_exist returned negative status for %d/%d keys "
+                    "(first_rc=%d); treating affected keys as misses",
+                    err_count,
+                    len(unique_keys),
+                    first_err,
+                )
+            return [exists_map[k] for k in keys]
+        hits = self.lookup_replicas(unique_keys)
+        return [k in hits for k in keys]
+
     def lookup_replicas(self, keys: Sequence[str]) -> dict[str, ReplicaLocation]:
         """Resolve keys to complete in-memory replicas, preferring this rank's endpoint."""
         self._ensure_open()

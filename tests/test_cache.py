@@ -71,6 +71,7 @@ class _InMemoryMooncakeStore:
         self._pinned_objects: dict[str, tuple[torch.Tensor, str]] = {}
         self.last_put_configs: list[Any] = []
         self.last_lookup_keys: list[str] = []
+        self.last_exists_keys: list[str] = []
         self.put_gate: threading.Event | None = None
         self.put_override_rcs: list[int] | None = None
         self.closed = False
@@ -140,6 +141,11 @@ class _InMemoryMooncakeStore:
                 self._pinned_objects[key] = (host_buf, self._transport_endpoint)
             results.append(0)
         return results
+
+    def batch_is_exist(self, keys: list[str]) -> list[int]:
+        self.last_exists_keys = list(keys)
+        with self._lock:
+            return [1 if key in self._pinned_objects else 0 for key in keys]
 
     def batch_get_replica_desc(self, keys: list[str]) -> dict[str, list[_FakeReplicaDesc]]:
         self.last_lookup_keys = list(keys)
@@ -275,7 +281,17 @@ def test_mooncake_control_client_peer_discovery_and_replica_selection():
         assert fallback_after_del == PeerEndpoint("10.0.0.1:16639", "10.0.0.1:18639", 0, 0)
         assert "10.0.0.1:16639" not in client._peer_cache
 
-        # Deduplication and length validation on lookup / batch_put_from.
+        # Deduplication and length validation on batch_exists / lookup / batch_put_from.
+        fake_store.inject_host_object("k1", torch.zeros(16, dtype=torch.uint8), "10.0.0.1:16639")
+        assert client.batch_exists(["k1", "k2", "k1"]) == [True, False, True]
+        assert fake_store.last_exists_keys == ["k1", "k2"]
+        orig_exists = fake_store.batch_is_exist
+        fake_store.batch_is_exist = lambda keys: [1, -200]  # type: ignore[method-assign]
+        assert client.batch_exists(["k1", "k_err"]) == [True, False]
+        fake_store.batch_is_exist = lambda keys: [1]  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="batch_is_exist returned 1 entries"):
+            client.batch_exists(["k1", "k2"])
+        fake_store.batch_is_exist = orig_exists  # type: ignore[method-assign]
         client.lookup_replicas(["k1", "k2", "k1"])
         assert fake_store.last_lookup_keys == ["k1", "k2"]
         with pytest.raises(ValueError, match="length mismatch"):
@@ -447,12 +463,39 @@ def test_rivus_cache_offload_lookup_and_load_roundtrip():
             store.lookup("req-bad", {"kv": ["p0"]})
 
         # 2) Lookup contiguous prefix and stash an extra request whose TP-min truncates to 0.
+        fake_mc.last_lookup_keys.clear()
+        assert store.lookup("req-cold", {"kv": ["p_miss"], "swa": ["p_miss"]}) == 0
+        assert fake_mc.last_lookup_keys == []
+
         req1_keys = ["p0", "p1", "p2", "p_miss", "p3"]
         assert store.lookup("req-1", {"kv": req1_keys, "swa": req1_keys}) == 3
+        # Background batch_get_replica_desc must only query hit prefix keys (never p_miss/p3).
+        store._pending_lookups["req-1"].replicas_future.result(timeout=5.0)
+        assert store.format_key("kv", "p_miss") not in fake_mc.last_lookup_keys
+        assert store.format_key("kv", "p3") not in fake_mc.last_lookup_keys
+        assert store.format_key("kv", "p2") in fake_mc.last_lookup_keys
         assert store.lookup("req-2", {"kv": ["p3", "p4"], "swa": ["p3", "p4"]}) == 2
         assert store.lookup("req-zero", {"kv": ["p0"], "swa": ["p0"]}) == 1
         assert store.lookup("req-cancel", {"kv": ["p0"], "swa": ["p0"]}) == 1
         store.cancel_lookup("req-cancel")
+
+        # Evicted or size-mismatched replica surfaces as RuntimeError at start_load().
+        bad_key = store.format_key("kv", "p_bad_size")
+        fake_mc.inject_host_object(
+            bad_key, torch.zeros(4, dtype=torch.uint8), "127.0.0.1:16639"
+        )
+        fake_mc.inject_host_object(
+            store.format_key("swa", "p_bad_size"),
+            torch.zeros(4, dtype=torch.uint8),
+            "127.0.0.1:16639",
+        )
+        assert store.lookup("req-bad-size", {"kv": ["p_bad_size"], "swa": ["p_bad_size"]}) == 1
+        bad_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
+        with pytest.raises(RuntimeError, match="replica unavailable or size mismatch"):
+            store.start_load(
+                [LoadRequest("req-bad-size", 1, {"kv": bad_tokens, "swa": bad_tokens})]
+            )
+        assert "req-bad-size" not in store._pending_lookups
 
         dst_pages_r1 = [8, 1]
         dst_pages_r2 = [15, 6]
@@ -1040,6 +1083,7 @@ def test_live_official_mooncake_embedded_master_control_client():
                 ["rivus:live:page0"], [buf.data_ptr()], [buf.numel()], prefer_local=True
             )
             assert put_rcs == [0]
+            assert client.batch_exists(["rivus:live:page0", "rivus:live:missing"]) == [True, False]
             hits = client.lookup_replicas(["rivus:live:page0", "rivus:live:missing"])
             assert list(hits.keys()) == ["rivus:live:page0"]
             loc = hits["rivus:live:page0"]

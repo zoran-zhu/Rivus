@@ -8,6 +8,7 @@ import logging
 import threading
 import weakref
 from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -124,12 +125,16 @@ class RivusCache:
         self._offloader: PageOffloader | None = None
         self._cached_layer_layouts: list[Any] | None = None
         self._lookup_lock = threading.Lock()
-        self._pending_lookups: dict[str, dict[str, list[ReplicaLocation]]] = {}
+        self._lookup_executor: ThreadPoolExecutor | None = None
+        self._pending_lookups: dict[str, _PendingLookup] = {}
         self._handle_endpoints: weakref.WeakKeyDictionary[LoadHandle, list[tuple[str, str]]] = (
             weakref.WeakKeyDictionary()
         )
 
         try:
+            self._lookup_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="rivus-lookup"
+            )
             runtime_config = None
             if hardware_profile_path is not None and transport is None:
                 from rivus import _C
@@ -221,7 +226,7 @@ class RivusCache:
         request_id: str,
         keys: Sequence[str] | dict[str, Sequence[str]],
     ) -> int:
-        """Query Mooncake replicas, stash hit locations, and return contiguous hit pages."""
+        """Check contiguous prefix existence and prefetch hit replica descriptors asynchronously."""
         self._ensure_open()
         if not request_id:
             raise ValueError("request_id must not be empty")
@@ -235,31 +240,53 @@ class RivusCache:
             all_scoped.extend(scoped)
 
         assert self._control is not None
-        replicas = self._control.lookup_replicas(all_scoped)
+        exists_flags = self._control.batch_exists(all_scoped)
 
-        contiguous_by_pool: dict[str, list[ReplicaLocation]] = {}
-        for pool_name, scoped in scoped_by_pool.items():
-            expected_bytes = self._pool_meta[pool_name].page_object_bytes
-            hits: list[ReplicaLocation] = []
-            for skey in scoped:
-                loc = replicas.get(skey)
-                if loc is None or loc.size_bytes != expected_bytes:
+        hit_pages: int | None = None
+        offset = 0
+        for scoped in scoped_by_pool.values():
+            pool_flags = exists_flags[offset : offset + len(scoped)]
+            offset += len(scoped)
+            pool_hits = 0
+            for present in pool_flags:
+                if not present:
                     break
-                hits.append(loc)
-            contiguous_by_pool[pool_name] = hits
+                pool_hits += 1
+            hit_pages = pool_hits if hit_pages is None else min(hit_pages, pool_hits)
+        hit_pages = hit_pages or 0
 
-        hit_pages = min((len(h) for h in contiguous_by_pool.values()), default=0)
         with self._lookup_lock:
+            if self._closed or self._lookup_executor is None:
+                raise RuntimeError("RivusCache is closed")
+            old_pending = self._pending_lookups.pop(request_id, None)
+            if old_pending is not None:
+                # Cancel any superseded lookup before enqueuing the replacement on the
+                # single-worker executor so the worker does not start stale work first.
+                old_pending.replicas_future.cancel()
             if hit_pages > 0:
-                self._pending_lookups[request_id] = contiguous_by_pool
-            else:
-                self._pending_lookups.pop(request_id, None)
+                hit_keys_by_pool = {
+                    pool_name: scoped_by_pool[pool_name][:hit_pages]
+                    for pool_name in self._pool_names
+                }
+                hit_scoped = [
+                    key for pool_keys in hit_keys_by_pool.values() for key in pool_keys
+                ]
+                # Fetch replica descriptors for hit pages in the background so this RPC
+                # overlaps with engine request setup and avoids querying missed tail keys.
+                fut = self._lookup_executor.submit(self._control.lookup_replicas, hit_scoped)
+                self._pending_lookups[request_id] = _PendingLookup(
+                    hit_pages=hit_pages,
+                    hit_keys_by_pool=hit_keys_by_pool,
+                    replicas_future=fut,
+                )
         return hit_pages
 
     def cancel_lookup(self, request_id: str) -> None:
         """Discard stashed lookup state for a request that will not be loaded."""
         with self._lookup_lock:
-            self._pending_lookups.pop(request_id, None)
+            pending = self._pending_lookups.pop(request_id, None)
+        if pending is not None:
+            pending.replicas_future.cancel()
 
     def start_load(
         self,
@@ -313,27 +340,31 @@ class RivusCache:
             active_reqs.append((req, norm_indices))
 
         # Validate lookup availability and atomically pop all requests (including hit_pages == 0).
-        stashed: list[
-            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]
-        ] = []
+        popped_active: list[tuple[LoadRequest, dict[str, torch.Tensor], _PendingLookup]] = []
+        discarded_pending: list[_PendingLookup] = []
         with self._lookup_lock:
             for req, norm_indices in active_reqs:
-                locs = self._pending_lookups.get(req.request_id)
-                if locs is None:
+                pending = self._pending_lookups.get(req.request_id)
+                if pending is None:
                     raise KeyError(f"no stashed lookup for request_id {req.request_id!r}")
-                for pool in self._pools:
-                    pool_locs = locs.get(pool.name, [])
-                    if len(pool_locs) < req.hit_pages:
-                        raise ValueError(
-                            f"request {req.request_id!r} hit_pages ({req.hit_pages}) exceeds "
-                            f"looked-up pages ({len(pool_locs)}) for pool {pool.name!r}"
-                        )
-                stashed.append((req, norm_indices, locs))
+                if pending.hit_pages < req.hit_pages:
+                    raise ValueError(
+                        f"request {req.request_id!r} hit_pages ({req.hit_pages}) exceeds "
+                        f"looked-up pages ({pending.hit_pages})"
+                    )
+                popped_active.append((req, norm_indices, pending))
             for req in requests:
-                self._pending_lookups.pop(req.request_id, None)
+                removed = self._pending_lookups.pop(req.request_id, None)
+                if removed is not None and req.hit_pages == 0:
+                    discarded_pending.append(removed)
 
-        if not stashed:
+        for pending in discarded_pending:
+            pending.replicas_future.cancel()
+
+        if not popped_active:
             raise ValueError("all LoadRequests have hit_pages == 0")
+
+        stashed = self._resolve_pending_replicas(popped_active)
 
         dst_indices_lists: dict[str, list[torch.Tensor]] = {p.name: [] for p in self._pools}
         for _, norm_indices, _ in stashed:
@@ -420,11 +451,19 @@ class RivusCache:
             self._offloader = None
 
         with self._lookup_lock:
+            lookup_executor = self._lookup_executor
+            self._lookup_executor = None
+            pending_lookups = list(self._pending_lookups.values())
             self._pending_lookups.clear()
             self._handle_endpoints.clear()
 
+        for pending in pending_lookups:
+            pending.replicas_future.cancel()
+
         first_error: Exception | None = None
         steps = []
+        if lookup_executor is not None:
+            steps.append(lambda: lookup_executor.shutdown(wait=True, cancel_futures=True))
         if offloader is not None:
             steps.append(offloader.close)
         if self._owns_transport and self._transport is not None:
@@ -503,6 +542,40 @@ class RivusCache:
             layer_layouts.append(ll)
         self._cached_layer_layouts = layer_layouts
         return layer_layouts
+
+    def _resolve_pending_replicas(
+        self,
+        popped_active: list[tuple[LoadRequest, dict[str, torch.Tensor], _PendingLookup]],
+    ) -> list[tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]]:
+        stashed: list[
+            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]
+        ] = []
+        try:
+            for req, norm_indices, pending in popped_active:
+                replicas = pending.replicas_future.result()
+                locs_by_pool: dict[str, list[ReplicaLocation]] = {}
+                for pool in self._pools:
+                    expected_bytes = self._pool_meta[pool.name].page_object_bytes
+                    pool_locs: list[ReplicaLocation] = []
+                    for page_idx, skey in enumerate(
+                        pending.hit_keys_by_pool[pool.name][: req.hit_pages]
+                    ):
+                        loc = replicas.get(skey)
+                        if loc is None or loc.size_bytes != expected_bytes:
+                            actual = None if loc is None else loc.size_bytes
+                            raise RuntimeError(
+                                f"replica unavailable or size mismatch for request "
+                                f"{req.request_id!r} pool {pool.name!r} page {page_idx} "
+                                f"(expected_bytes={expected_bytes}, actual={actual})"
+                            )
+                        pool_locs.append(loc)
+                    locs_by_pool[pool.name] = pool_locs
+                stashed.append((req, norm_indices, locs_by_pool))
+        except BaseException:
+            for _, _, pending in popped_active:
+                pending.replicas_future.cancel()
+            raise
+        return stashed
 
     def _build_load_sources(
         self,
@@ -594,6 +667,13 @@ class RivusCache:
                 self._transport.runtime.reset_peer(ep)
             except Exception as reset_exc:
                 logger.warning("RivusCache: reset_peer(%s) failed: %s", ep, reset_exc)
+
+
+@dataclass
+class _PendingLookup:
+    hit_pages: int
+    hit_keys_by_pool: dict[str, list[str]]
+    replicas_future: Future[dict[str, ReplicaLocation]]
 
 
 @dataclass(frozen=True)
