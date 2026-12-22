@@ -7,7 +7,10 @@ external linker factory (see ``README.md``).
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -15,7 +18,17 @@ from typing import Any
 
 import torch
 
-from rivus import KVBuffer, KVPoolSpec, LoadRequest, MooncakeConfig, RingConfig, RivusCache
+from rivus import (
+    ComputeRatePolicy,
+    ComputeTimingSample,
+    ForwardBatchMeta,
+    KVBuffer,
+    KVPoolSpec,
+    LoadRequest,
+    MooncakeConfig,
+    RingConfig,
+    RivusCache,
+)
 
 try:
     from sglang.srt.mem_cache.unified_cache.unified_cache_linker import UnifiedCacheLinker
@@ -78,21 +91,35 @@ class RivusDirectLinker(UnifiedCacheLinker):
             sharding_mode=sharding_mode,
         )
 
+        self._rate_policy = _extract_rate_policy(cfg)
+        self._num_layers = self._bindings[0].spec.num_layers
+        self._device = self._bindings[0].spec.device
+        self._shard_sync_group = (
+            (shard_topo.cpu_group or shard_topo.group) if shard_topo.size > 1 else None
+        )
+        self._is_sharded = shard_topo.size > 1 and any(
+            b.spec.resolve_sharding(shard_topo.size)[0] for b in self._bindings
+        )
+
         if cache is not None:
             self._cache = cache
             self._owns_cache = False
         else:
-            nic = str(cfg.pop("nic", cfg.get("device_name", "")))
+            gpu_idx = 0 if self._device.index is None else int(self._device.index)
+            raw_nic = cfg.pop("nic", cfg.get("device_name", ""))
+            nic = _resolve_rank_nic(raw_nic, gpu_idx)
             if not nic:
                 raise ValueError(
                     "Rivus linker requires 'nic' (or 'device_name') in "
                     "--hicache-storage-backend-extra-config."
                 )
+            cfg["device_name"] = nic
             model_path = _resolve_model_path(server_args)
             namespace = str(cfg.pop("namespace", f"{model_path}:{shard_topo.namespace_suffix}"))
             ring_cfg = _extract_ring_config(cfg)
             rpc_host = str(cfg.pop("rpc_host", "0.0.0.0"))
-            rpc_port = int(cfg.pop("rpc_port", 0))
+            raw_rpc_port = int(cfg.pop("rpc_port", 0))
+            rpc_port = raw_rpc_port + gpu_idx if raw_rpc_port > 0 else 0
             hardware_profile_path = cfg.pop("hardware_profile_path", None)
             packer_max_pages = int(cfg.pop("packer_max_pages", 64))
             max_queued_offloads = int(cfg.pop("max_queued_offloads", 64))
@@ -103,6 +130,7 @@ class RivusDirectLinker(UnifiedCacheLinker):
                 nic=nic,
                 namespace=namespace,
                 tp_group=shard_topo.group if shard_topo.size > 1 else None,
+                rate_policy=self._rate_policy,
                 ring_config=ring_cfg,
                 hardware_profile_path=hardware_profile_path,
                 rpc_host=rpc_host,
@@ -115,6 +143,11 @@ class RivusDirectLinker(UnifiedCacheLinker):
         self.layer_done_counter = _RivusLayerCounter(self._cache)
         self._pending_loads: dict[str, LoadRequest] = {}
         self._pending_offloads: deque[tuple[Any, ...] | None] = deque()
+        self._next_batch_meta: ForwardBatchMeta | None = None
+        self._active_batch_meta: ForwardBatchMeta | None = None
+        self._active_timing: _LayerTimingRecord | None = None
+        self._pending_timings: deque[_LayerTimingRecord] = deque(maxlen=4)
+        self._hook_handles: list[Any] = []
         self._closed = False
 
     @property
@@ -125,6 +158,94 @@ class RivusDirectLinker(UnifiedCacheLinker):
     def transport(self) -> Any:
         """Underlying ``RivusTransport`` (reusable by PD adapters on the same NIC rail)."""
         return self._cache.transport
+
+    @property
+    def rate_policy(self) -> ComputeRatePolicy | None:
+        """Optional ``ComputeRatePolicy`` enabled via ``rate_policy='compute'``."""
+        return self._rate_policy
+
+    def set_next_batch_meta(
+        self,
+        prefix_tokens: Sequence[int],
+        extend_tokens: Sequence[int],
+        total_tokens: int = 0,
+    ) -> None:
+        """Pass upcoming forward batch token counts for the next ``start_layer_wise_loading``."""
+        self._next_batch_meta = _build_batch_meta(prefix_tokens, extend_tokens, total_tokens)
+
+    def attach_model_layers(self, model_layers: Sequence[Any] | None) -> None:
+        """Attach lightweight per-layer timing hooks for online ``ComputeRatePolicy`` sensing."""
+        if self._rate_policy is None or self._hook_handles or not model_layers:
+            return
+        num_layers = min(len(model_layers), self._num_layers)
+        if num_layers <= 0:
+            return
+        for layer_idx in range(num_layers):
+
+            def _make_pre(idx: int) -> Callable[..., None]:
+                def _pre(_mod: Any, _inp: Any) -> None:
+                    if idx == 0:
+                        handle = self.layer_done_counter.active_handle()
+                        if handle is not None:
+                            self._cache.on_first_layer_begin(handle, self._active_batch_meta)
+                    timing = self._active_timing
+                    if timing is not None:
+                        timing.record_start(idx)
+
+                return _pre
+
+            def _make_post(idx: int) -> Callable[..., None]:
+                def _post(_mod: Any, _inp: Any, _out: Any) -> None:
+                    if idx == 0:
+                        handle = self.layer_done_counter.active_handle()
+                        if handle is not None:
+                            self._cache.on_first_layer_end(handle)
+                    timing = self._active_timing
+                    if timing is not None:
+                        timing.record_end(idx)
+
+                return _post
+
+            self._hook_handles.append(
+                model_layers[layer_idx].register_forward_pre_hook(_make_pre(layer_idx))
+            )
+            self._hook_handles.append(
+                model_layers[layer_idx].register_forward_hook(_make_post(layer_idx))
+            )
+
+    def begin_forward(
+        self,
+        prefix_tokens: Sequence[int],
+        extend_tokens: Sequence[int],
+        total_tokens: int = 0,
+    ) -> None:
+        """Arm per-layer online timing before an extend/prefill forward when policy needs data."""
+        self._drain_completed_timings()
+        meta = _build_batch_meta(prefix_tokens, extend_tokens, total_tokens)
+        if meta is None:
+            self._active_batch_meta = None
+            self._active_timing = None
+            self.layer_done_counter.set_active_timing(None)
+            return
+        self._active_batch_meta = meta
+        policy = self._rate_policy
+        if policy is not None and self._hook_handles and policy.needs_sample(meta):
+            num_hooked = len(self._hook_handles) // 2
+            timing = _LayerTimingRecord(meta, num_hooked, self._device)
+        else:
+            timing = None
+        self._active_timing = timing
+        self.layer_done_counter.set_active_timing(timing)
+
+    def end_forward(self) -> None:
+        """Queue any armed timing record and non-blockingly feed finished samples to the policy."""
+        timing = self._active_timing
+        self._active_timing = None
+        self._active_batch_meta = None
+        self.layer_done_counter.set_active_timing(None)
+        if timing is not None and timing.is_complete():
+            self._pending_timings.append(timing)
+        self._drain_completed_timings()
 
     def lookup(self, rid: str, transfers: Sequence[Any]) -> list[int]:
         by_pool = {_pool_key(t.name): t for t in transfers}
@@ -178,16 +299,48 @@ class RivusDirectLinker(UnifiedCacheLinker):
         return removed
 
     def start_layer_wise_loading(self) -> int:
+        batch_meta = self._next_batch_meta
+        self._next_batch_meta = None
         if not self._pending_loads:
             return -1
         requests = list(self._pending_loads.values())
         self._pending_loads.clear()
+        handle = None
+        failed = False
         try:
-            handle = self._cache.start_load(requests)
+            handle = (
+                self._cache.start_load(requests, batch_meta=batch_meta)
+                if batch_meta is not None
+                else self._cache.start_load(requests)
+            )
         except BaseException:
             logger.exception("Rivus start_load failed for %d request(s)", len(requests))
-            return self.layer_done_counter.register(None, failed=True)
-        return self.layer_done_counter.register(handle)
+            failed = True
+
+        if (
+            self._is_sharded
+            and self._shard_sync_group is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            # Sharded wait_layer executes NCCL AllGather in lockstep; agree on start_load
+            # outcome (preferring the CPU Gloo group to avoid syncing the default GPU stream)
+            # so a rank-local failure never orphans sibling ranks in wait_layer.
+            backend = torch.distributed.get_backend(self._shard_sync_group)
+            flag_dev = self._device if backend == "nccl" else torch.device("cpu")
+            ok_flag = torch.tensor([0 if failed else 1], dtype=torch.int32, device=flag_dev)
+            torch.distributed.all_reduce(
+                ok_flag, op=torch.distributed.ReduceOp.MIN, group=self._shard_sync_group
+            )
+            if int(ok_flag.item()) == 0:
+                if handle is not None:
+                    try:
+                        self._cache.cancel_load(handle)
+                    except BaseException:
+                        logger.exception("Rivus cancel_load failed after sibling start_load error")
+                failed = True
+
+        return self.layer_done_counter.register(handle, failed=failed)
 
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         return self.layer_done_counter.finish(counter_index)
@@ -251,6 +404,12 @@ class RivusDirectLinker(UnifiedCacheLinker):
                 if first_error is None:
                     first_error = exc
 
+        self._next_batch_meta = None
+        self._active_batch_meta = None
+        self._active_timing = None
+        self._pending_timings.clear()
+        self.layer_done_counter.set_active_timing(None)
+
         pending_rids = list(self._pending_loads)
         self._pending_loads.clear()
         for rid in pending_rids:
@@ -277,6 +436,14 @@ class RivusDirectLinker(UnifiedCacheLinker):
             self.reset()
         except Exception as exc:
             first_error = exc
+        hook_handles = list(self._hook_handles)
+        self._hook_handles.clear()
+        for hook in hook_handles:
+            try:
+                hook.remove()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
         if self._owns_cache:
             try:
                 self._cache.close()
@@ -285,6 +452,28 @@ class RivusDirectLinker(UnifiedCacheLinker):
                     first_error = exc
         if first_error is not None:
             raise first_error
+
+    def _drain_completed_timings(self) -> None:
+        policy = self._rate_policy
+        if policy is None:
+            self._pending_timings.clear()
+            return
+        while self._pending_timings and self._pending_timings[0].is_ready():
+            record = self._pending_timings.popleft()
+            layer_ms = record.pure_layer_ms()
+            if layer_ms is None:
+                continue
+            try:
+                policy.observe(
+                    ComputeTimingSample(
+                        prefix_tokens=record.meta.prefix_tokens,
+                        extend_tokens=record.meta.extend_tokens,
+                        layer_ms=layer_ms,
+                        total_tokens=record.meta.total_tokens or None,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Rivus ComputeRatePolicy.observe failed: %s", exc)
 
     def _extract_page_ids(self, indices: torch.Tensor, device: torch.device) -> torch.Tensor:
         slots = indices.detach().to(device="cpu", dtype=torch.int64).flatten()
@@ -335,19 +524,37 @@ def build_kv_pool_specs(
         buffers = [KVBuffer(kv_tensors, mapping, rows_per_page=page_tokens)]
         index_buf = getattr(kvcache, "index_k_with_scale_buffer", None)
         if index_buf:
-            idx_tensors = list(index_buf)
+            raw_idx_tensors = list(index_buf)
             skip_flags = getattr(kvcache, "skip_topk_layers", None)
-            if skip_flags is not None:
-                active = [layer for layer, skip in enumerate(skip_flags) if not skip]
-                idx_mapping = {layer: phys for phys, layer in enumerate(active)}
+            if len(raw_idx_tensors) == num_layers:
+                active = [
+                    layer
+                    for layer, tensor in enumerate(raw_idx_tensors)
+                    if tensor.shape[0] > 0 and (skip_flags is None or not skip_flags[layer])
+                ]
+                idx_tensors = [raw_idx_tensors[layer] for layer in active]
             else:
-                idx_mapping = {layer: layer for layer in range(len(idx_tensors))}
-            rows_per_page = (
-                1
-                if idx_tensors[0].shape[0] * page_tokens == kv_tensors[0].shape[0]
-                else page_tokens
-            )
-            buffers.append(KVBuffer(idx_tensors, idx_mapping, rows_per_page=rows_per_page))
+                active = (
+                    [layer for layer in range(num_layers) if not skip_flags[layer]]
+                    if skip_flags is not None
+                    else list(range(len(raw_idx_tensors)))
+                )
+                paired = [
+                    (layer, tensor)
+                    for layer, tensor in zip(active, raw_idx_tensors)
+                    if tensor.shape[0] > 0
+                ]
+                active = [layer for layer, _ in paired]
+                idx_tensors = [tensor for _, tensor in paired]
+            if active:
+                idx_mapping = {layer: phys for phys, layer in enumerate(active)}
+                rows_per_page = (
+                    1
+                    if hasattr(kvcache, "index_key_cache")
+                    or idx_tensors[0].shape[0] * page_tokens == kv_tensors[0].shape[0]
+                    else page_tokens
+                )
+                buffers.append(KVBuffer(idx_tensors, idx_mapping, rows_per_page=rows_per_page))
         return [
             KVPoolSpec(
                 name="kv",
@@ -376,6 +583,9 @@ class _ParallelTopology:
     attn_dp_size: int
     dsa_layer_split: bool
     cp_tp_group_sharing: bool
+    attn_tp_cpu_group: Any = None
+    attn_cp_cpu_group: Any = None
+    tp_cpu_group: Any = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +596,7 @@ class _ShardTopology:
     rank_replicated: bool
     namespace_suffix: str
     offload_owner_eligible: bool = True
+    cpu_group: Any = None
 
 
 @dataclass(frozen=True)
@@ -394,6 +605,78 @@ class _PoolBinding:
     source_pool: str
     offload_owner: bool
     index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None
+
+
+class _LayerTimingRecord:
+    """Per-batch layer timing events that subtract Prefix wait_layer stall bubbles."""
+
+    def __init__(self, meta: ForwardBatchMeta, num_layers: int, device: torch.device) -> None:
+        self.meta = meta
+        self._num_layers = num_layers
+        self._device = device
+        self._use_cuda = device.type == "cuda"
+        self._start: list[Any] = [None] * num_layers
+        self._end: list[Any] = [None] * num_layers
+        self._wait_begin: list[Any] = [None] * num_layers
+        self._wait_end: list[Any] = [None] * num_layers
+
+    def _stamp(self) -> Any:
+        if self._use_cuda:
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record(torch.cuda.current_stream(self._device))
+            return ev
+        return time.perf_counter() * 1e3
+
+    def _elapsed_ms(self, begin: Any, end: Any) -> float:
+        if self._use_cuda:
+            return float(begin.elapsed_time(end))
+        return float(end - begin)
+
+    def record_start(self, layer: int) -> None:
+        if 0 <= layer < self._num_layers:
+            self._start[layer] = self._stamp()
+
+    def record_wait_begin(self, layer: int) -> None:
+        # Record only the first wait per layer; multi-buffer pools (e.g. DSA indexer + KV)
+        # call wait_until twice for the same layer, and the second wait is already satisfied.
+        if 0 <= layer < self._num_layers and self._wait_begin[layer] is None:
+            self._wait_begin[layer] = self._stamp()
+
+    def record_wait_end(self, layer: int) -> None:
+        if (
+            0 <= layer < self._num_layers
+            and self._wait_begin[layer] is not None
+            and self._wait_end[layer] is None
+        ):
+            self._wait_end[layer] = self._stamp()
+
+    def record_end(self, layer: int) -> None:
+        if 0 <= layer < self._num_layers:
+            self._end[layer] = self._stamp()
+
+    def is_complete(self) -> bool:
+        return all(s is not None and e is not None for s, e in zip(self._start, self._end))
+
+    def is_ready(self) -> bool:
+        last = self._end[-1] if self._end else None
+        if last is None:
+            return False
+        return bool(last.query()) if self._use_cuda else True
+
+    def pure_layer_ms(self) -> tuple[float, ...] | None:
+        if not self.is_complete():
+            return None
+        durations: list[float] = []
+        for idx in range(self._num_layers):
+            wb, we = self._wait_begin[idx], self._wait_end[idx]
+            if wb is not None and we is not None:
+                ms = self._elapsed_ms(self._start[idx], wb) + self._elapsed_ms(we, self._end[idx])
+            else:
+                ms = self._elapsed_ms(self._start[idx], self._end[idx])
+            if not math.isfinite(ms) or ms <= 0.0:
+                return None
+            durations.append(ms)
+        return tuple(durations)
 
 
 class _RivusLayerCounter:
@@ -405,6 +688,7 @@ class _RivusLayerCounter:
         self.consumer_index = -1
         self._handles: dict[int, Any] = {}
         self._failed: set[int] = set()
+        self._active_timing: _LayerTimingRecord | None = None
 
     def register(self, handle: Any | None, *, failed: bool = False) -> int:
         idx = self._next_index
@@ -418,6 +702,15 @@ class _RivusLayerCounter:
     def set_consumer(self, index: int) -> None:
         self.consumer_index = index
 
+    def set_active_timing(self, timing: _LayerTimingRecord | None) -> None:
+        self._active_timing = timing
+
+    def active_handle(self) -> Any | None:
+        idx = self.consumer_index
+        if idx < 0 or idx in self._failed:
+            return None
+        return self._handles.get(idx)
+
     def wait_until(self, threshold: int) -> None:
         idx = self.consumer_index
         if idx < 0 or idx in self._failed:
@@ -425,12 +718,18 @@ class _RivusLayerCounter:
         handle = self._handles.get(idx)
         if handle is None:
             return
+        timing = self._active_timing
+        if timing is not None:
+            timing.record_wait_begin(threshold)
         # Never raise into forward; record failure so finish_loads aborts across TP ranks.
         try:
             self._cache.wait_layer(handle, threshold)
         except BaseException:
             self._failed.add(idx)
             logger.exception("Rivus layer-wise wait failed at layer %d", threshold)
+        finally:
+            if timing is not None:
+                timing.record_wait_end(threshold)
 
     def finish(self, index: int) -> bool:
         handle = self._handles.pop(index, None)
@@ -473,9 +772,34 @@ def _record_ready_event(device: torch.device) -> torch.cuda.Event | None:
     return event
 
 
+def _extract_rate_policy(cfg: dict[str, Any]) -> ComputeRatePolicy | None:
+    mode = str(cfg.pop("rate_policy", "unlimited")).strip().lower()
+    if mode in ("", "unlimited", "none"):
+        return None
+    if mode != "compute":
+        raise ValueError(f"unsupported Rivus rate_policy {mode!r}; expected 'unlimited'/'compute'")
+    float_keys = ("wait_budget_ms", "rate_margin", "converge_rel_err", "outlier_rel_err", "decay")
+    int_keys = ("max_samples", "converge_samples", "drift_probe_interval")
+    kwargs: dict[str, Any] = {}
+    for k in float_keys:
+        if k in cfg:
+            kwargs[k] = float(cfg.pop(k))
+    for k in int_keys:
+        if k in cfg:
+            kwargs[k] = int(cfg.pop(k))
+    return ComputeRatePolicy(**kwargs)
+
+
 def _extract_ring_config(cfg: dict[str, Any]) -> RingConfig | None:
+    from rivus.mooncake_control import parse_byte_size
+
     keys = ("ring_bytes", "ring_slots", "max_pages")
-    kwargs = {k: int(cfg.pop(k)) for k in keys if k in cfg}
+    kwargs: dict[str, Any] = {}
+    for k in keys:
+        if k not in cfg:
+            continue
+        raw = cfg.pop(k)
+        kwargs[k] = parse_byte_size(raw) if k == "ring_bytes" else int(raw)
     return RingConfig(**kwargs) if kwargs else None
 
 
@@ -492,31 +816,53 @@ def _group_rank_and_size(group: Any, fallback_rank: int, fallback_size: int) -> 
     return fallback_rank, fallback_size
 
 
-def _coordinator_device_group(coord: Any) -> Any:
+def _build_batch_meta(
+    prefix_tokens: Sequence[int],
+    extend_tokens: Sequence[int],
+    total_tokens: int = 0,
+) -> ForwardBatchMeta | None:
+    if not extend_tokens or len(prefix_tokens) != len(extend_tokens):
+        return None
+    return ForwardBatchMeta(
+        prefix_tokens=tuple(int(p) for p in prefix_tokens),
+        extend_tokens=tuple(int(e) for e in extend_tokens),
+        total_tokens=(
+            int(total_tokens) if total_tokens > 0 else sum(int(e) for e in extend_tokens)
+        ),
+    )
+
+
+def _coordinator_group(coord: Any, attr: str) -> Any:
     if coord is None:
         return None
-    return getattr(coord, "device_group", None)
+    return getattr(coord, attr, None)
 
 
 def _resolve_parallel_topology(params: Any, server_args: Any) -> _ParallelTopology:
-    """Resolve SGLang attention TP/CP/DP topology and NCCL device groups."""
+    """Resolve SGLang attention TP/CP/DP topology and NCCL/Gloo process groups."""
     try:
         from sglang.srt.runtime_context import get_parallel
 
         p = get_parallel()
+        attn_tp_coord = getattr(p, "attn_tp_group", None)
+        attn_cp_coord = getattr(p, "attn_cp_group", None)
+        tp_coord = getattr(p, "tp_group", None)
         return _ParallelTopology(
-            attn_tp_group=_coordinator_device_group(getattr(p, "attn_tp_group", None)),
+            attn_tp_group=_coordinator_group(attn_tp_coord, "device_group"),
             attn_tp_rank=int(getattr(p, "attn_tp_rank", 0) or 0),
             attn_tp_size=int(getattr(p, "attn_tp_size", 1) or 1),
-            attn_cp_group=_coordinator_device_group(getattr(p, "attn_cp_group", None)),
+            attn_cp_group=_coordinator_group(attn_cp_coord, "device_group"),
             attn_cp_rank=int(getattr(p, "attn_cp_rank", 0) or 0),
             attn_cp_size=int(getattr(p, "attn_cp_size", 1) or 1),
-            tp_group=_coordinator_device_group(getattr(p, "tp_group", None)),
+            tp_group=_coordinator_group(tp_coord, "device_group"),
             tp_rank=int(getattr(p, "tp_rank", 0) or 0),
             tp_size=int(getattr(p, "tp_size", 1) or 1),
             attn_dp_size=int(getattr(p, "attn_dp_size", 1) or 1),
             dsa_layer_split=bool(getattr(p, "enable_dsa_cache_layer_split", False)),
             cp_tp_group_sharing=bool(getattr(p, "enable_cp_tp_group_sharing", False)),
+            attn_tp_cpu_group=_coordinator_group(attn_tp_coord, "cpu_group"),
+            attn_cp_cpu_group=_coordinator_group(attn_cp_coord, "cpu_group"),
+            tp_cpu_group=_coordinator_group(tp_coord, "cpu_group"),
         )
     except Exception:
         pass
@@ -566,6 +912,7 @@ def _select_shard_topology(
             size=topo.attn_tp_size,
             rank_replicated=base_rank_replicated,
             namespace_suffix=f"cp{topo.attn_cp_rank}:pp{pp_rank}",
+            cpu_group=topo.attn_tp_cpu_group,
         )
 
     if topo.attn_cp_size > 1:
@@ -582,6 +929,7 @@ def _select_shard_topology(
                 size=topo.attn_cp_size,
                 rank_replicated=True,
                 namespace_suffix=suffix,
+                cpu_group=topo.attn_cp_cpu_group,
             )
         if topo.attn_tp_size == 1:
             return _ShardTopology(
@@ -590,6 +938,7 @@ def _select_shard_topology(
                 size=topo.attn_cp_size,
                 rank_replicated=True,
                 namespace_suffix=f"pp{pp_rank}",
+                cpu_group=topo.attn_cp_cpu_group,
             )
         if topo.attn_dp_size == 1 and topo.tp_size == topo.attn_cp_size * topo.attn_tp_size:
             return _ShardTopology(
@@ -598,6 +947,7 @@ def _select_shard_topology(
                 size=topo.tp_size,
                 rank_replicated=True,
                 namespace_suffix=f"pp{pp_rank}",
+                cpu_group=topo.tp_cpu_group,
             )
         # Three-axis DP > 1, CP > 1, attn_tp > 1: shard across CP and offload only from attn_tp 0.
         return _ShardTopology(
@@ -607,6 +957,7 @@ def _select_shard_topology(
             rank_replicated=True,
             namespace_suffix=f"pp{pp_rank}",
             offload_owner_eligible=(topo.attn_tp_rank == 0),
+            cpu_group=topo.attn_cp_cpu_group,
         )
 
     return _ShardTopology(
@@ -615,6 +966,7 @@ def _select_shard_topology(
         size=topo.attn_tp_size,
         rank_replicated=base_rank_replicated,
         namespace_suffix=f"pp{pp_rank}",
+        cpu_group=topo.attn_tp_cpu_group,
     )
 
 
@@ -752,3 +1104,30 @@ def _buffers_from_device_entry(entry: Any) -> list[KVBuffer]:
             if mapping:
                 buffers.append(KVBuffer(list(component), mapping, rows_per_page))
     return buffers
+
+
+def _resolve_rank_nic(raw: Any, device_index: int) -> str:
+    """Resolve a single NIC name for ``device_index`` from a string, JSON map, dict, or list."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ""
+        if text.startswith("{") or text.startswith("["):
+            return _resolve_rank_nic(json.loads(text), device_index)
+        if "," in text:
+            parts = [part.strip() for part in text.split(",") if part.strip()]
+            return parts[device_index % len(parts)] if parts else ""
+        return text
+    if isinstance(raw, dict):
+        if str(device_index) in raw:
+            return str(raw[str(device_index)]).strip()
+        if device_index in raw:
+            return str(raw[device_index]).strip()
+        raise ValueError(f"no NIC entry for GPU device index {device_index} in {raw!r}")
+    if isinstance(raw, Sequence):
+        if not raw:
+            return ""
+        return str(raw[device_index % len(raw)]).strip()
+    return str(raw).strip()

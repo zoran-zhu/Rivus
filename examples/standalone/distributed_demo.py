@@ -32,7 +32,7 @@ from rivus import (
 _PREFIX_SRC_PAGES = [0, 2, 3]
 _PREFIX_DST_PAGES = [5, 6, 7]
 _PD_SRC_PAGES = [1, 4]
-_PD_DST_PAGES = [2, 6]
+_PD_DST_PAGES = [2, 4]
 
 
 def build_pool(
@@ -111,7 +111,7 @@ def run_prefill(args: argparse.Namespace) -> None:
                 cache.transport.register_memory(int(st.data_ptr()), int(st.nbytes()))
 
         # 3. Coordinate with Node B over a minimal TCP socket for PD slice addresses.
-        with socket.create_server((args.coord_host, args.coord_port), reuse_address=True) as srv:
+        with socket.create_server((args.coord_host, args.coord_port)) as srv:
             conn, peer_addr = srv.accept()
             with conn:
                 print(f"[Prefill] Connected to Decode peer {peer_addr}")

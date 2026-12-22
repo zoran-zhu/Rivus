@@ -78,9 +78,11 @@ class _InMemoryMooncakeStore:
     def get_hostname(self) -> str:
         return self._segment_name
 
-    def put(self, key: str, value: bytes) -> int:
+    def put(self, key: str, value: bytes, config: Any = None) -> int:
         with self._lock:
             self._kv_bytes[key] = bytes(value)
+            if config is not None:
+                self.last_put_configs.append(config)
         return 0
 
     def get(self, key: str) -> bytes:
@@ -249,6 +251,10 @@ def test_mooncake_control_client_peer_discovery_and_replica_selection():
         assert client.transport_endpoint == "10.0.0.1:16639"
 
         client.publish_peer("10.0.0.1:23000", 11, 22)
+        assert fake_store.last_put_configs
+        pub_cfg = fake_store.last_put_configs[-1]
+        assert pub_cfg.preferred_segments == ["10.0.0.1:13795"]
+        assert getattr(pub_cfg, "with_hard_pin", False) is True
         peer = client.resolve_peer("10.0.0.1:16639")
         assert peer == PeerEndpoint("10.0.0.1:16639", "10.0.0.1:23000", 11, 22)
 
@@ -1158,3 +1164,132 @@ def test_sglang_rivus_linker_pool_specs_and_lifecycle():
         ("finish_load", "load-handle-0"),
         ("offload", "kv", ["h2"], [2]),
     ]
+
+
+def test_sglang_rivus_linker_online_compute_rate_policy_and_stall_subtraction():
+    import time as _time
+    from types import SimpleNamespace
+
+    from examples.sglang.rivus_linker import RivusDirectLinker
+    from rivus import ComputeRatePolicy, ForwardBatchMeta
+
+    class _FakeCache:
+        def __init__(self) -> None:
+            self.started_metas: list[ForwardBatchMeta | None] = []
+            self.first_layer_begins = 0
+            self.first_layer_ends = 0
+            self.wait_sleep_s = 0.0
+
+        def start_load(self, reqs, batch_meta=None):
+            self.started_metas.append(batch_meta)
+            return ("handle", len(reqs))
+
+        def wait_layer(self, _handle, _layer):
+            if self.wait_sleep_s > 0:
+                _time.sleep(self.wait_sleep_s)
+
+        def finish_load(self, _handle):
+            return None
+
+        def on_first_layer_begin(self, _handle, _meta=None):
+            self.first_layer_begins += 1
+
+        def on_first_layer_end(self, _handle):
+            self.first_layer_ends += 1
+
+        def cancel_lookup(self, _rid):
+            return None
+
+        def cancel_load(self, _handle):
+            return None
+
+        def close(self):
+            return None
+
+    k_bufs = [torch.zeros((16, 4), dtype=torch.float16) for _ in range(2)]
+    v_bufs = [torch.zeros((16, 4), dtype=torch.float16) for _ in range(2)]
+    kvcache = SimpleNamespace(k_buffer=k_bufs, v_buffer=v_bufs)
+    params = SimpleNamespace(
+        page_size=4,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kvcache),
+        attn_tp_cache_group=None,
+        tp_cache_group=None,
+        attn_cp_rank=0,
+        pp_rank=0,
+    )
+    server_args = SimpleNamespace(tp_size=1, model_path="test/model")
+    fake_cache = _FakeCache()
+
+    linker = RivusDirectLinker(
+        server_args,
+        params,
+        cache=fake_cache,
+        extra_config={
+            "rate_policy": "compute",
+            "converge_samples": 4,
+            "converge_rel_err": 10.0,
+            "outlier_rel_err": 10.0,
+        },
+    )
+    assert isinstance(linker.rate_policy, ComputeRatePolicy)
+
+    class _DummyLayer(torch.nn.Module):
+        def __init__(self, idx: int, counter: Any) -> None:
+            super().__init__()
+            self.idx = idx
+            self.counter = counter
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            _time.sleep(0.002)
+            self.counter.wait_until(self.idx)
+            _time.sleep(0.002)
+            return x
+
+    layers = torch.nn.ModuleList([_DummyLayer(i, linker.layer_done_counter) for i in range(2)])
+    linker.attach_model_layers(layers)
+    assert len(linker._hook_handles) == 4
+
+    # 1) set_next_batch_meta forwards ForwardBatchMeta into RivusCache.start_load.
+    linker.set_next_batch_meta([4096], [1000])
+    req_t = SimpleNamespace(name="kv", keys=["k0"], device_indices=torch.arange(4))
+    assert linker.load("r1", [req_t])
+    cidx = linker.start_layer_wise_loading()
+    assert fake_cache.started_metas[-1] == ForwardBatchMeta(
+        prefix_tokens=(4096,), extend_tokens=(1000,), total_tokens=1000
+    )
+
+    # 2) Forward with heavy simulated wait_layer stall (25 ms) subtracts stall from layer_ms.
+    linker.layer_done_counter.set_consumer(cidx)
+    fake_cache.wait_sleep_s = 0.025
+    x = torch.zeros(1)
+    linker.begin_forward([4096], [1000])
+    timing = linker._active_timing
+    assert timing is not None
+    for layer in layers:
+        x = layer(x)
+    pure_ms = timing.pure_layer_ms()
+    assert pure_ms is not None
+    assert all(1.0 <= ms < 15.0 for ms in pure_ms), f"stall was not subtracted: {pure_ms}"
+    linker.end_forward()
+    assert fake_cache.first_layer_begins == 1 and fake_cache.first_layer_ends == 1
+    assert linker.finish_layer_wise_loading(cidx) is True
+    assert linker.rate_policy.sample_count == 1
+
+    # 3) Feed 3 more diverse shapes to reach rank 4 and converge; subsequent in-domain skip.
+    fake_cache.wait_sleep_s = 0.0
+    linker.layer_done_counter.set_consumer(-1)
+    for prefixes, extends in [([0], [1000]), ([0], [4000]), ([16384], [2000])]:
+        linker.begin_forward(prefixes, extends)
+        for layer in layers:
+            x = layer(x)
+        linker.end_forward()
+
+    assert linker.rate_policy.fitted and linker.rate_policy.converged
+    linker.begin_forward([4096], [1000])
+    assert linker._active_timing is None
+    linker.end_forward()
+
+    # 4) close() removes all attached forward hooks cleanly and is idempotent.
+    linker.close()
+    assert linker._hook_handles == []
+    linker.close()
