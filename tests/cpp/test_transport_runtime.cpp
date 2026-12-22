@@ -523,5 +523,70 @@ TEST(TransportRuntimeTest, DirectPushLazyGather) {
     EXPECT_EQ(backend->active_batches(), 0u);
 }
 
+TEST(TransportRuntimeTest, BackendHostBufferLifecycle) {
+    auto backend = std::make_shared<MockRdmaBackend>("ascend:npu0");
+    backend->EnableCustomHostAlloc();
+    backend->AddNic(NicDeviceInfo{"npu0", 0, 2});
+
+    auto cfg = MakeTestConfig();
+    // 18 chunks with 4 workers & 2 chunks/block aligns pool_chunks down to 16 (lcm(2, 4) = 4).
+    cfg.gather.num_workers = 4;
+    cfg.gather.pool_bytes = 18 * 1024;
+    cfg.gather.chunks_per_block = 2;
+
+    {
+        TransportRuntime runtime(backend, cfg);
+        std::vector<uint8_t> page(4096);
+        for (size_t i = 0; i < page.size(); ++i) {
+            page[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+        }
+        ASSERT_TRUE(runtime
+                .RegisterSourceRegion(reinterpret_cast<uint64_t>(page.data()), page.size(),
+                    /*register_mr=*/false)
+                .ok());
+
+        SourcePages source;
+        source.expected_epoch = runtime.source_epoch();
+        source.layout.components = {
+            ComponentPages{{reinterpret_cast<uint64_t>(page.data())}, page.size()}};
+        source.layout.layer_layouts = {
+            KVLayerLayout{{ComponentSlice{0, 0, 2048, 256, 256}}},
+            KVLayerLayout{{ComponentSlice{0, 2048, 2048, 256, 256}}},
+        };
+
+        std::vector<uint8_t> device_ring(4096, 0);
+        std::vector<std::atomic<uint64_t>> flags(4);
+        for (auto& f : flags) f.store(0);
+        ReceiveRing target;
+        target.receiver_endpoint = "ascend:npu0";
+        target.ring_base_addr = reinterpret_cast<uint64_t>(device_ring.data());
+        target.doorbell_base_addr = reinterpret_cast<uint64_t>(flags.data());
+        target.ring_slots = 2;
+        target.slot_bytes = 2048;
+
+        auto reply = runtime.StartGatherPushSession(
+            GatherPushRequest{source, target, "npu0", kUnlimitedRate});
+        ASSERT_TRUE(reply.has_value()) << reply.status().message();
+        EXPECT_EQ(backend->alloc_host_calls(), 1u);
+        EXPECT_EQ(backend->live_host_buffers(), 1u);
+        EXPECT_EQ(backend->last_alloc_numa(), 2);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (flags[1].load(std::memory_order_acquire) != 2) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        EXPECT_EQ(device_ring, page);
+        EXPECT_TRUE(runtime.EndSession(reply->session_id).ok());
+    }
+
+    // UnregisterMemory must precede FreeHostBuffer and all host arenas must be freed.
+    EXPECT_FALSE(backend->freed_while_registered());
+    EXPECT_EQ(backend->free_host_calls(), 1u);
+    EXPECT_EQ(backend->live_host_buffers(), 0u);
+    EXPECT_EQ(backend->registered_mr_count(), 0u);
+    EXPECT_EQ(backend->active_batches(), 0u);
+}
+
 }  // namespace
 }  // namespace rivus

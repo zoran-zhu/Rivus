@@ -61,10 +61,8 @@ TEST(KVGatherTest, ContiguousAndStrided) {
     EXPECT_EQ(chunks.LayerBytes(0), 2 * kNumPages * kPageBytes);
     EXPECT_EQ(chunks.LayerBytes(1), 2 * kNumPages * kPageBytes);
 
-    for (bool use_avx : {false, true}) {
-#if defined(__x86_64__)
-        if (use_avx && !__builtin_cpu_supports("avx512f")) continue;
-#endif
+    for (bool use_vec : {false, true}) {
+        if (use_vec && !HostSupportsVectorCopy(true)) continue;
         for (size_t l = 0; l < kNumLayers; ++l) {
             const size_t layer_bytes = chunks.LayerBytes(l);
             std::vector<uint8_t> gathered(layer_bytes, 0);
@@ -74,7 +72,7 @@ TEST(KVGatherTest, ContiguousAndStrided) {
                 const size_t off = (c - start_chunk) * kChunkBytes;
                 const size_t sz = std::min(kChunkBytes, layer_bytes - off);
                 CopyGatherChunk(
-                    layout, l, off, sz, reinterpret_cast<char*>(gathered.data() + off), use_avx);
+                    layout, l, off, sz, reinterpret_cast<char*>(gathered.data() + off), use_vec);
             }
 
             // Build expected output: component 0 pages then component 1 pages.
@@ -90,6 +88,64 @@ TEST(KVGatherTest, ContiguousAndStrided) {
                 }
             }
             EXPECT_EQ(gathered, expected);
+        }
+    }
+}
+
+TEST(KVGatherTest, StridedVectorRowSizes) {
+    // Exercise 64B, 256B, 576B (MLA latent + RoPE), and 300B (non-64B tail) strided rows across
+    // unaligned chunk cuts for both scalar and SIMD (AVX-512 / NEON) paths.
+    constexpr size_t kRowsPerPage = 5;
+    constexpr size_t kNumPages = 3;
+    for (const size_t row_bytes : {size_t{64}, size_t{256}, size_t{576}, size_t{300}}) {
+        const size_t stride_bytes = row_bytes + 128;
+        const size_t slice_bytes = kRowsPerPage * row_bytes;
+        const size_t obj_bytes = kRowsPerPage * stride_bytes + 64;
+
+        std::vector<std::vector<uint8_t>> pages(kNumPages, std::vector<uint8_t>(obj_bytes));
+        for (size_t p = 0; p < kNumPages; ++p) {
+            for (size_t i = 0; i < obj_bytes; ++i) {
+                pages[p][i] = static_cast<uint8_t>((p * 73 + i * 19 + row_bytes) & 0xFF);
+            }
+        }
+
+        GatherLayout layout;
+        layout.components.resize(1);
+        layout.components[0].object_bytes = obj_bytes;
+        for (const auto& p : pages) {
+            layout.components[0].addrs.push_back(reinterpret_cast<uint64_t>(p.data()));
+        }
+        layout.layer_layouts.resize(1);
+        layout.layer_layouts[0].slices.push_back(ComponentSlice{
+            /*component=*/0,
+            /*source_offset_bytes=*/32,
+            /*slice_bytes=*/slice_bytes,
+            /*row_bytes=*/row_bytes,
+            /*source_stride_bytes=*/stride_bytes,
+        });
+
+        constexpr size_t kChunkBytes = 701;
+        GatherChunkLayout chunks(layout, kChunkBytes);
+        const size_t layer_bytes = chunks.LayerBytes(0);
+
+        std::vector<uint8_t> expected;
+        expected.reserve(layer_bytes);
+        for (size_t p = 0; p < kNumPages; ++p) {
+            for (size_t r = 0; r < kRowsPerPage; ++r) {
+                const auto* base = pages[p].data() + 32 + r * stride_bytes;
+                expected.insert(expected.end(), base, base + row_bytes);
+            }
+        }
+
+        for (bool use_vec : {false, HostSupportsVectorCopy(true)}) {
+            std::vector<uint8_t> gathered(layer_bytes, 0);
+            for (size_t c = 0; c < chunks.total_chunks(); ++c) {
+                const size_t off = c * kChunkBytes;
+                const size_t sz = std::min(kChunkBytes, layer_bytes - off);
+                CopyGatherChunk(
+                    layout, 0, off, sz, reinterpret_cast<char*>(gathered.data() + off), use_vec);
+            }
+            EXPECT_EQ(gathered, expected) << "row_bytes=" << row_bytes << " use_vec=" << use_vec;
         }
     }
 }

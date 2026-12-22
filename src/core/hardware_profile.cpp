@@ -595,12 +595,21 @@ std::string ReadLine(const std::filesystem::path& path) {
 
 std::string DetectCpuModel() {
     std::ifstream cpuinfo("/proc/cpuinfo");
+    std::string hardware;
+    std::string implementer;
+    std::string part;
     for (std::string line; std::getline(cpuinfo, line);) {
-        if (line.rfind("model name", 0) != 0) continue;
         const auto colon = line.find(':');
-        if (colon != std::string::npos) return Trim(line.substr(colon + 1));
-        break;
+        if (colon == std::string::npos) continue;
+        const std::string key = Trim(line.substr(0, colon));
+        const std::string val = Trim(line.substr(colon + 1));
+        if (key == "model name" && !val.empty()) return val;
+        if (key == "Hardware" && hardware.empty() && !val.empty()) hardware = val;
+        if (key == "CPU implementer" && implementer.empty() && !val.empty()) implementer = val;
+        if (key == "CPU part" && part.empty() && !val.empty()) part = val;
     }
+    if (!hardware.empty()) return hardware;
+    if (!implementer.empty() && !part.empty()) return "arm64:" + implementer + ":" + part;
     return {};
 }
 

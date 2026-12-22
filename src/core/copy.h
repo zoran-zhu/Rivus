@@ -134,6 +134,10 @@ inline bool MaxSliceEnd(const ComponentSlice& slice, uint64_t* end_offset) noexc
     return true;
 }
 
+// Returns true when vector copy is enabled in config and supported on the host CPU
+// (AVX-512 on x86_64, NEON on aarch64).
+bool HostSupportsVectorCopy(bool config_enabled) noexcept;
+
 // Copies [offset, offset + bytes) of `layer` from scattered page addresses into `destination`.
 void CopyGatherChunk(const GatherLayout& layout, size_t layer, size_t offset, size_t bytes,
     char* destination, bool vector_copy);

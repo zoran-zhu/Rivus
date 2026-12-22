@@ -16,6 +16,10 @@
 #include "rivus/backends/mooncake.h"
 #endif
 
+#ifdef RIVUS_WITH_ASCEND
+#include "rivus/backends/ascend.h"
+#endif
+
 namespace py = pybind11;
 
 namespace {
@@ -252,6 +256,35 @@ PYBIND11_MODULE(_C, m) {
             return backend;
         },
         py::arg("engine_ptr"));
+#endif
+
+#ifdef RIVUS_WITH_ASCEND
+    py::class_<rivus::AscendBackendConfig>(m, "AscendBackendConfig")
+        .def(py::init<>())
+        .def_readwrite("device_id", &rivus::AscendBackendConfig::device_id)
+        .def_readwrite("numa_node", &rivus::AscendBackendConfig::numa_node)
+        .def_readwrite("rail_name", &rivus::AscendBackendConfig::rail_name)
+        .def_readwrite("event_pool_size", &rivus::AscendBackendConfig::event_pool_size)
+        .def_readwrite("set_device_retry_ms", &rivus::AscendBackendConfig::set_device_retry_ms)
+        .def_readwrite("urma_enabled", &rivus::AscendBackendConfig::urma_enabled)
+        .def_readwrite("urma_device_name", &rivus::AscendBackendConfig::urma_device_name)
+        .def_readwrite("urma_eid_index", &rivus::AscendBackendConfig::urma_eid_index)
+        .def_readwrite("urma_bind_host", &rivus::AscendBackendConfig::urma_bind_host)
+        .def_readwrite("urma_listen_port", &rivus::AscendBackendConfig::urma_listen_port)
+        .def_readwrite("urma_advertise_host", &rivus::AscendBackendConfig::urma_advertise_host)
+        .def_readwrite("urma_jfs_depth", &rivus::AscendBackendConfig::urma_jfs_depth)
+        .def_readwrite("urma_jfr_depth", &rivus::AscendBackendConfig::urma_jfr_depth)
+        .def_readwrite("urma_jfc_depth", &rivus::AscendBackendConfig::urma_jfc_depth)
+        .def_readwrite(
+            "urma_connect_timeout_ms", &rivus::AscendBackendConfig::urma_connect_timeout_ms);
+
+    m.def(
+        "create_ascend_backend",
+        [](const rivus::AscendBackendConfig& config) {
+            py::gil_scoped_release release;
+            return UnwrapOrThrow(rivus::CreateAscendBackend(config));
+        },
+        py::arg("config") = rivus::AscendBackendConfig{});
 #endif
 
     py::class_<rivus::TransportRuntime, std::shared_ptr<rivus::TransportRuntime>>(

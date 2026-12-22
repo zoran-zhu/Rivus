@@ -65,6 +65,18 @@ public:
 
     virtual std::string LocalEndpoint() const = 0;
 
+    // Optional backend-owned host staging buffer allocator (e.g. SVM-pinned memory on Ascend).
+    // Returning nullptr falls back to the runtime's default NUMA/aligned host allocator.
+    virtual void* AllocHostBuffer(size_t size_bytes, int numa_node) {
+        (void)size_bytes;
+        (void)numa_node;
+        return nullptr;
+    }
+    virtual void FreeHostBuffer(void* ptr, size_t size_bytes) noexcept {
+        (void)ptr;
+        (void)size_bytes;
+    }
+
     virtual Status RegisterMemory(
         void* ptr, size_t bytes, const std::string& location, bool remote_accessible) = 0;
     virtual Status UnregisterMemory(void* ptr) = 0;

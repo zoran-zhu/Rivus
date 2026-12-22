@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -20,6 +21,35 @@ public:
         : local_endpoint_(std::move(local_endpoint)) {}
 
     std::string LocalEndpoint() const override { return local_endpoint_; }
+
+    void* AllocHostBuffer(size_t size_bytes, int numa_node) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!use_custom_host_alloc_ || size_bytes == 0) return nullptr;
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, 64, size_bytes) != 0) return nullptr;
+        std::memset(ptr, 0, size_bytes);
+        ++alloc_host_calls_;
+        last_alloc_numa_ = numa_node;
+        host_buffers_[reinterpret_cast<uint64_t>(ptr)] = size_bytes;
+        return ptr;
+    }
+
+    void FreeHostBuffer(void* ptr, size_t size_bytes) noexcept override {
+        if (!ptr) return;
+        const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (registered_mrs_.find(addr) != registered_mrs_.end()) {
+                freed_while_registered_ = true;
+            }
+            auto it = host_buffers_.find(addr);
+            if (it != host_buffers_.end() && it->second == size_bytes) {
+                host_buffers_.erase(it);
+            }
+            ++free_host_calls_;
+        }
+        std::free(ptr);
+    }
 
     Status RegisterMemory(
         void* ptr, size_t bytes, const std::string& location, bool remote_accessible) override {
@@ -152,6 +182,36 @@ public:
     }
 
     // --- Test helpers ---
+    void EnableCustomHostAlloc() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        use_custom_host_alloc_ = true;
+    }
+
+    size_t alloc_host_calls() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return alloc_host_calls_;
+    }
+
+    size_t free_host_calls() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return free_host_calls_;
+    }
+
+    size_t live_host_buffers() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return host_buffers_.size();
+    }
+
+    bool freed_while_registered() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return freed_while_registered_;
+    }
+
+    int last_alloc_numa() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_alloc_numa_;
+    }
+
     void AddNic(NicDeviceInfo nic) {
         std::lock_guard<std::mutex> lock(mutex_);
         nics_.push_back(std::move(nic));
@@ -230,6 +290,12 @@ private:
     int pending_polls_before_complete_ = 0;
     bool fail_next_submit_ = false;
     bool fail_next_poll_ = false;
+    bool use_custom_host_alloc_ = false;
+    bool freed_while_registered_ = false;
+    size_t alloc_host_calls_ = 0;
+    size_t free_host_calls_ = 0;
+    int last_alloc_numa_ = -1;
+    std::unordered_map<uint64_t, size_t> host_buffers_;
 };
 
 }  // namespace rivus::testing

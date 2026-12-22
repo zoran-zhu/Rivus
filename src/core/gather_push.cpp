@@ -657,11 +657,7 @@ void TransportRuntime::FinishGatherSession(Rail& rail, GatherSession& session) {
 }
 
 void TransportRuntime::RunGatherWorker(Rail& rail, GatherWorker& worker) {
-#if defined(__x86_64__)
-    const bool use_avx = config_.gather.avx512_enabled && __builtin_cpu_supports("avx512f");
-#else
-    const bool use_avx = false;
-#endif
+    const bool use_vector_copy = HostSupportsVectorCopy(config_.gather.avx512_enabled);
     uint64_t last_seq = 0;
     const auto spin_time = std::chrono::microseconds(config_.gather.idle_spin_us);
     while (!rail.shutdown.load(std::memory_order_acquire)) {
@@ -691,7 +687,7 @@ void TransportRuntime::RunGatherWorker(Rail& rail, GatherWorker& worker) {
             const size_t bytes =
                 std::min(rail.chunk_bytes, chunk_layout.LayerBytes(layer_index) - layer_offset);
             CopyGatherChunk(session.layout, layer_index, layer_offset, bytes,
-                static_cast<char*>(gather_buf.ChunkData(chunk)), use_avx);
+                static_cast<char*>(gather_buf.ChunkData(chunk)), use_vector_copy);
             gather_buf.MarkGathered(chunk);
         }
         state.gather_tasks.fetch_sub(1, std::memory_order_release);

@@ -61,6 +61,8 @@ inline uint64_t NowNs() {
 inline void RelaxCpu() {
 #if defined(__x86_64__)
     for (int i = 0; i < 64; ++i) __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    for (int i = 0; i < 64; ++i) asm volatile("yield" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
@@ -71,9 +73,12 @@ inline void RelaxCpu() {
 // NUMA LLC.
 class RailArena {
 public:
+    using FreeFn = void (*)(void* ctx, void* ptr, size_t size_bytes) noexcept;
+
     RailArena() = default;
-    RailArena(void* ptr, size_t size_bytes, void (*free_fn)(void*, size_t)) noexcept
-        : ptr_(ptr), size_bytes_(size_bytes), numa_free_(free_fn) {}
+    RailArena(
+        void* ptr, size_t size_bytes, FreeFn free_fn = nullptr, void* free_ctx = nullptr) noexcept
+        : ptr_(ptr), size_bytes_(size_bytes), free_fn_(free_fn), free_ctx_(free_ctx) {}
     ~RailArena() { Reset(); }
 
     RailArena(const RailArena&) = delete;
@@ -82,14 +87,16 @@ public:
     RailArena(RailArena&& other) noexcept
         : ptr_(std::exchange(other.ptr_, nullptr)),
           size_bytes_(std::exchange(other.size_bytes_, 0)),
-          numa_free_(std::exchange(other.numa_free_, nullptr)) {}
+          free_fn_(std::exchange(other.free_fn_, nullptr)),
+          free_ctx_(std::exchange(other.free_ctx_, nullptr)) {}
 
     RailArena& operator=(RailArena&& other) noexcept {
         if (this != &other) {
             Reset();
             ptr_ = std::exchange(other.ptr_, nullptr);
             size_bytes_ = std::exchange(other.size_bytes_, 0);
-            numa_free_ = std::exchange(other.numa_free_, nullptr);
+            free_fn_ = std::exchange(other.free_fn_, nullptr);
+            free_ctx_ = std::exchange(other.free_ctx_, nullptr);
         }
         return *this;
     }
@@ -100,20 +107,22 @@ public:
 
     void Reset() noexcept {
         if (!ptr_) return;
-        if (numa_free_) {
-            numa_free_(ptr_, size_bytes_);
+        if (free_fn_) {
+            free_fn_(free_ctx_, ptr_, size_bytes_);
         } else {
             std::free(ptr_);
         }
         ptr_ = nullptr;
         size_bytes_ = 0;
-        numa_free_ = nullptr;
+        free_fn_ = nullptr;
+        free_ctx_ = nullptr;
     }
 
 private:
     void* ptr_ = nullptr;
     size_t size_bytes_ = 0;
-    void (*numa_free_)(void*, size_t) = nullptr;
+    FreeFn free_fn_ = nullptr;
+    void* free_ctx_ = nullptr;
 };
 
 struct TransportRuntime::GatherWorker {

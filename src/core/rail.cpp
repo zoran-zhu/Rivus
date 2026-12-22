@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <thread>
 #include <utility>
 
@@ -23,21 +24,35 @@ void* LibNumaHandle() {
     static void* handle = dlopen("libnuma.so.1", RTLD_NOW | RTLD_GLOBAL);
     return handle;
 }
+
+void FreeLibNumaBuffer(void* /*ctx*/, void* ptr, size_t size_bytes) noexcept {
+    using FreeFn = void (*)(void*, size_t);
+    static const auto free_fn = []() -> FreeFn {
+        void* libnuma = LibNumaHandle();
+        return libnuma ? reinterpret_cast<FreeFn>(dlsym(libnuma, "numa_free")) : nullptr;
+    }();
+    if (free_fn) free_fn(ptr, size_bytes);
+}
 #endif
 
-RailArena AllocArena(size_t size_bytes, int numa_node) {
+void FreeBackendHostBuffer(void* ctx, void* ptr, size_t size_bytes) noexcept {
+    static_cast<RdmaBackend*>(ctx)->FreeHostBuffer(ptr, size_bytes);
+}
+
+RailArena AllocArena(RdmaBackend& backend, size_t size_bytes, int numa_node) {
+    if (void* ptr = backend.AllocHostBuffer(size_bytes, numa_node)) {
+        return RailArena(ptr, size_bytes, &FreeBackendHostBuffer, &backend);
+    }
 #if defined(__linux__)
     if (numa_node >= 0) {
         using AllocFn = void* (*)(size_t, int);
-        using FreeFn = void (*)(void*, size_t);
         static void* libnuma = LibNumaHandle();
         static auto alloc_onnode =
             libnuma ? reinterpret_cast<AllocFn>(dlsym(libnuma, "numa_alloc_onnode")) : nullptr;
-        static auto free_fn =
-            libnuma ? reinterpret_cast<FreeFn>(dlsym(libnuma, "numa_free")) : nullptr;
-        if (alloc_onnode && free_fn) {
+        static auto has_free = libnuma && dlsym(libnuma, "numa_free") != nullptr;
+        if (alloc_onnode && has_free) {
             if (void* ptr = alloc_onnode(size_bytes, numa_node)) {
-                return RailArena(ptr, size_bytes, free_fn);
+                return RailArena(ptr, size_bytes, &FreeLibNumaBuffer, nullptr);
             }
         }
     }
@@ -46,7 +61,7 @@ RailArena AllocArena(size_t size_bytes, int numa_node) {
 #endif
     void* mem = nullptr;
     if (posix_memalign(&mem, kScratchAlignBytes, size_bytes) != 0) return {};
-    return RailArena(mem, size_bytes, nullptr);
+    return RailArena(mem, size_bytes);
 }
 
 void SetThreadName(const char* name) {
@@ -178,7 +193,13 @@ Status TransportRuntime::EnsureGatherResources(Rail& rail) {
     const size_t raw_pool_chunks = gather.pool_bytes / gather.chunk_bytes;
     const size_t chunks_per_block =
         std::min(raw_pool_chunks, std::max<size_t>(1, gather.chunks_per_block));
-    const size_t pool_chunks = raw_pool_chunks - (raw_pool_chunks % chunks_per_block);
+    // Align pool_chunks to a multiple of both chunks_per_block and num_workers when the pool is
+    // large enough so strided gather workers wrap onto the same arena slots across rounds,
+    // avoiding cross-LLC-slice dirty cache-line migrations on multi-cluster CPUs.
+    const size_t worker_align = std::lcm(chunks_per_block, gather.num_workers);
+    const size_t pool_align =
+        (worker_align > 0 && raw_pool_chunks >= worker_align) ? worker_align : chunks_per_block;
+    const size_t pool_chunks = raw_pool_chunks - (raw_pool_chunks % pool_align);
     if (pool_chunks == 0) {
         return Status::Error(
             ErrorCode::kInvalidArgument, "gather pool_bytes cannot hold one block");
@@ -189,7 +210,7 @@ Status TransportRuntime::EnsureGatherResources(Rail& rail) {
     const size_t total_arena_bytes =
         pool_chunks * rail.chunk_bytes + scratch_stride * config_.max_sessions_per_rail;
 
-    RailArena arena = AllocArena(total_arena_bytes, rail.numa_node);
+    RailArena arena = AllocArena(*backend_, total_arena_bytes, rail.numa_node);
     if (!arena) {
         return Status::Error(ErrorCode::kResourceExhausted,
             "failed to allocate gather buffer arena for " + rail.name);
