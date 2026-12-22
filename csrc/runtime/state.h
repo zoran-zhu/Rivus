@@ -145,6 +145,7 @@ struct TransportRuntime::DirectSession {
     std::mutex push_mutex;
     SegmentHandle target_segment = kInvalidSegmentHandle;
     TokenBucket bucket;
+    std::vector<TransferOp> batch_ops;
 };
 
 struct TransportRuntime::Rail {

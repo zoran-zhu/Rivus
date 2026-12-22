@@ -10,6 +10,8 @@ namespace {
 // Chunk size used for background direct pushes (e.g. offload) to yield smoothly to foreground
 // traffic.
 constexpr size_t kBackgroundDirectChunkBytes = 1ULL << 20;
+// Upper bound on scatter-gather ops per RDMA batch to stay within QP/backend batch limits.
+constexpr size_t kMaxDirectOpsPerBatch = 512;
 
 }  // namespace
 
@@ -134,19 +136,78 @@ Status TransportRuntime::PushRanges(
         }
     };
 
+    auto& batch_ops = session->batch_ops;
+    batch_ops.clear();
+    const size_t target_cap = std::min(ranges.size(), kMaxDirectOpsPerBatch);
+    if (batch_ops.capacity() < target_cap) {
+        batch_ops.reserve(target_cap);
+    }
+    uint64_t batch_bytes = 0;
+
+    auto flush_batch = [&]() -> Status {
+        if (batch_ops.empty()) return Status::Ok();
+        while (true) {
+            const uint64_t now = NowNs();
+            if (Status abort = check_abort(now); !abort.ok()) return abort;
+            if (!config_.rate.enabled) break;
+            session->bucket.SetRate(
+                now, effective_atom.load(std::memory_order_acquire), chunk_bytes);
+            if (session->bucket.AvailableBytes(now) >= batch_bytes) break;
+            spin_or_sleep();
+        }
+
+        auto batch = backend_->SubmitTransfers(batch_ops);
+        if (!batch) {
+            InvalidateSegment(session->peer_endpoint);
+            ReleaseSegment(std::exchange(session->target_segment, kInvalidSegmentHandle));
+            return batch.status();
+        }
+        session->bucket.Commit(batch_bytes);
+
+        Status xfer_status = Status::Ok();
+        while (true) {
+            auto state = backend_->PollBatch(*batch);
+            if (!state) {
+                xfer_status = state.status();
+                break;
+            }
+            if (*state == TransferPollState::kCompleted) break;
+            if (*state == TransferPollState::kFailed || *state == TransferPollState::kTimeout) {
+                xfer_status = Status::Error(ErrorCode::kTransferFailed, "direct push DMA failed");
+                break;
+            }
+            if (Status abort = check_abort(NowNs()); !abort.ok()) {
+                xfer_status = abort;
+                break;
+            }
+            spin_or_sleep();
+        }
+        // Wait until physical DMA finishes before freeing batch and returning buffers.
+        Status free_status = FreeTransferBatch(*batch);
+        if (!free_status.ok()) {
+            // Never mask an undrained DMA timeout behind a local cancellation status.
+            xfer_status = free_status;
+        }
+        if (!xfer_status.ok()) {
+            if (xfer_status.code() != ErrorCode::kCancelled &&
+                xfer_status.code() != ErrorCode::kTimeout) {
+                InvalidateSegment(session->peer_endpoint);
+                ReleaseSegment(std::exchange(session->target_segment, kInvalidSegmentHandle));
+            }
+            return xfer_status;
+        }
+        batch_ops.clear();
+        batch_bytes = 0;
+        return Status::Ok();
+    };
+
     for (const auto& range : ranges) {
         for (uint64_t offset = 0; offset < range.size_bytes;) {
-            const uint64_t count = std::min<uint64_t>(chunk_bytes, range.size_bytes - offset);
-            while (true) {
-                const uint64_t now = NowNs();
-                if (Status abort = check_abort(now); !abort.ok()) return abort;
-                if (!config_.rate.enabled) break;
-                session->bucket.SetRate(
-                    now, effective_atom.load(std::memory_order_acquire), chunk_bytes);
-                if (session->bucket.AvailableBytes(now) >= count) break;
-                spin_or_sleep();
+            if (batch_bytes >= chunk_bytes || batch_ops.size() >= kMaxDirectOpsPerBatch) {
+                if (Status st = flush_batch(); !st.ok()) return st;
             }
-
+            const uint64_t count =
+                std::min<uint64_t>(chunk_bytes - batch_bytes, range.size_bytes - offset);
             TransferOp op;
             op.opcode = TransferOpCode::kWrite;
             op.local_addr = reinterpret_cast<void*>(range.src_addr + offset);
@@ -154,52 +215,12 @@ Status TransportRuntime::PushRanges(
             op.remote_addr = range.dst_addr + offset;
             op.length_bytes = static_cast<size_t>(count);
             op.local_device_hint = rail.nic_index;
-
-            auto batch = backend_->SubmitTransfers(std::span<const TransferOp>(&op, 1));
-            if (!batch) {
-                InvalidateSegment(session->peer_endpoint);
-                ReleaseSegment(std::exchange(session->target_segment, kInvalidSegmentHandle));
-                return batch.status();
-            }
-            session->bucket.Commit(count);
-
-            Status xfer_status = Status::Ok();
-            while (true) {
-                auto state = backend_->PollBatch(*batch);
-                if (!state) {
-                    xfer_status = state.status();
-                    break;
-                }
-                if (*state == TransferPollState::kCompleted) break;
-                if (*state == TransferPollState::kFailed || *state == TransferPollState::kTimeout) {
-                    xfer_status =
-                        Status::Error(ErrorCode::kTransferFailed, "direct push DMA failed");
-                    break;
-                }
-                if (Status abort = check_abort(NowNs()); !abort.ok()) {
-                    xfer_status = abort;
-                    break;
-                }
-                spin_or_sleep();
-            }
-            // Wait until physical DMA finishes before freeing batch and returning buffers.
-            Status free_status = FreeTransferBatch(*batch);
-            if (!free_status.ok()) {
-                // Never mask an undrained DMA timeout behind a local cancellation status.
-                xfer_status = free_status;
-            }
-            if (!xfer_status.ok()) {
-                if (xfer_status.code() != ErrorCode::kCancelled &&
-                    xfer_status.code() != ErrorCode::kTimeout) {
-                    InvalidateSegment(session->peer_endpoint);
-                    ReleaseSegment(std::exchange(session->target_segment, kInvalidSegmentHandle));
-                }
-                return xfer_status;
-            }
+            batch_ops.push_back(op);
+            batch_bytes += count;
             offset += count;
         }
     }
-    return Status::Ok();
+    return flush_batch();
 }
 
 Status TransportRuntime::DirectPush(const DirectPushRequest& request) {

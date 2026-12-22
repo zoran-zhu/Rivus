@@ -294,6 +294,43 @@ TEST(TransportRuntimeTest, DirectPushModes) {
     EXPECT_TRUE(runtime.DirectPush(req).ok());
     EXPECT_EQ(src, dst);
     EXPECT_EQ(backend->active_batches(), 0u);
+
+    // 3. Many small non-contiguous ranges are batched up to chunk_bytes (1024 B) per submit.
+    std::fill(dst.begin(), dst.end(), 0);
+    const uint64_t submits_before = backend->submit_count();
+    DirectPushRequest batched_req;
+    batched_req.config.peer_endpoint = "127.0.0.1:17000";
+    batched_req.config.priority = TrafficPriority::kForeground;
+    batched_req.config.requested_bytes_per_sec = 4'000'000'000ULL;
+    constexpr size_t kNumSmallRanges = 64;
+    constexpr size_t kSmallBytes = 64;  // 64 * 64 = 4096 B == 4 * chunk_bytes (1024 B)
+    for (size_t i = 0; i < kNumSmallRanges; ++i) {
+        const size_t off = i * kSmallBytes;
+        batched_req.ranges.push_back({reinterpret_cast<uint64_t>(src.data() + off),
+            reinterpret_cast<uint64_t>(dst.data() + off), kSmallBytes});
+    }
+    EXPECT_TRUE(runtime.DirectPush(batched_req).ok());
+    EXPECT_EQ(backend->submit_count() - submits_before, 4u);
+    EXPECT_EQ(std::memcmp(src.data(), dst.data(), kNumSmallRanges * kSmallBytes), 0);
+    EXPECT_EQ(backend->active_batches(), 0u);
+
+    // 4. Op-count cap (kMaxDirectOpsPerBatch == 512) flushes even when total bytes < chunk_bytes.
+    std::fill(dst.begin(), dst.end(), 0);
+    const uint64_t cap_submits_before = backend->submit_count();
+    DirectPushRequest cap_req;
+    cap_req.config.peer_endpoint = "127.0.0.1:17000";
+    cap_req.config.priority = TrafficPriority::kForeground;
+    cap_req.config.requested_bytes_per_sec = 4'000'000'000ULL;
+    constexpr size_t kOpCapRanges =
+        600;  // 600 * 1 B < chunk_bytes (1024 B), > 512 ops -> 2 batches
+    for (size_t i = 0; i < kOpCapRanges; ++i) {
+        cap_req.ranges.push_back({reinterpret_cast<uint64_t>(src.data() + i),
+            reinterpret_cast<uint64_t>(dst.data() + i), 1});
+    }
+    EXPECT_TRUE(runtime.DirectPush(cap_req).ok());
+    EXPECT_EQ(backend->submit_count() - cap_submits_before, 2u);
+    EXPECT_EQ(std::memcmp(src.data(), dst.data(), kOpCapRanges), 0);
+    EXPECT_EQ(backend->active_batches(), 0u);
 }
 
 TEST(TransportRuntimeTest, ConcurrentRateSharing) {

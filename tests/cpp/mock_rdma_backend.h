@@ -112,6 +112,7 @@ public:
             }
         }
         const BatchHandle batch = next_batch_++;
+        ++submit_count_;
         batches_[batch] = BatchState{
             pending_polls_before_complete_,
             inject_fail ? TransferPollState::kFailed : TransferPollState::kCompleted,
@@ -191,6 +192,11 @@ public:
         return write_count_;
     }
 
+    uint64_t submit_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return submit_count_;
+    }
+
     uint64_t write_bytes() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return write_bytes_;
@@ -218,6 +224,7 @@ private:
     SegmentHandle next_segment_ = 1;
     BatchHandle next_batch_ = 1;
     uint64_t write_count_ = 0;
+    uint64_t submit_count_ = 0;
     uint64_t read_count_ = 0;
     uint64_t write_bytes_ = 0;
     int pending_polls_before_complete_ = 0;
