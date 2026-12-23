@@ -84,7 +84,7 @@ validation:
     EXPECT_EQ(loaded->runtime.affinity.rail_cpu_plans[0].gather_cpus.size(), 6u);
     EXPECT_EQ(loaded->sources.at("RIVUS_RUNNER_CPU_MAP"), SettingSource::kTopology);
 
-    ApplyMooncakeEnv(*loaded, /*overwrite=*/true);
+    ApplyMooncakeTransferEnv(*loaded, /*overwrite=*/true);
     EXPECT_STREQ(std::getenv("MC_NUM_QP_PER_EP"), "8");
     EXPECT_STREQ(std::getenv("MC_WORKERS_PER_CTX"), "1");
     EXPECT_STREQ(std::getenv("MC_SLICE_SIZE"), "262144");

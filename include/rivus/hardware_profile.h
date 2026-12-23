@@ -77,6 +77,6 @@ Expected<HardwareProfile> LoadHardwareProfile(const std::string& path,
 
 // Exports MC_NUM_QP_PER_EP, MC_WORKERS_PER_CTX, and MC_SLICE_SIZE into the
 // process environment so unmodified upstream Mooncake TransferEngine picks them up.
-void ApplyMooncakeEnv(const HardwareProfile& profile, bool overwrite = false);
+void ApplyMooncakeTransferEnv(const HardwareProfile& profile, bool overwrite = false);
 
 }  // namespace rivus

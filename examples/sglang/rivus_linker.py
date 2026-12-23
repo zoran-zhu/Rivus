@@ -25,10 +25,13 @@ from rivus import (
     KVBuffer,
     KVPoolSpec,
     LoadRequest,
-    MooncakeConfig,
+    MooncakeStoreConfig,
     RingConfig,
     RivusCache,
+    create_ascend_urma_backend,
 )
+from rivus.device import DeviceEvent, device_module, is_accelerator
+from rivus.mooncake_store import split_host_port
 
 try:
     from sglang.srt.mem_cache.unified_cache.unified_cache_linker import UnifiedCacheLinker
@@ -105,31 +108,75 @@ class RivusDirectLinker(UnifiedCacheLinker):
             self._cache = cache
             self._owns_cache = False
         else:
-            gpu_idx = 0 if self._device.index is None else int(self._device.index)
-            raw_nic = cfg.pop("nic", cfg.get("device_name", ""))
-            nic = _resolve_rank_nic(raw_nic, gpu_idx)
-            if not nic:
-                raise ValueError(
-                    "Rivus linker requires 'nic' (or 'device_name') in "
-                    "--hicache-storage-backend-extra-config."
+            dev_idx = 0 if self._device.index is None else int(self._device.index)
+            transport_backend = str(cfg.pop("transport_backend", "auto")).strip().lower()
+            if transport_backend == "auto":
+                transport_backend = (
+                    "ascend_urma" if self._device.type == "npu" else "mooncake_transfer"
                 )
-            cfg["device_name"] = nic
+            if transport_backend not in ("mooncake_transfer", "ascend_urma"):
+                raise ValueError(
+                    f"unsupported transport_backend {transport_backend!r}; "
+                    "expected 'auto', 'mooncake_transfer', or 'ascend_urma'"
+                )
+
+            if transport_backend == "mooncake_transfer":
+                raw_nic = cfg.pop("nic", cfg.get("device_name", ""))
+                nic = _resolve_rank_nic(raw_nic, dev_idx)
+                if not nic:
+                    raise ValueError(
+                        "Rivus linker requires 'nic' (or 'device_name') in "
+                        "--hicache-storage-backend-extra-config."
+                    )
+                cfg["device_name"] = nic
+                urma_cfg: dict[str, Any] = {}
+            else:
+                urma_cfg = _extract_urma_config(cfg, dev_idx)
+                cfg.pop("nic", None)
+                if "device_name" in cfg:
+                    cfg["device_name"] = _resolve_rank_nic(cfg["device_name"], dev_idx)
+                # Ascend URMA decouples the data plane from Mooncake Store's internal engine;
+                # default Mooncake Store to TCP when no explicit protocol is provided.
+                cfg.setdefault("protocol", "tcp")
+                nic = urma_cfg["rail_name"] or ""
+
             model_path = _resolve_model_path(server_args)
             namespace = str(cfg.pop("namespace", f"{model_path}:{shard_topo.namespace_suffix}"))
             ring_cfg = _extract_ring_config(cfg)
             rpc_host = str(cfg.pop("rpc_host", "0.0.0.0"))
             raw_rpc_port = int(cfg.pop("rpc_port", 0))
-            rpc_port = raw_rpc_port + gpu_idx if raw_rpc_port > 0 else 0
+            rpc_port = raw_rpc_port + dev_idx if raw_rpc_port > 0 else 0
             hardware_profile_path = cfg.pop("hardware_profile_path", None)
             packer_max_pages = int(cfg.pop("packer_max_pages", 64))
             max_queued_offloads = int(cfg.pop("max_queued_offloads", 64))
-            mooncake_cfg = MooncakeConfig.from_dict(cfg)
+            store_cfg = MooncakeStoreConfig.from_dict(cfg)
+            tp_group = shard_topo.group if shard_topo.size > 1 else None
+            specs = [b.spec for b in self._bindings]
+
+            backend = None
+            if transport_backend == "ascend_urma":
+                advertise_host = (
+                    urma_cfg["advertise_host"]
+                    or split_host_port(store_cfg.local_hostname)[0]
+                    or None
+                )
+                backend = create_ascend_urma_backend(
+                    self._device,
+                    rail_name=nic or None,
+                    numa_node=urma_cfg["numa_node"],
+                    bind_host=urma_cfg["bind_host"],
+                    listen_port=urma_cfg["listen_port"],
+                    advertise_host=advertise_host,
+                    connect_timeout_ms=urma_cfg["connect_timeout_ms"],
+                )
+
             self._cache = RivusCache(
-                [b.spec for b in self._bindings],
-                mooncake_cfg,
+                specs,
+                store_cfg,
                 nic=nic,
                 namespace=namespace,
-                tp_group=shard_topo.group if shard_topo.size > 1 else None,
+                backend=backend,
+                tp_group=tp_group,
                 rate_policy=self._rate_policy,
                 ring_config=ring_cfg,
                 hardware_profile_path=hardware_profile_path,
@@ -323,11 +370,11 @@ class RivusDirectLinker(UnifiedCacheLinker):
             and torch.distributed.is_available()
             and torch.distributed.is_initialized()
         ):
-            # Sharded wait_layer executes NCCL AllGather in lockstep; agree on start_load
-            # outcome (preferring the CPU Gloo group to avoid syncing the default GPU stream)
+            # Sharded wait_layer executes NCCL/HCCL AllGather in lockstep; agree on start_load
+            # outcome (preferring the CPU Gloo group to avoid syncing the default device stream)
             # so a rank-local failure never orphans sibling ranks in wait_layer.
             backend = torch.distributed.get_backend(self._shard_sync_group)
-            flag_dev = self._device if backend == "nccl" else torch.device("cpu")
+            flag_dev = self._device if backend in ("nccl", "hccl") else torch.device("cpu")
             ok_flag = torch.tensor([0 if failed else 1], dtype=torch.int32, device=flag_dev)
             torch.distributed.all_reduce(
                 ok_flag, op=torch.distributed.ReduceOp.MIN, group=self._shard_sync_group
@@ -614,21 +661,23 @@ class _LayerTimingRecord:
         self.meta = meta
         self._num_layers = num_layers
         self._device = device
-        self._use_cuda = device.type == "cuda"
+        self._use_device_events = is_accelerator(device)
+        self._dev_mod = device_module(device) if self._use_device_events else None
         self._start: list[Any] = [None] * num_layers
         self._end: list[Any] = [None] * num_layers
         self._wait_begin: list[Any] = [None] * num_layers
         self._wait_end: list[Any] = [None] * num_layers
 
     def _stamp(self) -> Any:
-        if self._use_cuda:
-            ev = torch.cuda.Event(enable_timing=True)
-            ev.record(torch.cuda.current_stream(self._device))
+        if self._use_device_events:
+            assert self._dev_mod is not None
+            ev = self._dev_mod.Event(enable_timing=True)
+            ev.record(self._dev_mod.current_stream(self._device))
             return ev
         return time.perf_counter() * 1e3
 
     def _elapsed_ms(self, begin: Any, end: Any) -> float:
-        if self._use_cuda:
+        if self._use_device_events:
             return float(begin.elapsed_time(end))
         return float(end - begin)
 
@@ -661,7 +710,7 @@ class _LayerTimingRecord:
         last = self._end[-1] if self._end else None
         if last is None:
             return False
-        return bool(last.query()) if self._use_cuda else True
+        return bool(last.query()) if self._use_device_events else True
 
     def pure_layer_ms(self) -> tuple[float, ...] | None:
         if not self.is_complete():
@@ -764,11 +813,12 @@ def _pool_key(name: Any) -> str:
     return str(name.value) if hasattr(name, "value") else str(name)
 
 
-def _record_ready_event(device: torch.device) -> torch.cuda.Event | None:
-    if device.type != "cuda":
+def _record_ready_event(device: torch.device) -> DeviceEvent | None:
+    if not is_accelerator(device):
         return None
-    event = torch.cuda.Event()
-    event.record(torch.cuda.current_stream(device))
+    mod = device_module(device)
+    event = mod.Event()
+    event.record(mod.current_stream(device))
     return event
 
 
@@ -791,16 +841,37 @@ def _extract_rate_policy(cfg: dict[str, Any]) -> ComputeRatePolicy | None:
 
 
 def _extract_ring_config(cfg: dict[str, Any]) -> RingConfig | None:
-    from rivus.mooncake_control import parse_byte_size
+    from rivus.mooncake_store import parse_byte_size
 
-    keys = ("ring_bytes", "ring_slots", "max_pages")
     kwargs: dict[str, Any] = {}
-    for k in keys:
-        if k not in cfg:
-            continue
-        raw = cfg.pop(k)
-        kwargs[k] = parse_byte_size(raw) if k == "ring_bytes" else int(raw)
+    for k in ("ring_bytes", "ring_slots", "max_pages"):
+        if k in cfg:
+            raw = cfg.pop(k)
+            kwargs[k] = parse_byte_size(raw) if k == "ring_bytes" else int(raw)
+    if "transfer_timeout_s" in cfg:
+        kwargs["transfer_timeout_s"] = float(cfg.pop("transfer_timeout_s"))
+    if "doorbell_mode" in cfg:
+        kwargs["doorbell_mode"] = str(cfg.pop("doorbell_mode")).strip().lower()
     return RingConfig(**kwargs) if kwargs else None
+
+
+def _extract_urma_config(cfg: dict[str, Any], dev_idx: int) -> dict[str, Any]:
+    raw_port = cfg.pop("urma_listen_port", None)
+    listen_port: int | None = None
+    if raw_port is not None:
+        port_val = int(raw_port)
+        listen_port = port_val + dev_idx if port_val > 0 else 0
+    raw_numa = cfg.pop("urma_numa_node", None)
+    raw_timeout = cfg.pop("urma_connect_timeout_ms", None)
+    raw_rail = cfg.pop("urma_rail_name", None)
+    return {
+        "rail_name": _resolve_rank_nic(raw_rail, dev_idx) if raw_rail is not None else "",
+        "bind_host": cfg.pop("urma_bind_host", None),
+        "listen_port": listen_port,
+        "advertise_host": cfg.pop("urma_advertise_host", None),
+        "numa_node": int(raw_numa) if raw_numa is not None else None,
+        "connect_timeout_ms": int(raw_timeout) if raw_timeout is not None else None,
+    }
 
 
 def _group_rank_and_size(group: Any, fallback_rank: int, fallback_size: int) -> tuple[int, int]:
@@ -1125,7 +1196,7 @@ def _resolve_rank_nic(raw: Any, device_index: int) -> str:
             return str(raw[str(device_index)]).strip()
         if device_index in raw:
             return str(raw[device_index]).strip()
-        raise ValueError(f"no NIC entry for GPU device index {device_index} in {raw!r}")
+        raise ValueError(f"no NIC/rail entry for device index {device_index} in {raw!r}")
     if isinstance(raw, Sequence):
         if not raw:
             return ""

@@ -34,7 +34,7 @@ SHARED_INFRA_PREFIXES = (
     "python/rivus/kv_spec.py",
     "python/rivus/page_packer.py",
     "python/rivus/rate_policy.py",
-    "python/rivus/mooncake_control.py",
+    "python/rivus/mooncake_store.py",
     "python/rivus/transport.py",
     "python/rivus/cache.py",
     "python/rivus/prefix_load.py",

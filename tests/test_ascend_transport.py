@@ -653,3 +653,371 @@ def test_ascend_tp_sharded_hccl_prefix_load():
     _require_ascend(2)
     port = _find_free_port()
     mp.spawn(_tp_sharded_worker, args=(2, port), nprocs=2, join=True)
+
+
+def test_ascend_sglang_rivus_linker_events_and_lifecycle(monkeypatch):
+    """Verify SGLang RivusDirectLinker NPU device Events, ready events, and offload/load hooks."""
+    _require_ascend(1)
+    from examples.sglang.rivus_linker import (
+        RivusDirectLinker,
+        _LayerTimingRecord,
+        _record_ready_event,
+    )
+
+    dev = torch.device("npu", 0)
+    torch.npu.set_device(dev)
+
+    # 1. _record_ready_event returns a live NPU Event (previously returned None on non-CUDA).
+    ev = _record_ready_event(dev)
+    assert ev is not None
+    ev.synchronize()
+
+    # 2. _LayerTimingRecord uses real NPU Events (subtracting wait_layer stall bubbles).
+    meta = ForwardBatchMeta(prefix_tokens=(16,), extend_tokens=(16,), total_tokens=32)
+    rec = _LayerTimingRecord(meta, num_layers=2, device=dev)
+    mat = torch.randn((256, 256), dtype=torch.float16, device=dev)
+    for layer in range(2):
+        rec.record_start(layer)
+        _ = torch.matmul(mat, mat)
+        rec.record_wait_begin(layer)
+        rec.record_wait_end(layer)
+        _ = torch.matmul(mat, mat)
+        rec.record_end(layer)
+    torch.npu.synchronize(dev)
+    assert rec.is_complete() and rec.is_ready()
+    layer_ms = rec.pure_layer_ms()
+    assert layer_ms is not None and len(layer_ms) == 2 and all(t > 0.0 for t in layer_ms)
+
+    # 3. RivusDirectLinker on NPU KV pool builds specs and records NPU ready_event on offload.
+    num_layers = 4
+    page_tokens = 4
+    k_bufs = [torch.zeros((32, 64), dtype=torch.uint8, device=dev) for _ in range(num_layers)]
+    v_bufs = [torch.zeros((32, 64), dtype=torch.uint8, device=dev) for _ in range(num_layers)]
+    fake_kv = type("_FakeKV", (), {"k_buffer": k_bufs, "v_buffer": v_bufs})()
+    fake_alloc = type("_FakeAlloc", (), {"get_kvcache": lambda self: fake_kv})()
+    fake_params = type(
+        "_FakeParams",
+        (),
+        {"page_size": page_tokens, "token_to_kv_pool_allocator": fake_alloc, "pp_rank": 0},
+    )()
+    fake_args = type("_FakeArgs", (), {"model_path": "qwen3-test", "tp_size": 1})()
+
+    seen_events: list[object] = []
+
+    class _FakeCache:
+        def offload(self, _pool, _keys, _page_ids, ready_event=None):
+            seen_events.append(ready_event)
+            return type("_H", (), {"done": True, "ok": True, "wait": lambda self: None})()
+
+        def cancel_lookup(self, _rid):
+            pass
+
+    linker = RivusDirectLinker(
+        fake_args,
+        fake_params,
+        cache=_FakeCache(),
+        extra_config={"rate_policy": "compute"},
+    )
+    transfer = type(
+        "_T",
+        (),
+        {
+            "name": "kv",
+            "keys": ["k0", "k1"],
+            "device_indices": torch.arange(8, dtype=torch.int64, device=dev),
+        },
+    )()
+    assert linker.offload([transfer])
+    assert len(seen_events) == 1 and seen_events[0] is not None
+    linker.close()
+
+    # 4. RivusDirectLinker default NPU wiring passes backend= into RivusCache with TCP Store,
+    # ignores unused 'nic' dicts, and normalizes per-rank 'device_name' if provided.
+    import examples.sglang.rivus_linker as linker_mod
+
+    captured: dict[str, object] = {}
+    dummy_backend = object()
+
+    def _fake_create_backend(device, **kwargs):
+        captured["backend_device"] = device
+        captured["backend_kwargs"] = kwargs
+        return dummy_backend
+
+    class _CapturingCache:
+        def __init__(self, pools, store_cfg, nic="", **kwargs):
+            captured["store_cfg"] = store_cfg
+            captured["nic"] = nic
+            captured["cache_kwargs"] = kwargs
+
+        def close(self):
+            captured["cache_closed"] = True
+
+    monkeypatch.setattr(linker_mod, "create_ascend_urma_backend", _fake_create_backend)
+    monkeypatch.setattr(linker_mod, "RivusCache", _CapturingCache)
+    wired = RivusDirectLinker(
+        fake_args,
+        fake_params,
+        extra_config={
+            "master_server_address": "127.0.0.1:50051",
+            "nic": {"99": "mlx5_unused"},
+            "device_name": "eth0,eth1",
+            "urma_rail_name": "npu0_rail",
+            "urma_listen_port": 41000,
+        },
+    )
+    assert captured["backend_device"] == dev
+    assert captured["backend_kwargs"]["rail_name"] == "npu0_rail"  # type: ignore[index]
+    assert captured["backend_kwargs"]["listen_port"] == 41000  # type: ignore[index]
+    assert captured["store_cfg"].protocol == "tcp"  # type: ignore[union-attr]
+    assert captured["store_cfg"].device_name == "eth0"  # type: ignore[union-attr]
+    assert captured["nic"] == "npu0_rail"
+    assert captured["cache_kwargs"]["backend"] is dummy_backend  # type: ignore[index]
+    wired.close()
+    assert captured.get("cache_closed") is True
+
+
+def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
+    """End-to-end RivusCache(backend=AscendUrmaBackend) with multi-buffer host-staged offload + URMA load."""
+    _require_ascend(1)
+    import ctypes
+
+    from rivus import LoadRequest, MooncakeStoreConfig, RivusCache
+    from rivus.mooncake_store import MooncakeStoreClient
+
+    dev = torch.device("npu", 0)
+    torch.npu.set_device(dev)
+
+    num_layers = 4
+    page_tokens = 4
+    row_bytes = 256
+    pool_pages = 8
+    src_pages = [1, 5, 3]
+    dst_pages = [6, 0, 2]
+
+    # Use a 2-buffer (K + V) pool so PagePacker(host_staging=True) exercises unified_staging -> host_staging.
+    total_rows = pool_pages * page_tokens
+    k_layers = [
+        torch.randint(1, 250, (total_rows, row_bytes), dtype=torch.uint8, device=dev)
+        for _ in range(num_layers)
+    ]
+    v_layers = [
+        torch.randint(1, 250, (total_rows, row_bytes), dtype=torch.uint8, device=dev)
+        for _ in range(num_layers)
+    ]
+    mapping = {layer: layer for layer in range(num_layers)}
+    pool = KVPoolSpec(
+        name="kv",
+        buffers=[
+            KVBuffer(layer_tensors=k_layers, layer_mapping=mapping, rows_per_page=page_tokens),
+            KVBuffer(layer_tensors=v_layers, layer_mapping=mapping, rows_per_page=page_tokens),
+        ],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+    )
+    # Clear destination slots so load verification proves real writes occurred.
+    for buf_layers in (k_layers, v_layers):
+        for t in buf_layers:
+            for p in dst_pages:
+                t[p * page_tokens : (p + 1) * page_tokens].zero_()
+    torch.npu.synchronize(dev)
+    truth_k = [t.cpu().clone() for t in k_layers]
+    truth_v = [t.cpu().clone() for t in v_layers]
+
+    teardown_order: list[str] = []
+
+    class _SlabMooncakeStore:
+        """Simulates MooncakeDistributedStore's pre-allocated CPU segment + batch_put_from."""
+
+        def __init__(self, slab_bytes: int) -> None:
+            self._slab = torch.zeros(slab_bytes, dtype=torch.uint8, pin_memory=True)
+            self._offset = 0
+            self._kv: dict[str, bytes] = {}
+            self._objects: dict[str, tuple[int, int]] = {}
+            self.endpoint = "127.0.0.1:16639"
+
+        def get_hostname(self) -> str:
+            return "127.0.0.1:13795"
+
+        def list_local_memory_regions(self) -> list[tuple[int, int]]:
+            return [(self._slab.data_ptr(), self._slab.numel())]
+
+        def put(self, key: str, value: bytes, config: object = None) -> int:
+            self._kv[key] = bytes(value)
+            return 0
+
+        def get(self, key: str) -> bytes:
+            return self._kv.get(key, b"")
+
+        def remove(self, key: str, force: bool = False) -> int:
+            self._kv.pop(key, None)
+            if key.startswith("rivus:peer:"):
+                teardown_order.append("peer_unpublish")
+            return 0
+
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            return [1 if k in self._objects else 0 for k in keys]
+
+        def batch_get_replica_desc(self, keys: list[str]) -> dict[str, list[object]]:
+            out: dict[str, list[object]] = {}
+            for k in keys:
+                entry = self._objects.get(k)
+                if entry is None:
+                    continue
+                addr, sz = entry
+                bdesc = type(
+                    "_B", (), {"transport_endpoint": self.endpoint, "buffer_address": addr, "size": sz}
+                )()
+                mdesc = type("_M", (), {"buffer_descriptor": bdesc})()
+                rdesc = type(
+                    "_R",
+                    (),
+                    {
+                        "status": "COMPLETE",
+                        "is_memory_replica": lambda self: True,
+                        "get_memory_descriptor": lambda self, m=mdesc: m,
+                    },
+                )()
+                out[k] = [rdesc]
+            return out
+
+        def batch_put_from(
+            self, keys: list[str], buffer_ptrs: list[int], sizes: list[int], config: object
+        ) -> list[int]:
+            rcs: list[int] = []
+            for key, src_ptr, sz in zip(keys, buffer_ptrs, sizes):
+                assert self._offset + sz <= self._slab.numel()
+                dst_ptr = self._slab.data_ptr() + self._offset
+                # Host-only memmove proves PagePacker(host_staging=True) passed a real CPU ptr!
+                ctypes.memmove(dst_ptr, src_ptr, sz)
+                self._objects[key] = (dst_ptr, sz)
+                self._offset += sz
+                rcs.append(0)
+            return rcs
+
+        def close(self) -> int:
+            return 0
+
+    class _TrackingHostTE:
+        def __init__(self) -> None:
+            self.registered_host_mrs: list[tuple[int, int]] = []
+            self.unregistered_host_mrs: list[int] = []
+
+        def get_rpc_port(self) -> int:
+            return 16639
+
+        def register_memory(self, ptr: int, size: int) -> int:
+            self.registered_host_mrs.append((ptr, size))
+            return 0
+
+        def unregister_memory(self, ptr: int) -> int:
+            self.unregistered_host_mrs.append(ptr)
+            teardown_order.append("host_mr_unregister")
+            return 0
+
+    fake_store = _SlabMooncakeStore(slab_bytes=4 * 1024 * 1024)
+    fake_te = _TrackingHostTE()
+    store_cfg = MooncakeStoreConfig(
+        enable_embedded_master=True,
+        local_hostname="127.0.0.1",
+        protocol="tcp",
+    )
+    store_client = MooncakeStoreClient(store_cfg, transfer_engine=fake_te, store=fake_store)
+    backend = create_ascend_urma_backend(dev, advertise_host="127.0.0.1")
+
+    cache = RivusCache(
+        [pool],
+        store_cfg,
+        backend=backend,
+        store_client=store_client,
+        ring_config=RingConfig(
+            ring_bytes=4 * 1024 * 1024,
+            ring_slots=2,
+            max_pages=32,
+            doorbell_mode="device",
+        ),
+    )
+    teardown_order.clear()  # ignore initial publish_peer pre-delete
+    try:
+        # 1. Peer metadata publishes URMA data_endpoint distinct from Mooncake Store endpoint.
+        peer = store_client.resolve_peer(store_client.transport_endpoint, refresh=True)
+        assert peer is not None
+        assert peer.data_endpoint == cache.transport.receiver_endpoint
+        assert peer.data_endpoint != store_client.transport_endpoint
+
+        # 2. Offload: NPU HBM (K+V) -> PagePacker(host_staging=True) -> pinned Host MR -> CPU slab.
+        keys = [f"ascend-page-{i}" for i in range(len(src_pages))]
+        src_ids = torch.tensor(src_pages, dtype=torch.int64, device=dev)
+        off_h = cache.offload("kv", keys, src_ids)
+        assert off_h.wait(timeout_s=10.0), f"offload failed: {off_h.error}"
+        assert len(fake_te.registered_host_mrs) == 1
+
+        # 3. Load: Host CPU slab -> URMA GatherPush -> NPU HBM Ring (device doorbell) -> K+V pool.
+        assert cache.lookup("req-ascend", keys) == len(keys)
+        dst_tokens = torch.tensor(
+            [p * page_tokens + t for p in dst_pages for t in range(page_tokens)],
+            dtype=torch.int64,
+            device=dev,
+        )
+        load_h = cache.start_load([LoadRequest("req-ascend", len(keys), dst_tokens)])
+        try:
+            for layer in range(num_layers):
+                cache.wait_layer(load_h, layer)
+        finally:
+            cache.finish_load(load_h)
+        assert load_h.ok
+        torch.npu.synchronize(dev)
+
+        for layer in range(num_layers):
+            actual_k = k_layers[layer].cpu()
+            actual_v = v_layers[layer].cpu()
+            for s_p, d_p in zip(src_pages, dst_pages):
+                s_sl = slice(s_p * page_tokens, (s_p + 1) * page_tokens)
+                d_sl = slice(d_p * page_tokens, (d_p + 1) * page_tokens)
+                torch.testing.assert_close(actual_k[d_sl], truth_k[layer][s_sl])
+                torch.testing.assert_close(actual_v[d_sl], truth_v[layer][s_sl])
+
+        orig_tx_close = cache.transport.close
+        cache.transport.close = lambda: (  # type: ignore[method-assign]
+            teardown_order.append("transport_close"),
+            orig_tx_close(),
+        )
+    finally:
+        cache.close()
+
+    # 4. Also verify injecting a pre-built decoupled RivusTransport detects decoupling cleanly.
+    backend2 = create_ascend_urma_backend(dev, advertise_host="127.0.0.1")
+    with (
+        RivusTransport(
+            [pool],
+            backend=backend2,
+            start_rpc_server=False,
+            ring_config=RingConfig(
+                ring_bytes=4 * 1024 * 1024,
+                ring_slots=2,
+                max_pages=32,
+                doorbell_mode="device",
+            ),
+        ) as shared_tx,
+        RivusCache([pool], store_cfg, store_client=store_client, transport=shared_tx) as cache2,
+    ):
+        assert cache2._decoupled_backend is True
+        off2 = cache2.offload("kv", ["shared-k0"], torch.tensor([src_pages[0]], dtype=torch.int64, device=dev))
+        assert off2.wait(timeout_s=10.0), f"injected transport offload failed: {off2.error}"
+        assert cache2.lookup("req-shared", ["shared-k0"]) == 1
+        dst_tok2 = torch.arange(
+            dst_pages[0] * page_tokens, (dst_pages[0] + 1) * page_tokens, dtype=torch.int64, device=dev
+        )
+        lh2 = cache2.start_load([LoadRequest("req-shared", 1, dst_tok2)])
+        try:
+            for layer in range(num_layers):
+                cache2.wait_layer(lh2, layer)
+        finally:
+            cache2.finish_load(lh2)
+        assert lh2.ok
+
+    teardown_order.append("store_client_close")
+    store_client.close()
+
+    # Teardown order for cache 1: host staging MR -> peer unpublish -> transport (then cache 2 MR -> store_client).
+    assert teardown_order[:3] == ["host_mr_unregister", "peer_unpublish", "transport_close"]
+    assert teardown_order[-1] == "store_client_close"

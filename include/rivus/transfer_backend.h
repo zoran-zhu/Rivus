@@ -58,7 +58,7 @@ struct RegisteredRegion {
 };
 
 // Narrow one-sided memory transfer abstraction isolating Rivus core from
-// concrete backends (Mooncake, Ascend URMA, or future NIXL/UCX backends).
+// concrete backends (Mooncake TransferEngine, Ascend URMA, or future NIXL/UCX backends).
 class TransferBackend {
 public:
     virtual ~TransferBackend() = default;

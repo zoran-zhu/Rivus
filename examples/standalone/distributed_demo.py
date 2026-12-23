@@ -23,7 +23,7 @@ from rivus import (
     KVBuffer,
     KVPoolSpec,
     LoadRequest,
-    MooncakeConfig,
+    MooncakeStoreConfig,
     PDLayerSignal,
     RingConfig,
     RivusCache,
@@ -90,7 +90,7 @@ def run_prefill(args: argparse.Namespace) -> None:
         args.num_layers, args.num_pages, args.page_tokens, args.row_bytes,
         device=device, seed=args.seed,
     )
-    cfg = _make_mooncake_config(args)
+    cfg = _make_store_config(args)
     ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=4, max_pages=64)
 
     with RivusCache(
@@ -162,7 +162,7 @@ def run_decode(args: argparse.Namespace) -> None:
         args.num_layers, args.num_pages, args.page_tokens, args.row_bytes,
         device=device, seed=args.seed,
     )
-    cfg = _make_mooncake_config(args)
+    cfg = _make_store_config(args)
     ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=4, max_pages=64)
 
     with RivusCache(
@@ -257,8 +257,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_decode(args)
 
 
-def _make_mooncake_config(args: argparse.Namespace) -> MooncakeConfig:
-    return MooncakeConfig(
+def _make_store_config(args: argparse.Namespace) -> MooncakeStoreConfig:
+    return MooncakeStoreConfig(
         master_server_address=args.master_addr,
         metadata_server="P2PHANDSHAKE",
         local_hostname=args.local_host,

@@ -1,4 +1,4 @@
-"""GPU fragmented-page packer into pre-allocated RDMA-registered staging buffers."""
+"""Device fragmented-page packer into pre-allocated device or pinned host staging buffers."""
 
 from __future__ import annotations
 
@@ -28,7 +28,12 @@ class PackedPageLayout:
 
 
 class PagePacker:
-    """Packs scattered GPU KV pages into lazily allocated, MR-registered GPU staging.
+    """Packs scattered device KV pages into lazily allocated, MR-registered staging.
+
+    By default ``pack_pages`` exports device staging pointers (for GPU-direct RDMA offload).
+    With ``host_staging=True``, packed pages are copied asynchronously into a pinned host
+    staging buffer on the pack stream before returning host pointers (used when the offload
+    store is decoupled from the accelerator transport backend, e.g. Ascend URMA + Mooncake Store).
 
     Each pool reuses one staging buffer; finish reading returned pointers before
     calling ``pack_pages`` again on the same pool or calling ``close()``.
@@ -41,6 +46,7 @@ class PagePacker:
         tp_size: int = 1,
         tp_rank: int = 0,
         max_pages: int = 64,
+        host_staging: bool = False,
         register_memory: RegisterFn | None = None,
         unregister_memory: UnregisterFn | None = None,
     ) -> None:
@@ -64,6 +70,7 @@ class PagePacker:
         self._tp_size = tp_size
         self._tp_rank = tp_rank
         self._max_pages = max_pages
+        self._host_staging = bool(host_staging)
         self._register_memory = register_memory
         self._unregister_memory = unregister_memory
         self._device = device
@@ -90,7 +97,7 @@ class PagePacker:
         src_page_ids: torch.Tensor,
         ready_event: DeviceEvent | None = None,
     ) -> tuple[list[int], list[int]]:
-        """Pack scattered GPU page IDs into the pool's registered staging buffer."""
+        """Pack scattered device page IDs into the pool's registered staging buffer."""
         if src_page_ids.ndim != 1 or src_page_ids.dtype != torch.int64:
             raise ValueError("src_page_ids must be a 1D int64 tensor of page IDs")
         num_pages = int(src_page_ids.numel())
@@ -140,8 +147,17 @@ class PagePacker:
                             staging[:num_pages].view(num_pages, buf_bytes)
                         )
                         offset += buf_bytes
+                if state.host_staging is not None:
+                    src = (
+                        state.unified_staging[:num_pages]
+                        if state.unified_staging is not None
+                        else state.buf_staging[0][:num_pages].view(
+                            num_pages, state.page_object_bytes
+                        )
+                    )
+                    state.host_staging[:num_pages].copy_(src, non_blocking=True)
 
-            # Ensure GPU writes are visible before handing raw pointers to RDMA / Mooncake.
+            # Ensure device writes (and optional D2H copy) are visible before handing raw pointers.
             self._stream.synchronize()
 
             base_ptr = state.registered_ptr
@@ -152,7 +168,7 @@ class PagePacker:
         return ptrs, sizes
 
     def close(self) -> None:
-        """Drain pack stream and unregister all allocated GPU staging memory regions."""
+        """Drain pack stream and unregister all allocated staging memory regions."""
         first_error: Exception | None = None
         with self._lock:
             if self._closed:
@@ -220,14 +236,26 @@ class PagePacker:
 
         if len(pool.buffers) == 1:
             unified_staging = None
-            export_tensor = buf_staging[0]
+            device_export = buf_staging[0]
         else:
             unified_staging = torch.empty(
                 (self._max_pages, page_object_bytes),
                 dtype=torch.uint8,
                 device=self._device,
             )
-            export_tensor = unified_staging
+            device_export = unified_staging
+
+        if self._host_staging:
+            with self._dev_mod.device(self._device):
+                host_staging = torch.empty(
+                    (self._max_pages, page_object_bytes),
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+            export_tensor = host_staging
+        else:
+            host_staging = None
+            export_tensor = device_export
 
         registered_ptr = export_tensor.data_ptr()
         if self._register_memory is not None:
@@ -239,6 +267,7 @@ class PagePacker:
             full_page_bytes=full_page_bytes_list,
             buf_staging=buf_staging,
             unified_staging=unified_staging,
+            host_staging=host_staging,
             page_object_bytes=page_object_bytes,
             registered_ptr=registered_ptr,
         )
@@ -273,9 +302,10 @@ def compute_packed_page_layout(pool: KVPoolSpec, tp_size: int) -> PackedPageLayo
 @dataclass
 class _KVPoolStaging:
     shard_index: int
-    buf_ptrs: list[torch.Tensor]  # [num_buffers], each int64 CUDA [num_phys_layers]
+    buf_ptrs: list[torch.Tensor]  # [num_buffers], each int64 device [num_phys_layers]
     full_page_bytes: list[int]
-    buf_staging: list[torch.Tensor]  # each uint8 CUDA [max_pages, num_phys_layers, shard_bytes]
+    buf_staging: list[torch.Tensor]  # each uint8 device [max_pages, num_phys_layers, shard_bytes]
     unified_staging: torch.Tensor | None  # non-None when len(buffers) > 1
+    host_staging: torch.Tensor | None  # non-None when host_staging=True
     page_object_bytes: int
     registered_ptr: int

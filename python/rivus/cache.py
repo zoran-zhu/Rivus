@@ -16,15 +16,15 @@ import torch
 
 from rivus.device import DeviceEvent, is_accelerator
 from rivus.kv_spec import KVPoolSpec, compute_shard_bytes, normalize_pool_map
-from rivus.mooncake_control import (
-    MooncakeConfig,
-    MooncakeControlClient,
+from rivus.mooncake_store import (
+    MooncakeStoreClient,
+    MooncakeStoreConfig,
     ReplicaLocation,
     format_host_port,
     split_host_port,
 )
 from rivus.offload import OffloadHandle, PageOffloader
-from rivus.page_packer import PackedPageLayout, compute_packed_page_layout
+from rivus.page_packer import PackedPageLayout, PagePacker, compute_packed_page_layout
 from rivus.prefix_load import LoadHandle, LoadSource, RingConfig
 from rivus.rate_policy import ForwardBatchMeta, RatePolicy
 from rivus.transport import RivusTransport
@@ -53,11 +53,12 @@ class RivusCache:
     def __init__(
         self,
         pools: list[KVPoolSpec],
-        mooncake_config: MooncakeConfig,
-        nic: str,
+        store_config: MooncakeStoreConfig,
+        nic: str = "",
         *,
         namespace: str = "",
-        transfer_engine: Any = None,
+        backend: Any = None,
+        source_regions: Sequence[tuple[int, int]] = (),
         tp_group: Any = None,
         rate_policy: RatePolicy | None = None,
         ring_config: RingConfig | None = None,
@@ -66,13 +67,24 @@ class RivusCache:
         rpc_port: int = 0,
         packer_max_pages: int = 64,
         max_queued_offloads: int = 64,
-        control_client: MooncakeControlClient | None = None,
+        store_client: MooncakeStoreClient | None = None,
         transport: RivusTransport | None = None,
     ) -> None:
         if not pools:
             raise ValueError("RivusCache requires at least one KVPoolSpec")
         if packer_max_pages <= 0 or max_queued_offloads <= 0:
             raise ValueError("packer_max_pages and max_queued_offloads must be positive")
+        if backend is not None and transport is not None:
+            raise ValueError("RivusCache cannot accept both backend and transport")
+
+        validated_regions: list[tuple[int, int]] = []
+        for base, size in source_regions:
+            base_i, size_i = int(base), int(size)
+            if base_i <= 0 or size_i <= 0:
+                raise ValueError(
+                    f"source_regions entries must have positive (base, size), got ({base}, {size})"
+                )
+            validated_regions.append((base_i, size_i))
 
         self._pools = list(pools)
         self._pool_names = tuple(p.name for p in self._pools)
@@ -106,11 +118,8 @@ class RivusCache:
                 )
         self._namespace = _compute_layout_namespace(self._pools, self._tp_size, namespace)
 
-        prefer_local_setting = (
-            control_client.config.prefer_local
-            if control_client is not None and hasattr(control_client, "config")
-            else mooncake_config.prefer_local
-        )
+        self._store_config = getattr(store_client, "config", None) or store_config
+        prefer_local_setting = self._store_config.prefer_local
         self._pool_meta: dict[str, _PoolLayoutMeta] = {}
         for idx, pool in enumerate(self._pools):
             if pool.name in self._pool_meta:
@@ -119,20 +128,24 @@ class RivusCache:
                 idx, pool, self._tp_size, self._tp_rank, prefer_local_setting
             )
 
-        self._owns_control = control_client is None
+        self._owns_store_client = store_client is None
         self._owns_transport = transport is None
+        self._decoupled_backend = backend is not None
+        self._published_peer = False
         self._closed = False
         self._close_lock = threading.Lock()
-        self._control: MooncakeControlClient | None = None
+        self._store_client: MooncakeStoreClient | None = None
         self._transport: RivusTransport | None = None
+        self._offload_packer: PagePacker | None = None
         self._offloader: PageOffloader | None = None
+        self._registered_source_regions: list[int] = []
         self._cached_layer_layouts: list[Any] | None = None
         self._lookup_lock = threading.Lock()
         self._lookup_executor: ThreadPoolExecutor | None = None
         self._pending_lookups: dict[str, _PendingLookup] = {}
-        self._handle_endpoints: weakref.WeakKeyDictionary[LoadHandle, list[tuple[str, str]]] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._handle_endpoints: weakref.WeakKeyDictionary[
+            LoadHandle, list[tuple[str, str, str]]
+        ] = weakref.WeakKeyDictionary()
 
         try:
             self._lookup_executor = ThreadPoolExecutor(
@@ -143,19 +156,16 @@ class RivusCache:
                 from rivus import _C
 
                 profile = _C.load_hardware_profile(hardware_profile_path)
-                # Apply Mooncake env vars before MooncakeControlClient initializes TransferEngine.
-                _C.apply_mooncake_env(profile)
+                # Apply Mooncake TransferEngine env vars only when Mooncake is the data plane.
+                if backend is None:
+                    _C.apply_mooncake_transfer_env(profile)
                 runtime_config = profile.runtime
 
             pool_device = pools[0].device if is_accelerator(pools[0].device) else None
-            self._control = (
-                control_client
-                if control_client is not None
-                else MooncakeControlClient(
-                    mooncake_config,
-                    transfer_engine=transfer_engine,
-                    device=pool_device,
-                )
+            self._store_client = (
+                store_client
+                if store_client is not None
+                else MooncakeStoreClient(store_config, device=pool_device)
             )
             self._transport = (
                 transport
@@ -163,23 +173,45 @@ class RivusCache:
                 else RivusTransport(
                     self._pools,
                     nic=nic,
-                    transfer_engine=self._control.transfer_engine,
+                    backend=backend,
+                    transfer_engine=(
+                        None if backend is not None else self._store_client.transfer_engine
+                    ),
                     rpc_host=rpc_host,
                     rpc_port=rpc_port,
                     tp_group=tp_group,
                     rate_policy=rate_policy,
                     ring_config=ring_config,
                     runtime_config=runtime_config,
-                    receiver_endpoint=self._control.transport_endpoint,
+                    receiver_endpoint=(
+                        None if backend is not None else self._store_client.transport_endpoint
+                    ),
                     packer_max_pages=packer_max_pages,
                 )
+            )
+            # Detect decoupling for both explicit backend= and injected decoupled transport=.
+            self._decoupled_backend = backend is not None or (
+                self._transport.receiver_endpoint != self._store_client.transport_endpoint
+            )
+
+            self._register_source_regions(
+                validated_regions,
+                discover_from_store=self._decoupled_backend,
             )
 
             epoch = self._transport.source_epoch
             if self._transport.rpc_addr:
+                data_host = (
+                    split_host_port(self._transport.receiver_endpoint)[0]
+                    if self._decoupled_backend
+                    else ""
+                )
+                if data_host in ("", "0.0.0.0", "::", "local"):
+                    data_host = ""
                 advertised_host = (
-                    split_host_port(self._control.transport_endpoint)[0]
-                    or self._control.config.local_hostname
+                    data_host
+                    or split_host_port(self._store_client.transport_endpoint)[0]
+                    or self._store_config.local_hostname
                 )
                 rewrite_loopback = self._transport.rpc_bind_host in ("", "0.0.0.0", "::")
                 advertised_addr = self._advertised_rpc_addr(
@@ -187,11 +219,31 @@ class RivusCache:
                     advertised_host,
                     rewrite_loopback=rewrite_loopback,
                 )
-                self._control.publish_peer(advertised_addr, epoch.hi, epoch.lo)
+                self._store_client.publish_peer(
+                    advertised_addr,
+                    epoch.hi,
+                    epoch.lo,
+                    data_endpoint=self._transport.receiver_endpoint,
+                )
+                self._published_peer = True
+
+            if self._decoupled_backend:
+                self._offload_packer = PagePacker(
+                    self._pools,
+                    tp_size=self._tp_size,
+                    tp_rank=self._tp_rank,
+                    max_pages=self._packer_max_pages,
+                    host_staging=True,
+                    register_memory=self._store_client.register_host_buffer,
+                    unregister_memory=self._store_client.unregister_host_buffer,
+                )
+                pack_pages_fn = self._offload_packer.pack_pages
+            else:
+                pack_pages_fn = self._transport.pack_pages
 
             self._offloader = PageOffloader(
                 {pool.name: pool.device for pool in self._pools},
-                pack_pages=self._transport.pack_pages,
+                pack_pages=pack_pages_fn,
                 put_pages=self._put_pages,
                 available_bytes_per_sec=self._transport.remaining_bandwidth,
                 max_pages_per_chunk=self._packer_max_pages,
@@ -207,9 +259,9 @@ class RivusCache:
         return self._transport
 
     @property
-    def control(self) -> MooncakeControlClient:
-        assert self._control is not None
-        return self._control
+    def store_client(self) -> MooncakeStoreClient:
+        assert self._store_client is not None
+        return self._store_client
 
     @property
     def namespace(self) -> str:
@@ -240,8 +292,8 @@ class RivusCache:
             scoped_by_pool[pool_name] = scoped
             all_scoped.extend(scoped)
 
-        assert self._control is not None
-        exists_flags = self._control.batch_exists(all_scoped)
+        assert self._store_client is not None
+        exists_flags = self._store_client.batch_exists(all_scoped)
 
         hit_pages: int | None = None
         offset = 0
@@ -274,7 +326,7 @@ class RivusCache:
                 ]
                 # Fetch replica descriptors for hit pages in the background so this RPC
                 # overlaps with engine request setup and avoids querying missed tail keys.
-                fut = self._lookup_executor.submit(self._control.lookup_replicas, hit_scoped)
+                fut = self._lookup_executor.submit(self._store_client.lookup_replicas, hit_scoped)
                 self._pending_lookups[request_id] = _PendingLookup(
                     hit_pages=hit_pages,
                     hit_keys_by_pool=hit_keys_by_pool,
@@ -299,7 +351,7 @@ class RivusCache:
         if not requests:
             raise ValueError("requests must not be empty")
 
-        assert self._control is not None and self._transport is not None
+        assert self._store_client is not None and self._transport is not None
 
         # Validate request IDs and destination indices before mutating stashed lookups.
         seen_ids: set[str] = set()
@@ -434,7 +486,7 @@ class RivusCache:
         src_page_ids: torch.Tensor,
         ready_event: DeviceEvent | None = None,
     ) -> OffloadHandle:
-        """Enqueue an asynchronous GPU-staging offload into Mooncake Store."""
+        """Enqueue an asynchronous staged offload (device or pinned host) into Mooncake Store."""
         self._ensure_open()
         offloader = self._offloader
         if offloader is None:
@@ -443,13 +495,19 @@ class RivusCache:
         return offloader.submit(pool_name, scoped_keys, src_page_ids, ready_event)
 
     def close(self) -> None:
-        """Drain queued offloads, then close owned transport and Mooncake control client."""
+        """Drain queued offloads, then close owned packer, transport, and Mooncake store client."""
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
             offloader = self._offloader
             self._offloader = None
+            offload_packer = self._offload_packer
+            self._offload_packer = None
+            registered_regions = list(self._registered_source_regions)
+            self._registered_source_regions.clear()
+            published_peer = self._published_peer
+            self._published_peer = False
 
         with self._lookup_lock:
             lookup_executor = self._lookup_executor
@@ -467,10 +525,21 @@ class RivusCache:
             steps.append(lambda: lookup_executor.shutdown(wait=True, cancel_futures=True))
         if offloader is not None:
             steps.append(offloader.close)
+        if offload_packer is not None:
+            steps.append(offload_packer.close)
+        if published_peer and not self._owns_store_client and self._store_client is not None:
+            unpub_fn = getattr(self._store_client, "unpublish_peer", None)
+            if callable(unpub_fn):
+                steps.append(unpub_fn)
+        if not self._owns_transport and self._transport is not None and registered_regions:
+            unreg_fn = getattr(self._transport.runtime, "unregister_source_region", None)
+            if callable(unreg_fn):
+                for base in registered_regions:
+                    steps.append(lambda b=base, fn=unreg_fn: fn(b))
         if self._owns_transport and self._transport is not None:
             steps.append(self._transport.close)
-        if self._owns_control and self._control is not None:
-            steps.append(self._control.close)
+        if self._owns_store_client and self._store_client is not None:
+            steps.append(self._store_client.close)
         for step in steps:
             try:
                 step()
@@ -507,6 +576,43 @@ class RivusCache:
         host = split_host_port(local_hostname)[0]
         return format_host_port(host, port_str) if host else bound_addr
 
+    def _register_source_regions(
+        self,
+        explicit_regions: Sequence[tuple[int, int]],
+        *,
+        discover_from_store: bool,
+    ) -> None:
+        assert self._store_client is not None and self._transport is not None
+        candidates = list(explicit_regions)
+        if discover_from_store:
+            list_fn = getattr(self._store_client, "list_local_memory_regions", None)
+            if callable(list_fn):
+                candidates.extend(list_fn())
+        if not candidates:
+            if discover_from_store and self._store_config.global_segment_size > 0:
+                logger.warning(
+                    "RivusCache: decoupled backend discovered no local Mooncake Store CPU "
+                    "segments; build with RIVUS_WITH_MOONCAKE_TRANSFER=ON or pass "
+                    "source_regions=[(base, size)] so local GatherPush reads do not fail "
+                    "with OUT_OF_BOUNDS"
+                )
+            return
+        reg_fn = getattr(self._transport.runtime, "register_source_region", None)
+        if not callable(reg_fn):
+            return
+        # Coalesce by base_addr (keeping max size) because C++ TransportRuntime requires
+        # unique base addresses across explicit source regions.
+        by_base: dict[int, int] = {}
+        for base, size in candidates:
+            base_i, size_i = int(base), int(size)
+            if base_i > 0 and size_i > 0 and size_i > by_base.get(base_i, 0):
+                by_base[base_i] = size_i
+        for base_i, size_i in by_base.items():
+            # GatherPush reads local Store CPU segments via CPU memcpy into its own
+            # registered GatherBufferPool, so no extra transport MR registration is needed.
+            reg_fn(base_i, size_i, False)
+            self._registered_source_regions.append(base_i)
+
     def _put_pages(
         self,
         pool_name: str,
@@ -514,9 +620,9 @@ class RivusCache:
         buffer_ptrs: list[int],
         sizes: list[int],
     ) -> list[int]:
-        assert self._control is not None
+        assert self._store_client is not None
         meta = self._pool_meta[pool_name]
-        return self._control.batch_put_from(
+        return self._store_client.batch_put_from(
             keys, buffer_ptrs, sizes, prefer_local=meta.prefer_local
         )
 
@@ -583,10 +689,10 @@ class RivusCache:
         stashed: list[
             tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]
         ],
-    ) -> tuple[list[LoadSource], list[tuple[str, str]]]:
+    ) -> tuple[list[LoadSource], list[tuple[str, str, str]]]:
         from rivus import _C
 
-        assert self._control is not None and self._transport is not None
+        assert self._store_client is not None and self._transport is not None
         num_pools = len(self._pools)
         per_endpoint: dict[str, tuple[list[list[int]], dict[int, list[int]]]] = {}
         page_cursor = 0
@@ -604,8 +710,8 @@ class RivusCache:
 
         layer_layouts = self._get_layer_layouts()
         load_sources: list[LoadSource] = []
-        remote_peers: list[tuple[str, str]] = []
-        local_ep = self._control.transport_endpoint
+        remote_peers: list[tuple[str, str, str]] = []
+        local_ep = self._store_client.transport_endpoint
 
         for ep, (addrs_by_pool, pos_by_pool) in per_endpoint.items():
             if ep == local_ep:
@@ -613,12 +719,12 @@ class RivusCache:
                 local_epoch = self._transport.source_epoch
                 expected_epoch = _C.Epoch(int(local_epoch.hi), int(local_epoch.lo))
             else:
-                peer = self._control.resolve_peer(ep)
+                peer = self._store_client.resolve_peer(ep)
                 if peer is None:
                     raise RuntimeError(f"failed to resolve Rivus peer RPC endpoint for {ep!r}")
                 source_rpc_addr = peer.rpc_addr
                 expected_epoch = _C.Epoch(peer.epoch_hi, peer.epoch_lo)
-                remote_peers.append((ep, source_rpc_addr))
+                remote_peers.append((ep, source_rpc_addr, peer.data_endpoint))
 
             layout = _C.GatherLayout()
             comp_pages = []
@@ -660,14 +766,14 @@ class RivusCache:
             peers = self._handle_endpoints.pop(handle, ())
         if not peers or self._closed:
             return
-        assert self._control is not None and self._transport is not None
-        for ep, rpc_addr in peers:
-            self._control.invalidate_peer(ep)
+        assert self._store_client is not None and self._transport is not None
+        for ep, rpc_addr, data_ep in peers:
+            self._store_client.invalidate_peer(ep)
             self._transport.evict_rpc_client(rpc_addr)
             try:
-                self._transport.runtime.reset_peer(ep)
+                self._transport.runtime.reset_peer(data_ep)
             except Exception as reset_exc:
-                logger.warning("RivusCache: reset_peer(%s) failed: %s", ep, reset_exc)
+                logger.warning("RivusCache: reset_peer(%s) failed: %s", data_ep, reset_exc)
 
 
 @dataclass

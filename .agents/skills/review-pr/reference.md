@@ -6,7 +6,7 @@ Domain-specific review lenses for Rivus PRs:
 - **Source bounds validation**: every `[addr, addr + object_bytes)` in `SourcePages` is checked against local `RegisteredRegion` / `SegmentDesc::buffers` before gather workers read it.
 - **Session & DMA drain**: `EndSession`, cancellation, and error paths wait for all gather tasks, RDMA data batches, doorbell WRITEs, and credit READs to complete before releasing staging blocks or returning.
 - **Gather buffer pool & rail scheduling**: `GatherBufferPool` per-rail multi-session block counts stay balanced on rate changes, `TrimTail`, and cancellation; `RateController` never starves foreground Prefix/PD traffic under heavy background offload.
-- **No Mooncake patches**: `MooncakeBackend` uses only official `TransferEngine` APIs and skips `InvalidatePeer` on the local endpoint.
+- **No Mooncake patches**: `MooncakeTransferBackend` uses only official `TransferEngine` APIs and skips `InvalidatePeer` on the local endpoint.
 
 ## 2. CUDA Kernels (`src/kernels/cuda/kv_ops.cu`)
 - **Layer-agnostic & standalone**: pure PyTorch CUDA extension, no `sgl_kernel` or `tvm::ffi`.

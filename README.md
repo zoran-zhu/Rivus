@@ -15,15 +15,15 @@ Rivus exposes two Python entry points—use the transport directly with your own
 
 | Entry Point | Module | Role |
 |---|---|---|
-| `RivusTransport` | [`python/rivus/transport.py`](python/rivus/transport.py) | **Core data plane.** Plugs directly into your own cache manager and metadata service (`start_load`, `pack_pages`, `open_pd_session`, `create_pd_receive_pool`; paired with `PDReceivePool` and `PDLayerSignal` from `rivus`). |
+| `RivusTransport` | [`python/rivus/transport.py`](python/rivus/transport.py) | **Core data plane.** Plugs directly into your cache manager for prefix loading, page packing/offload, and layer-wise PD transfers. |
 | `RivusCache` | [`python/rivus/cache.py`](python/rivus/cache.py) | **Optional wrapper.** Pairs `RivusTransport` with Mooncake Store for out-of-the-box lookup, loading, and offloading, without managing indexing or eviction. |
 
 ## Build & Install
 
 ### Requirements
 
-- Python >= 3.10, PyTorch with CUDA, `pybind11`, CMake >= 3.20, and a C++20 compiler.
-- **Optional (multi-node RDMA/TCP)**: unmodified upstream [Mooncake](https://github.com/kvcache-ai/Mooncake) (`mooncake-transfer-engine` and `mooncake-store`).
+- Python >= 3.10, PyTorch with CUDA (NVIDIA) or `torch_npu` + CANN/UMDK (Huawei Ascend 950DT), `pybind11`, CMake >= 3.20, and a C++20 compiler.
+- **Optional (multi-node transfers & Store)**: unmodified upstream [Mooncake](https://github.com/kvcache-ai/Mooncake) (`mooncake-transfer-engine` and `mooncake-store`), and/or UMDK `liburma` on Ascend 950DT.
 
 ### Install with a Coding Agent
 
@@ -31,23 +31,23 @@ Using Claude Code, Codex, Cursor, Gemini CLI, or another coding agent? Paste thi
 
 ```text
 Install and verify Rivus in this repository following the Build & Install section of README.md:
-1. Check my environment first (Python >= 3.10, PyTorch with CUDA, pybind11, CMake >= 3.20, C++20 compiler, and whether Mooncake is installed). Stop and report if any system prerequisite is missing instead of modifying system packages.
-2. Install the Python package (`pip install -e ".[dev]"`) and build the C++ extension `rivus._C` into `python/rivus/`. Automatically pass `-DRIVUS_WITH_MOONCAKE=ON` (with include/lib paths if needed) if Mooncake is detected.
-3. Verify the installation by running `python3 examples/standalone/local_demo.py`, `ctest --test-dir build --output-on-failure`, and `pytest -v tests/`, then summarize the build configuration and test results.
+1. Check my environment first (Python >= 3.10, PyTorch with CUDA or torch_npu + CANN/UMDK, pybind11, CMake >= 3.20, C++20 compiler, and whether Mooncake is installed). Stop and report if any system prerequisite is missing instead of modifying system packages.
+2. Install the Python package (`pip install -e ".[dev]"`) and build the C++ extension `rivus._C` into `python/rivus/`. Enable `-DRIVUS_WITH_MOONCAKE_TRANSFER=ON` when Mooncake is detected, and `-DRIVUS_WITH_ASCEND_URMA=ON` on Ascend 950DT.
+3. Verify the installation by running `ctest --test-dir build --output-on-failure`, `pytest -v tests/`, and (on CUDA) `python3 examples/standalone/local_demo.py`, then summarize the build configuration and test results.
 ```
 
 ### Manual Build
 
-#### 1. Python Package & CUDA Kernels
+#### 1. Python Package & Device Kernels
 
-With an editable install (`pip install -e .`), `src/kernels/cuda/kv_ops.cu` compiles lazily via PyTorch JIT on first use. For non-editable installs or pre-built kernels, build `rivus._kernels` ahead of time (AOT) with `RIVUS_BUILD_KERNELS=1`:
+With an editable install (`pip install -e .`), CUDA or Ascend device kernels compile lazily on first use. For non-editable installs or ahead-of-time (AOT) compilation, set `RIVUS_BUILD_KERNELS=1`:
 
 ```bash
 pip install -e .
 # Include dev/test tools (pybind11, pytest, ruff):
 pip install -e ".[dev]"
 
-# Optional: pre-build rivus._kernels AOT
+# Optional: pre-build device kernels AOT (auto-detects CUDA or Ascend)
 RIVUS_BUILD_KERNELS=1 pip install -e . --no-build-isolation
 ```
 
@@ -64,7 +64,10 @@ cmake --build build -j
 cp build/python/rivus/_C*.so python/rivus/
 ```
 
-To enable Mooncake RDMA/TCP transfers, add `-DRIVUS_WITH_MOONCAKE=ON` to the `cmake -B build` command above (plus `-DMOONCAKE_INCLUDE_DIR=... -DMOONCAKE_LIBRARY=...` if Mooncake is installed outside default search paths).
+Enable transfer backends by adding the corresponding CMake option(s) to `cmake -B build`:
+
+- **NVIDIA RDMA/TCP**: `-DRIVUS_WITH_MOONCAKE_TRANSFER=ON` (plus `-DMOONCAKE_INCLUDE_DIR=... -DMOONCAKE_LIBRARY=...` if Mooncake is outside default search paths).
+- **Huawei Ascend 950DT (URMA)**: `-DRIVUS_WITH_ASCEND_URMA=ON` (also add `-DRIVUS_WITH_MOONCAKE_TRANSFER=ON` when using `RivusCache` with Mooncake Store).
 
 ## Quick Start & Examples
 
@@ -85,6 +88,6 @@ Explore the included examples:
 # C++ unit tests
 ctest --test-dir build --output-on-failure
 
-# Python & CUDA tests (requires a CUDA GPU for kernel and transport suites)
+# Python & device tests (requires a CUDA GPU or Ascend NPU for kernel and transport suites)
 pytest -v tests/
 ```

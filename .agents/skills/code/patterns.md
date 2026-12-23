@@ -1,20 +1,20 @@
 # Rivus Design Patterns
 
-This file captures the architectural invariants and engineering patterns that keep Rivus decoupled, predictable, and safe across C++, CUDA, and Python.
+This file captures the architectural invariants and engineering patterns that keep Rivus decoupled, predictable, and safe across C++, device kernels (CUDA/AscendC), and Python.
 
 ## 1. Strict Layering & Zero Upstream Forks
 
 - **Three clean layers**:
-  1. `TransferBackend` (`include/rivus/transfer_backend.h`) isolates transport backends (`src/backends/mooncake/`, `src/backends/ascend_urma/`, and future NIXL/UCX backends).
-  2. `TransportRuntime` + `src/kernels/cuda/kv_ops.cu` + `RivusTransport` form the control-plane-agnostic, single-rank KV data plane.
-  3. `RivusCache` (`python/rivus/cache.py`) + `mooncake_control.py` + `offload.py` provide the default turnkey facade over unmodified official `MooncakeDistributedStore`.
+  1. `TransferBackend` (`include/rivus/transfer_backend.h`) isolates transport backends (`src/backends/mooncake_transfer/`, `src/backends/ascend_urma/`, and future NIXL/UCX backends).
+  2. `TransportRuntime` + `src/kernels/` (`cuda/kv_ops.cu`, `ascend/kv_ops.cpp`) + `RivusTransport` form the control-plane-agnostic, single-rank KV data plane.
+  3. `RivusCache` (`python/rivus/cache.py`) + `mooncake_store.py` + `offload.py` provide the default turnkey facade over unmodified official `MooncakeDistributedStore`.
 - **No inference engine imports in core**: `include/`, `src/`, and `python/rivus/` must never import `sglang`, `vllm`, or `tvm::ffi`. All engine-specific integration stays under `examples/`.
 - **No Mooncake source patches**: configure official `TransferEngine` via env vars before init, share handles via `get_engine_ptr()`, and use official `batch_get_replica_desc` / `batch_put_from` APIs.
 
 ## 2. Single-Rank Core & Optional TP Group
 
 - **Control-plane TP sync belongs to the inference engine**: `RivusCache` and `RivusTransport` do not create gloo process groups to synchronize lookup hit lengths or offload completions across TP ranks.
-- **Data-plane `tp_group` is opt-in**: only passed when `tp_sharded` (or TP-sharded PD) needs NCCL `AllGather` reconstruction.
+- **Data-plane `tp_group` is opt-in**: only passed when `tp_sharded` (or TP-sharded PD) needs NCCL/HCCL `AllGather` reconstruction.
 
 ## 3. Resource Ownership & DMA Drain Safety
 
@@ -51,5 +51,5 @@ Rivus C++ follows Google C++ Style (`.clang-format`: 4-space indent, 100-column 
   - Document thread ownership on multi-threaded state (`Shared between rail runner and gather workers (atomic)` vs `Accessed exclusively by the rail runner thread`). On private helpers requiring a caller-held lock, annotate the specific mutex (`// requires mutex_`, `// requires rail.control_mutex`) instead of using a generic `Locked` suffix.
   - Public C++ APIs return `Status` / `Expected<T>` without throwing; internal constructors (`GatherChunkLayout`) may throw only if caught and converted to `Status` at the public boundary; `assert` guards internal invariants only.
 - **Header organization**:
-  - `include/rivus/` contains only public core headers (`status.h`, `protocol.h`, `transfer_backend.h`, `transport_runtime.h`, `hardware_profile.h`, `rpc_server.h`), with optional backend factory headers under `include/rivus/backends/` (`mooncake.h`, `ascend_urma.h`). Private core headers and sources live under `src/core/` as `PRIVATE` CMake includes, backend implementations live under `src/backends/<name>/`, pybind11 bindings live in `src/bindings/pybind.cpp`, and PyTorch/CUDA primitives live under `src/kernels/cuda/` (`src/kernels/cuda/kv_ops.cu`).
+  - `include/rivus/` contains only public core headers (`status.h`, `protocol.h`, `transfer_backend.h`, `transport_runtime.h`, `hardware_profile.h`, `rpc_server.h`), with optional backend factory headers under `include/rivus/backends/` (`mooncake_transfer.h`, `ascend_urma.h`). Private core headers and sources live under `src/core/` as `PRIVATE` CMake includes, backend implementations live under `src/backends/<name>/`, pybind11 bindings live in `src/bindings/pybind.cpp`, and device primitives live under `src/kernels/` (`cuda/kv_ops.cu`, `ascend/kv_ops.cpp`).
   - Keep headers self-contained, prefer forward declarations where possible (`rpc_server.h`), isolate SIMD intrinsics (`<immintrin.h>`) inside `.cpp` files, and treat `ErrorCode` numeric values (`status.h`) and RPC serialization order (`protocol.h` / `rpc_server.cpp`) as wire-stable (append-only or bump protocol version).

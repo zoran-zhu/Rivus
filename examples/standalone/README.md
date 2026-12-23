@@ -4,13 +4,13 @@ Engine-free runnable examples exercising `RivusCache` and `RivusTransport` direc
 
 ## Overview & Files
 
-- [local_demo.py](local_demo.py): single-GPU quickstart requiring no Mooncake master or RDMA NIC. Uses module-private `_FakeMooncakeStore` and `_FakeTransportRuntime` doubles to exercise real `RivusCache`, `RivusTransport`, `PDReceivePool`, `PDLayerSignal`, `ComputeRatePolicy`, and CUDA kernels end-to-end.
-- [distributed_demo.py](distributed_demo.py): multi-node (or two-process) demo with **no fake doubles**, running unmodified `MooncakeDistributedStore`, `TransferEngine`, C++ `TransportRuntime` (RDMA or TCP), `RivusCache`, and `RivusTransport` for cross-node Prefix load and layer-wise PD.
+- [local_demo.py](local_demo.py): single-GPU quickstart using in-process mocks (no Mooncake master or RDMA NIC required) to run Prefix offload/load, layer-wise PD, and compute-aware rate control end-to-end.
+- [distributed_demo.py](distributed_demo.py): real multi-node (or two-process) Prefix + layer-wise PD demo over unmodified Mooncake RDMA or TCP.
 
 ## Prerequisites
 
-- Follow the root [Build & Install](../../README.md#build--install) steps to install `rivus` and build `rivus._C` on a CUDA GPU host (`rivus._kernels` compiles lazily via JIT or can be pre-built AOT).
-- For `distributed_demo.py`: build `rivus._C` with `-DRIVUS_WITH_MOONCAKE=ON`, install official `mooncake`, and run a `mooncake_master` reachable from both nodes.
+- Follow the root [Build & Install](../../README.md#build--install) steps to install `rivus` and build `rivus._C` on a CUDA GPU host.
+- For `distributed_demo.py`: build `rivus._C` with `-DRIVUS_WITH_MOONCAKE_TRANSFER=ON`, install official `mooncake`, and run a `mooncake_master` reachable from both nodes.
 
 ## Run
 

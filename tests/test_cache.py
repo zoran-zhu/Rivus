@@ -1,4 +1,4 @@
-"""Unit and GPU end-to-end tests for MooncakeControlClient and RivusCache."""
+"""Unit and GPU end-to-end tests for MooncakeStoreClient and RivusCache."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ from rivus.cache import (
     _compute_layout_namespace,
 )
 from rivus.kv_spec import KVBuffer, KVPoolSpec
-from rivus.mooncake_control import (
-    MooncakeConfig,
-    MooncakeControlClient,
+from rivus.mooncake_store import (
+    MooncakeStoreConfig,
+    MooncakeStoreClient,
     PeerEndpoint,
     parse_byte_size,
 )
@@ -171,7 +171,7 @@ class _FakeTransferEngine:
         return self._port
 
 
-def test_parse_byte_size_and_mooncake_config():
+def test_parse_byte_size_and_mooncake_store_config():
     assert parse_byte_size(1024) == 1024
     assert parse_byte_size("16gb") == 16 * (1 << 30)
     assert parse_byte_size(" 512 MB ") == 512 * (1 << 20)
@@ -182,7 +182,7 @@ def test_parse_byte_size_and_mooncake_config():
     with pytest.raises(ValueError):
         parse_byte_size("gb")
 
-    cfg = MooncakeConfig.from_dict(
+    cfg = MooncakeStoreConfig.from_dict(
         {
             "master_server_address": "10.0.0.1:50051",
             "local_hostname": "10.0.0.2",
@@ -199,60 +199,60 @@ def test_parse_byte_size_and_mooncake_config():
     assert cfg.prefer_local == "auto"
 
     assert (
-        MooncakeConfig.from_dict(
+        MooncakeStoreConfig.from_dict(
             {"master_server_address": "127.0.0.1:50051", "prefer_local": "false"}
         ).prefer_local
         is False
     )
     assert (
-        MooncakeConfig.from_dict(
+        MooncakeStoreConfig.from_dict(
             {"master_server_address": "127.0.0.1:50051", "prefer_local": "AUTO"}
         ).prefer_local
         == "auto"
     )
     assert (
-        MooncakeConfig.from_dict(
+        MooncakeStoreConfig.from_dict(
             {"master_server_address": "127.0.0.1:50051", "prefer_local": True}
         ).prefer_local
         is True
     )
     with pytest.raises(ValueError, match="prefer_local"):
-        MooncakeConfig(
+        MooncakeStoreConfig(
             master_server_address="127.0.0.1:50051",
             prefer_local=1,  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError, match="invalid boolean"):
-        MooncakeConfig.from_dict(
+        MooncakeStoreConfig.from_dict(
             {"master_server_address": "127.0.0.1:50051", "prefer_local": "bogus"}
         )
 
     with pytest.raises(ValueError, match="int or string"):
         parse_byte_size(True)
     with pytest.raises(ValueError, match="master_server_address"):
-        MooncakeConfig()
+        MooncakeStoreConfig()
     with pytest.raises(ValueError, match="local_hostname"):
-        MooncakeConfig(master_server_address="10.0.0.1:50051")
-    local_cfg = MooncakeConfig(master_server_address="127.0.0.1:50051")
+        MooncakeStoreConfig(master_server_address="10.0.0.1:50051")
+    local_cfg = MooncakeStoreConfig(master_server_address="127.0.0.1:50051")
     assert local_cfg.local_hostname == "127.0.0.1"
-    emb = MooncakeConfig(enable_embedded_master=True)
+    emb = MooncakeStoreConfig(enable_embedded_master=True)
     assert emb.enable_embedded_master
     assert emb.local_hostname == "127.0.0.1"
 
 
-def test_mooncake_control_client_peer_discovery_and_replica_selection():
+def test_mooncake_store_client_peer_discovery_and_replica_selection():
     fake_te = _FakeTransferEngine(rpc_port=16639)
-    # Segment name host (10.0.0.1) overrides MooncakeConfig.local_hostname (10.0.0.99).
+    # Segment name host (10.0.0.1) overrides MooncakeStoreConfig.local_hostname (10.0.0.99).
     fake_store = _InMemoryMooncakeStore(
         segment_name="10.0.0.1:13795",
         transport_endpoint="10.0.0.1:16639",
     )
-    cfg = MooncakeConfig(
+    cfg = MooncakeStoreConfig(
         master_server_address="10.0.0.1:50051",
         local_hostname="10.0.0.99",
         rpc_port_offset=2000,
     )
 
-    with MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_store) as client:
+    with MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_store) as client:
         assert client.segment_name == "10.0.0.1:13795"
         assert client.transport_endpoint == "10.0.0.1:16639"
 
@@ -423,8 +423,8 @@ def test_rivus_cache_offload_lookup_and_load_roundtrip():
 
     fake_te = _FakeTransferEngine(rpc_port=16639)
     fake_mc = _InMemoryMooncakeStore("127.0.0.1:13795", "127.0.0.1:16639")
-    cfg = MooncakeConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
-    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+    cfg = MooncakeStoreConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
+    control = MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_mc)
 
     sim_runtime = _SimulatedGatherRuntime(remaining_bytes_per_sec=20_000_000_000)
     transport = RivusTransport(
@@ -443,7 +443,7 @@ def test_rivus_cache_offload_lookup_and_load_roundtrip():
         cfg,
         nic="mlx5_0",
         namespace="unit",
-        control_client=control,
+        store_client=control,
         transport=transport,
     ) as store:
         # 1) Offload 5 pages using CPU src_page_ids (most common engine call pattern) + chunking.
@@ -596,8 +596,8 @@ def test_rivus_cache_multi_source_interleaved_hybrid_load():
 
     fake_te = _FakeTransferEngine(rpc_port=16639)
     fake_mc = _InMemoryMooncakeStore("10.0.0.1:13795", "10.0.0.1:16639")
-    cfg = MooncakeConfig(master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1")
-    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+    cfg = MooncakeStoreConfig(master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1")
+    control = MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_mc)
 
     # Register two distinct remote peers in Mooncake Store metadata.
     fake_mc.put("rivus:peer:10.0.0.2:16639", b'{"rpc_addr":"10.0.0.2:23000","epoch":[2,20]}')
@@ -628,7 +628,7 @@ def test_rivus_cache_multi_source_interleaved_hybrid_load():
         [kv_pool, swa_pool],
         cfg,
         nic="mlx5_0",
-        control_client=control,
+        store_client=control,
         transport=transport,
     ) as store:
         kv_page_bytes = num_layers * page_tokens * 32
@@ -693,8 +693,8 @@ def test_rivus_cache_offload_errors_queue_full_and_close_drain():
     pool, _ = _make_pool("kv", 2, 8, 4, 32)
     fake_te = _FakeTransferEngine(rpc_port=16639)
     fake_mc = _InMemoryMooncakeStore("127.0.0.1:13795", "127.0.0.1:16639")
-    cfg = MooncakeConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
-    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+    cfg = MooncakeStoreConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
+    control = MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_mc)
     transport = RivusTransport(
         [pool],
         nic="mlx5_0",
@@ -709,7 +709,7 @@ def test_rivus_cache_offload_errors_queue_full_and_close_drain():
         cfg,
         nic="mlx5_0",
         max_queued_offloads=1,
-        control_client=control,
+        store_client=control,
         transport=transport,
     )
     ids = torch.tensor([0, 1], dtype=torch.int64)
@@ -766,8 +766,8 @@ def test_rivus_cache_peer_error_invalidates_and_resets_once(error_name: str):
     fake_te = _FakeTransferEngine(rpc_port=16639)
     fake_mc = _InMemoryMooncakeStore("10.0.0.1:13795", "10.0.0.1:16639")
     fake_mc.put(f"rivus:peer:{remote_ep}", b'{"rpc_addr":"10.0.0.2:23000","epoch":[1,2]}')
-    cfg = MooncakeConfig(master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1")
-    control = MooncakeControlClient(cfg, transfer_engine=fake_te, store=fake_mc)
+    cfg = MooncakeStoreConfig(master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1")
+    control = MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_mc)
 
     err_code = getattr(_C.ErrorCode, error_name)
     reset_peers: list[str] = []
@@ -808,7 +808,7 @@ def test_rivus_cache_peer_error_invalidates_and_resets_once(error_name: str):
         [pool],
         cfg,
         nic="mlx5_0",
-        control_client=control,
+        store_client=control,
         transport=transport,
     ) as store:
         host_obj = torch.zeros(num_layers * page_bytes, dtype=torch.uint8, pin_memory=True)
@@ -888,7 +888,7 @@ def test_page_offloader_cpu_lifecycle_and_validation():
 def test_prefer_local_resolution_and_replicate_config():
     from rivus.cache import _resolve_pool_prefer_local
 
-    # MooncakeControlClient honors MooncakeConfig.prefer_local and per-call overrides.
+    # MooncakeStoreClient honors MooncakeStoreConfig.prefer_local and per-call overrides.
     fake_te = _FakeTransferEngine(rpc_port=16639)
     fake_store = _InMemoryMooncakeStore(
         segment_name="10.0.0.1:13795",
@@ -896,23 +896,23 @@ def test_prefer_local_resolution_and_replicate_config():
     )
     fake_store.put_override_rcs = [0]
 
-    cfg_spread = MooncakeConfig(
+    cfg_spread = MooncakeStoreConfig(
         master_server_address="10.0.0.1:50051",
         local_hostname="10.0.0.1",
         prefer_local=False,
     )
-    with MooncakeControlClient(cfg_spread, transfer_engine=fake_te, store=fake_store) as client:
+    with MooncakeStoreClient(cfg_spread, transfer_engine=fake_te, store=fake_store) as client:
         assert client.batch_put_from(["k0"], [0x1000], [64]) == [0]
         assert fake_store.last_put_configs[-1].preferred_segments == []
         assert client.batch_put_from(["k1"], [0x1000], [64], prefer_local=True) == [0]
         assert fake_store.last_put_configs[-1].preferred_segments == ["10.0.0.1:13795"]
 
-    cfg_auto = MooncakeConfig(
+    cfg_auto = MooncakeStoreConfig(
         master_server_address="10.0.0.1:50051",
         local_hostname="10.0.0.1",
         prefer_local="auto",
     )
-    with MooncakeControlClient(cfg_auto, transfer_engine=fake_te, store=fake_store) as client:
+    with MooncakeStoreClient(cfg_auto, transfer_engine=fake_te, store=fake_store) as client:
         assert client.batch_put_from(["k2"], [0x1000], [64]) == [0]
         assert fake_store.last_put_configs[-1].preferred_segments == ["10.0.0.1:13795"]
 
@@ -1053,12 +1053,12 @@ def test_sglang_linker_shard_topology_for_tp_and_prefill_cp():
     )
 
 
-def test_live_official_mooncake_embedded_master_control_client():
+def test_live_official_mooncake_embedded_master_store_client():
     """Smoke test against unmodified official MooncakeDistributedStore + TransferEngine."""
     pytest.importorskip("mooncake.engine")
     pytest.importorskip("mooncake.store")
 
-    cfg = MooncakeConfig(
+    cfg = MooncakeStoreConfig(
         local_hostname="127.0.0.1",
         metadata_server="P2PHANDSHAKE",
         protocol="tcp",
@@ -1066,7 +1066,7 @@ def test_live_official_mooncake_embedded_master_control_client():
         local_buffer_size=4 * 1024 * 1024,
         enable_embedded_master=True,
     )
-    with MooncakeControlClient(cfg) as client:
+    with MooncakeStoreClient(cfg) as client:
         assert client.transfer_engine is not None
         assert client.transport_endpoint.startswith("127.0.0.1:")
         assert client.segment_name.startswith("127.0.0.1:")
@@ -1337,3 +1337,193 @@ def test_sglang_rivus_linker_online_compute_rate_policy_and_stall_subtraction():
     linker.close()
     assert linker._hook_handles == []
     linker.close()
+
+
+def test_mooncake_store_client_decoupled_peer_and_memory_helpers():
+    """Verify data_endpoint peer metadata, list_local_memory_regions, and host buffer hooks."""
+
+    class _TrackingEngine(_FakeTransferEngine):
+        def __init__(self, rpc_port: int) -> None:
+            super().__init__(rpc_port)
+            self.registered: list[tuple[int, int]] = []
+            self.unregistered: list[int] = []
+            self.fail_rc = 0
+
+        def list_local_memory_regions(self) -> list[tuple[int, int]]:
+            return [
+                (0, 4096),
+                (0x10000, 0),
+                (0x10000, 4096),
+                (0x10000, 8192),
+                (0x20000, 4096),
+            ]
+
+        def register_memory(self, addr: int, size: int) -> int:
+            if self.fail_rc != 0:
+                return self.fail_rc
+            self.registered.append((addr, size))
+            return 0
+
+        def unregister_memory(self, addr: int) -> int:
+            if self.fail_rc != 0:
+                return self.fail_rc
+            self.unregistered.append(addr)
+            return 0
+
+    fake_te = _TrackingEngine(rpc_port=16639)
+    fake_store = _InMemoryMooncakeStore("10.0.0.1:13795", "10.0.0.1:16639")
+    cfg = MooncakeStoreConfig(
+        master_server_address="10.0.0.1:50051",
+        local_hostname="10.0.0.1",
+        protocol="tcp",
+    )
+
+    with MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_store) as client:
+        # 1) Decoupled data_endpoint round-trips independently of Mooncake transport_endpoint.
+        client.publish_peer("10.0.0.1:23000", 11, 22, data_endpoint="10.0.0.1:41234")
+        peer = client.resolve_peer("10.0.0.1:16639", refresh=True)
+        assert peer == PeerEndpoint(
+            "10.0.0.1:16639", "10.0.0.1:23000", 11, 22, data_endpoint="10.0.0.1:41234"
+        )
+
+        # unpublish_peer removes the published metadata key and clears local cache entry.
+        client.unpublish_peer()
+        assert fake_store.get("rivus:peer:10.0.0.1:16639") == b""
+        assert "10.0.0.1:16639" not in client._peer_cache
+
+        # 2) Legacy peer JSON without data_endpoint falls back to transport_endpoint.
+        fake_store.put(
+            "rivus:peer:10.0.0.2:16639",
+            b'{"rpc_addr":"10.0.0.2:23000","epoch":[5,6]}',
+        )
+        legacy = client.resolve_peer("10.0.0.2:16639")
+        assert legacy == PeerEndpoint(
+            "10.0.0.2:16639", "10.0.0.2:23000", 5, 6, data_endpoint="10.0.0.2:16639"
+        )
+
+        # 3) list_local_memory_regions filters non-positive entries and coalesces by base_addr.
+        assert client.list_local_memory_regions() == [(0x10000, 8192), (0x20000, 4096)]
+
+        # 4) Host buffer registration validates bounds, delegates to TE, and checks return codes.
+        with pytest.raises(ValueError, match="must be positive"):
+            client.register_host_buffer(0, 1024)
+        with pytest.raises(ValueError, match="must be positive"):
+            client.register_host_buffer(0x30000, 0)
+
+        client.register_host_buffer(0x30000, 1024)
+        client.unregister_host_buffer(0x30000)
+        assert fake_te.registered == [(0x30000, 1024)]
+        assert fake_te.unregistered == [0x30000]
+
+        fake_te.fail_rc = -1
+        with pytest.raises(RuntimeError, match="register_memory"):
+            client.register_host_buffer(0x40000, 1024)
+        with pytest.raises(RuntimeError, match="unregister_memory"):
+            client.unregister_host_buffer(0x40000)
+
+    # 5) Post-close unregister_host_buffer is a safe no-op (never calls closed store/engine).
+    fake_te.fail_rc = -1
+    client.unregister_host_buffer(0x30000)
+
+    # 6) Store register_buffer / unregister_buffer fallback when transfer_engine is absent.
+    store_regs: list[tuple[int, int]] = []
+    store_unregs: list[int] = []
+    fake_store.register_buffer = lambda addr, sz: (store_regs.append((addr, sz)), 0)[1]  # type: ignore[attr-defined]
+    fake_store.unregister_buffer = lambda addr: (store_unregs.append(addr), 0)[1]  # type: ignore[attr-defined]
+    with MooncakeStoreClient(cfg, store=fake_store) as store_only:
+        store_only.register_host_buffer(0x50000, 2048)
+        store_only.unregister_host_buffer(0x50000)
+    assert store_regs == [(0x50000, 2048)]
+    assert store_unregs == [0x50000]
+
+
+def test_rivus_cache_decoupled_validation_and_data_endpoint_recovery():
+    """Verify RivusCache validation, _build_load_sources data_endpoint, and base coalescing."""
+    from types import SimpleNamespace
+
+    _C = pytest.importorskip("rivus._C")
+
+    k_bufs = [torch.zeros((8, 16), dtype=torch.uint8) for _ in range(2)]
+    pool = KVPoolSpec(
+        name="kv",
+        buffers=[KVBuffer(k_bufs, {0: 0, 1: 1}, rows_per_page=4)],
+        page_tokens=4,
+        num_layers=2,
+    )
+    cfg = MooncakeStoreConfig(enable_embedded_master=True, protocol="tcp")
+
+    with pytest.raises(ValueError, match="cannot accept both backend and transport"):
+        RivusCache([pool], cfg, backend=object(), transport=object())
+
+    with pytest.raises(ValueError, match="source_regions"):
+        RivusCache([pool], cfg, source_regions=[(0, 1024)])
+    with pytest.raises(ValueError, match="source_regions"):
+        RivusCache([pool], cfg, source_regions=[(0x1000, 0)])
+
+    # Verify _register_source_regions coalesces duplicate base_addr (keeping max size)
+    # and _build_load_sources -> _recover_stale_peers propagates peer.data_endpoint.
+    registered_regions: list[tuple[int, int, bool]] = []
+    reset_calls: list[str] = []
+    evicted_rpcs: list[str] = []
+    invalidated_eps: list[str] = []
+
+    remote_mc_ep = "10.0.0.2:16639"
+    remote_data_ep = "10.0.0.2:41234"
+    fake_store = _InMemoryMooncakeStore("10.0.0.1:13795", "10.0.0.1:16639")
+    fake_store.put(
+        f"rivus:peer:{remote_mc_ep}",
+        (
+            f'{{"rpc_addr":"10.0.0.2:23000","epoch":[1,2],"data_endpoint":"{remote_data_ep}"}}'
+        ).encode("utf-8"),
+    )
+    fake_store.list_local_memory_regions = lambda: [(0x80000, 4096), (0x90000, 8192)]  # type: ignore[attr-defined]
+
+    with MooncakeStoreClient(
+        MooncakeStoreConfig(
+            master_server_address="10.0.0.1:50051", local_hostname="10.0.0.1", protocol="tcp"
+        ),
+        transfer_engine=_FakeTransferEngine(16639),
+        store=fake_store,
+    ) as sc:
+        orig_invalidate = sc.invalidate_peer
+        sc.invalidate_peer = lambda ep: (invalidated_eps.append(ep), orig_invalidate(ep))[1]  # type: ignore[method-assign]
+
+        fake_cache = RivusCache.__new__(RivusCache)
+        fake_cache._pools = [pool]
+        fake_cache._num_layers = 2
+        fake_cache._pool_meta = {"kv": _build_pool_layout_meta(0, pool, 1, 0)}
+        fake_cache._cached_layer_layouts = None
+        fake_cache._store_config = sc.config
+        fake_cache._registered_source_regions = []
+        fake_cache._closed = False
+        fake_cache._lookup_lock = threading.Lock()
+        fake_cache._store_client = sc
+        fake_cache._transport = SimpleNamespace(
+            source_epoch=_C.Epoch(9, 9),
+            evict_rpc_client=lambda addr: evicted_rpcs.append(addr),
+            runtime=SimpleNamespace(
+                register_source_region=lambda b, s, m: registered_regions.append((b, s, m)),
+                reset_peer=lambda ep: reset_calls.append(ep),
+            ),
+        )
+
+        # Duplicate base 0x80000 with larger explicit size (16384 > 4096) must coalesce to 1 call.
+        fake_cache._register_source_regions([(0x80000, 16384)], discover_from_store=True)
+        assert registered_regions == [(0x80000, 16384, False), (0x90000, 8192, False)]
+
+        # Exercise real _build_load_sources -> _recover_stale_peers with data_endpoint != mc_ep.
+        from rivus.mooncake_store import ReplicaLocation
+
+        req = LoadRequest("r0", 1, torch.arange(4, dtype=torch.int64))
+        locs = {"kv": [ReplicaLocation(remote_mc_ep, 0x80000, 128)]}
+        sources, remote_peers = fake_cache._build_load_sources([(req, {"kv": req.dst_token_indices}, locs)])
+        assert len(sources) == 1
+        assert remote_peers == [(remote_mc_ep, "10.0.0.2:23000", remote_data_ep)]
+
+        sentinel_handle = object()
+        fake_cache._handle_endpoints = {sentinel_handle: remote_peers}
+        exc = SimpleNamespace(code=_C.ErrorCode.EPOCH_MISMATCH)
+        fake_cache._recover_stale_peers(sentinel_handle, exc)  # type: ignore[arg-type]
+        assert invalidated_eps == [remote_mc_ep]
+        assert evicted_rpcs == ["10.0.0.2:23000"]
+        assert reset_calls == [remote_data_ep]

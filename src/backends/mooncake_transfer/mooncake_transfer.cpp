@@ -1,4 +1,4 @@
-#include "rivus/backends/mooncake.h"
+#include "rivus/backends/mooncake_transfer.h"
 
 #include <cstdint>
 #include <fstream>
@@ -23,9 +23,9 @@ int ReadNicNuma(const std::string& device_name) {
     return (node_file >> node) ? node : -1;
 }
 
-class MooncakeBackend final : public TransferBackend {
+class MooncakeTransferBackend final : public TransferBackend {
 public:
-    explicit MooncakeBackend(std::shared_ptr<mooncake::TransferEngine> engine)
+    explicit MooncakeTransferBackend(std::shared_ptr<mooncake::TransferEngine> engine)
         : engine_(std::move(engine)) {}
 
     std::string LocalEndpoint() const override { return engine_->getLocalIpAndPort(); }
@@ -214,17 +214,17 @@ private:
 
 }  // namespace
 
-std::shared_ptr<TransferBackend> CreateMooncakeBackend(
+std::shared_ptr<TransferBackend> CreateMooncakeTransferBackend(
     std::shared_ptr<mooncake::TransferEngine> engine) {
     if (!engine) return nullptr;
-    return std::make_shared<MooncakeBackend>(std::move(engine));
+    return std::make_shared<MooncakeTransferBackend>(std::move(engine));
 }
 
-std::shared_ptr<TransferBackend> CreateMooncakeBackendFromPtr(uint64_t engine_ptr) {
+std::shared_ptr<TransferBackend> CreateMooncakeTransferBackendFromPtr(uint64_t engine_ptr) {
     if (engine_ptr == 0) return nullptr;
     auto* raw = reinterpret_cast<mooncake::TransferEngine*>(engine_ptr);
     std::shared_ptr<mooncake::TransferEngine> non_owning(raw, [](mooncake::TransferEngine*) {});
-    return std::make_shared<MooncakeBackend>(std::move(non_owning));
+    return std::make_shared<MooncakeTransferBackend>(std::move(non_owning));
 }
 
 }  // namespace rivus

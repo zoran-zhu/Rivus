@@ -437,12 +437,15 @@ class RivusTransport:
                 runtime_config = _C.TransportRuntimeConfig()
 
         if backend is None:
-            if not hasattr(_C, "create_mooncake_backend_from_ptr"):
+            if not hasattr(_C, "create_mooncake_transfer_backend_from_ptr"):
                 raise RuntimeError(
-                    "rivus._C was built without Mooncake support (RIVUS_WITH_MOONCAKE=OFF); "
-                    "rebuild with Mooncake or pass an explicit TransferBackend/TransportRuntime"
+                    "rivus._C was built without Mooncake TransferEngine support "
+                    "(RIVUS_WITH_MOONCAKE_TRANSFER=OFF); rebuild with Mooncake TransferEngine "
+                    "or pass an explicit TransferBackend/TransportRuntime"
                 )
-            backend = _C.create_mooncake_backend_from_ptr(int(transfer_engine.get_engine_ptr()))
+            backend = _C.create_mooncake_transfer_backend_from_ptr(
+                int(transfer_engine.get_engine_ptr())
+            )
 
         return _C.TransportRuntime(backend, runtime_config), backend
 

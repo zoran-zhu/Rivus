@@ -1,4 +1,4 @@
-"""Zero-patch adapter for unmodified official Mooncake Store and TransferEngine."""
+"""Zero-patch adapter for unmodified official Mooncake Store (control plane & host segments)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ _REPLICATE_CONFIG_CLS: type[Any] | None = None
 
 
 @dataclass(frozen=True)
-class MooncakeConfig:
+class MooncakeStoreConfig:
     """Connection and segment settings for official ``MooncakeDistributedStore``."""
 
     master_server_address: str = ""
@@ -73,8 +73,8 @@ class MooncakeConfig:
             )
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> MooncakeConfig:
-        """Build ``MooncakeConfig`` from a JSON/config dictionary."""
+    def from_dict(cls, data: dict[str, Any]) -> MooncakeStoreConfig:
+        """Build ``MooncakeStoreConfig`` from a JSON/config dictionary."""
         converters: dict[str, Any] = {
             "master_server_address": str,
             "metadata_server": str,
@@ -94,12 +94,17 @@ class MooncakeConfig:
 
 @dataclass(frozen=True)
 class PeerEndpoint:
-    """Resolved Rivus RPC endpoint and process epoch for one Mooncake transport endpoint."""
+    """Resolved Rivus RPC endpoint, process epoch, and data-plane endpoint for one Mooncake peer."""
 
     transport_endpoint: str
     rpc_addr: str
     epoch_hi: int
     epoch_lo: int
+    data_endpoint: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.data_endpoint:
+            object.__setattr__(self, "data_endpoint", self.transport_endpoint)
 
 
 @dataclass(frozen=True)
@@ -111,17 +116,18 @@ class ReplicaLocation:
     size_bytes: int
 
 
-class MooncakeControlClient:
-    """Zero-patch control client over official ``MooncakeDistributedStore`` and ``TransferEngine``.
+class MooncakeStoreClient:
+    """Zero-patch client over official ``MooncakeDistributedStore`` and its backing engine.
 
-    Shares one ``TransferEngine`` between Mooncake Store and ``RivusTransport``, resolves
-    ``transport_endpoint -> (rpc_addr, epoch)`` via small Store metadata keys, and steers
-    ``batch_put_from`` to the local segment via ``preferred_segments``.
+    Manages Mooncake Store metadata, resolves ``transport_endpoint -> (rpc_addr, epoch,
+    data_endpoint)`` via small Store metadata keys, steers ``batch_put_from`` via
+    ``preferred_segments``, and exposes host buffer registration and local segment discovery
+    when paired with a decoupled data-plane ``TransferBackend`` (such as Ascend URMA).
     """
 
     def __init__(
         self,
-        config: MooncakeConfig,
+        config: MooncakeStoreConfig,
         *,
         transfer_engine: Any = None,
         store: Any = None,
@@ -196,7 +202,7 @@ class MooncakeControlClient:
             raise
 
     @property
-    def config(self) -> MooncakeConfig:
+    def config(self) -> MooncakeStoreConfig:
         return self._config
 
     @property
@@ -219,12 +225,24 @@ class MooncakeControlClient:
     def numa_node(self) -> int:
         return self._numa_node
 
-    def publish_peer(self, rpc_addr: str, epoch_hi: int, epoch_lo: int) -> None:
-        """Publish this rank's Rivus RPC address and epoch under ``rivus:peer:<endpoint>``."""
+    def publish_peer(
+        self,
+        rpc_addr: str,
+        epoch_hi: int,
+        epoch_lo: int,
+        *,
+        data_endpoint: str = "",
+    ) -> None:
+        """Publish this rank's Rivus RPC address, epoch, and data-plane endpoint."""
         self._ensure_open()
+        resolved_data_ep = data_endpoint or self._transport_endpoint
         key = _peer_key(self._transport_endpoint)
         payload = json.dumps(
-            {"rpc_addr": rpc_addr, "epoch": [int(epoch_hi), int(epoch_lo)]},
+            {
+                "rpc_addr": rpc_addr,
+                "epoch": [int(epoch_hi), int(epoch_lo)],
+                "data_endpoint": resolved_data_ep,
+            },
             separators=(",", ":"),
         ).encode("utf-8")
         # Remove any stale record from a previous process on the same endpoint before put.
@@ -242,6 +260,7 @@ class MooncakeControlClient:
             rpc_addr=rpc_addr,
             epoch_hi=int(epoch_hi),
             epoch_lo=int(epoch_lo),
+            data_endpoint=resolved_data_ep,
         )
         with self._peer_lock:
             self._peer_cache[self._transport_endpoint] = peer
@@ -250,7 +269,7 @@ class MooncakeControlClient:
     def resolve_peer(
         self, transport_endpoint: str, *, refresh: bool = False
     ) -> PeerEndpoint | None:
-        """Look up ``(rpc_addr, epoch)`` for ``transport_endpoint`` with local caching."""
+        """Look up ``(rpc_addr, epoch, data_endpoint)`` for ``transport_endpoint``."""
         self._ensure_open()
         if not refresh:
             with self._peer_lock:
@@ -268,6 +287,7 @@ class MooncakeControlClient:
                     rpc_addr=str(data["rpc_addr"]),
                     epoch_hi=int(epoch[0]),
                     epoch_lo=int(epoch[1]),
+                    data_endpoint=str(data.get("data_endpoint") or transport_endpoint),
                 )
             except (
                 UnicodeDecodeError,
@@ -407,22 +427,115 @@ class MooncakeControlClient:
         cfg = self._make_replicate_config(prefer_local=use_local)
         return list(self._store.batch_put_from(list(keys), list(buffer_ptrs), list(sizes), cfg))
 
+    def list_local_memory_regions(self) -> list[tuple[int, int]]:
+        """Discover local host memory segments backing this Mooncake Store client.
+
+        Used by ``RivusCache`` when paired with a decoupled data-plane ``TransferBackend``
+        (e.g. ``AscendUrmaBackend``) so ``TransportRuntime`` allow-lists local Store CPU
+        segments for GatherPush source bounds validation.
+        """
+        self._ensure_open()
+        raw_regions: list[tuple[int, int]] = []
+        for owner in (self._store, self._transfer_engine):
+            list_fn = getattr(owner, "list_local_memory_regions", None)
+            if callable(list_fn):
+                raw_regions.extend((int(base), int(size)) for base, size in list_fn())
+        if not raw_regions and self._transfer_engine is not None:
+            get_ptr = getattr(self._transfer_engine, "get_engine_ptr", None)
+            if callable(get_ptr):
+                try:
+                    from rivus import _C
+
+                    if hasattr(_C, "create_mooncake_transfer_backend_from_ptr"):
+                        ptr = int(get_ptr())
+                        if ptr != 0:
+                            te_backend = _C.create_mooncake_transfer_backend_from_ptr(ptr)
+                            raw_regions.extend(
+                                (int(base), int(size))
+                                for base, size in te_backend.list_local_memory_regions()
+                            )
+                except Exception as exc:
+                    logger.warning("Rivus: failed to inspect Mooncake local segments: %s", exc)
+
+        by_base: dict[int, int] = {}
+        for base, size in raw_regions:
+            if base > 0 and size > 0:
+                prev = by_base.get(base, 0)
+                if size > prev:
+                    by_base[base] = size
+        return list(by_base.items())
+
+    def unpublish_peer(self) -> None:
+        """Remove this client's published peer metadata (best-effort, safe after close)."""
+        with self._close_lock:
+            if self._closed:
+                return
+            with self._peer_lock:
+                pub_key = self._published_peer_key
+                self._published_peer_key = None
+                self._peer_cache.pop(self._transport_endpoint, None)
+            if pub_key is not None and self._store is not None:
+                self._remove_key_best_effort(pub_key)
+
+    def register_host_buffer(self, addr: int, size_bytes: int) -> None:
+        """Register a host buffer with this client's Mooncake engine/store for ``batch_put_from``."""
+        self._ensure_open()
+        if addr <= 0 or size_bytes <= 0:
+            raise ValueError(f"addr ({addr}) and size_bytes ({size_bytes}) must be positive")
+        reg_te = getattr(self._transfer_engine, "register_memory", None)
+        if callable(reg_te):
+            rc = int(reg_te(addr, size_bytes))
+            if rc != 0:
+                raise RuntimeError(
+                    f"Mooncake TransferEngine.register_memory(0x{addr:x}, {size_bytes}) "
+                    f"failed with rc={rc}"
+                )
+            return
+        reg_store = getattr(self._store, "register_buffer", None)
+        if callable(reg_store):
+            rc = int(reg_store(addr, size_bytes))
+            if rc != 0:
+                raise RuntimeError(
+                    f"Mooncake store.register_buffer(0x{addr:x}, {size_bytes}) failed with rc={rc}"
+                )
+
+    def unregister_host_buffer(self, addr: int) -> None:
+        """Unregister a host buffer previously registered via ``register_host_buffer``."""
+        with self._close_lock:
+            if self._closed:
+                return
+            unreg_te = getattr(self._transfer_engine, "unregister_memory", None)
+            if callable(unreg_te):
+                rc = int(unreg_te(addr))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"Mooncake TransferEngine.unregister_memory(0x{addr:x}) failed with rc={rc}"
+                    )
+                return
+            unreg_store = getattr(self._store, "unregister_buffer", None)
+            if callable(unreg_store):
+                rc = int(unreg_store(addr))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"Mooncake store.unregister_buffer(0x{addr:x}) failed with rc={rc}"
+                    )
+
     def close(self) -> None:
         """Remove published peer metadata (best-effort) and close owned Mooncake store."""
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
-        with self._peer_lock:
-            pub_key = self._published_peer_key
-            self._published_peer_key = None
-            self._peer_cache.clear()
-        if pub_key is not None and self._store is not None:
-            self._remove_key_best_effort(pub_key)
-        if self._owns_store and self._store is not None:
-            self._store.close()
+            with self._peer_lock:
+                pub_key = self._published_peer_key
+                self._published_peer_key = None
+                self._peer_cache.clear()
+            if pub_key is not None and self._store is not None:
+                self._remove_key_best_effort(pub_key)
+            if self._owns_store and self._store is not None:
+                self._store.close()
 
-    def __enter__(self) -> MooncakeControlClient:
+    def __enter__(self) -> MooncakeStoreClient:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -438,7 +551,7 @@ class MooncakeControlClient:
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise RuntimeError("MooncakeControlClient is closed")
+            raise RuntimeError("MooncakeStoreClient is closed")
 
     def _remove_key_best_effort(self, key: str) -> None:
         remove_fn = getattr(self._store, "remove", None)

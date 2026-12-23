@@ -29,6 +29,11 @@ STALE_NAMES = (
     "DefaultRatePolicy",
     "ComputeAwareRatePolicy",
     "MooncakeTransport",
+    "MooncakeConfig",
+    "MooncakeControlClient",
+    "MooncakeBackend",
+    "mooncake_control",
+    "RIVUS_WITH_MOONCAKE",
 )
 STALE_RE = re.compile(r"\b(?:" + "|".join(STALE_NAMES) + r")\b")
 

@@ -810,7 +810,7 @@ Expected<HardwareProfile> LoadHardwareProfile(
     return LoadHardwareProfileFromString(buffer.str(), path, topology, env_lookup);
 }
 
-void ApplyMooncakeEnv(const HardwareProfile& profile, bool overwrite) {
+void ApplyMooncakeTransferEnv(const HardwareProfile& profile, bool overwrite) {
     const int ov = overwrite ? 1 : 0;
     setenv("MC_NUM_QP_PER_EP", std::to_string(profile.qp_per_endpoint).c_str(), ov);
     setenv("MC_WORKERS_PER_CTX", std::to_string(profile.rdma_workers_per_nic).c_str(), ov);

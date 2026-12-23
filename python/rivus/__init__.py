@@ -3,7 +3,7 @@
 from rivus.backends import create_ascend_urma_backend
 from rivus.cache import LoadRequest, RivusCache
 from rivus.kv_spec import KVBuffer, KVPoolSpec
-from rivus.mooncake_control import MooncakeConfig
+from rivus.mooncake_store import MooncakeStoreConfig
 from rivus.offload import OffloadHandle
 from rivus.pd_transfer import (
     PDLayerSignal,
@@ -35,7 +35,7 @@ __all__ = [
     "LoadHandle",
     "LoadRequest",
     "LoadSource",
-    "MooncakeConfig",
+    "MooncakeStoreConfig",
     "OffloadHandle",
     "PDLayerSignal",
     "PDReceivePool",

@@ -12,8 +12,8 @@
 #include "rivus/transfer_backend.h"
 #include "rivus/transport_runtime.h"
 
-#ifdef RIVUS_WITH_MOONCAKE
-#include "rivus/backends/mooncake.h"
+#ifdef RIVUS_WITH_MOONCAKE_TRANSFER
+#include "rivus/backends/mooncake_transfer.h"
 #endif
 
 #ifdef RIVUS_WITH_ASCEND_URMA
@@ -240,7 +240,7 @@ PYBIND11_MODULE(_C, m) {
             return UnwrapOrThrow(rivus::LoadHardwareProfile(path, rivus::DetectHardwareTopology()));
         },
         py::arg("path"));
-    m.def("apply_mooncake_env", &rivus::ApplyMooncakeEnv, py::arg("profile"),
+    m.def("apply_mooncake_transfer_env", &rivus::ApplyMooncakeTransferEnv, py::arg("profile"),
         py::arg("overwrite") = false);
 
     py::class_<rivus::NicDeviceInfo>(m, "NicDeviceInfo")
@@ -253,6 +253,14 @@ PYBIND11_MODULE(_C, m) {
         m, "TransferBackend")
         .def_property_readonly("local_endpoint", &rivus::TransferBackend::LocalEndpoint)
         .def("list_local_nics", &rivus::TransferBackend::ListLocalNics)
+        .def("list_local_memory_regions",
+            [](const rivus::TransferBackend& self) {
+                std::vector<std::pair<uint64_t, uint64_t>> out;
+                for (const auto& r : self.ListLocalMemoryRegions()) {
+                    out.emplace_back(r.base_addr, r.size_bytes);
+                }
+                return out;
+            })
         .def(
             "register_memory",
             [](rivus::TransferBackend& self, uint64_t addr, uint64_t size_bytes,
@@ -271,11 +279,11 @@ PYBIND11_MODULE(_C, m) {
             },
             py::arg("addr"));
 
-#ifdef RIVUS_WITH_MOONCAKE
+#ifdef RIVUS_WITH_MOONCAKE_TRANSFER
     m.def(
-        "create_mooncake_backend_from_ptr",
+        "create_mooncake_transfer_backend_from_ptr",
         [](uint64_t engine_ptr) {
-            auto backend = rivus::CreateMooncakeBackendFromPtr(engine_ptr);
+            auto backend = rivus::CreateMooncakeTransferBackendFromPtr(engine_ptr);
             if (!backend) {
                 throw std::invalid_argument("engine_ptr must be non-zero");
             }

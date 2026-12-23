@@ -24,14 +24,14 @@ from rivus import (
     KVBuffer,
     KVPoolSpec,
     LoadRequest,
-    MooncakeConfig,
+    MooncakeStoreConfig,
     PDLayerSignal,
     RingConfig,
     RivusCache,
     RivusTransport,
     UnlimitedRatePolicy,
 )
-from rivus.mooncake_control import MooncakeControlClient
+from rivus.mooncake_store import MooncakeStoreClient
 from rivus.rate_policy import RatePolicy
 
 
@@ -107,9 +107,9 @@ def run_demo(
         num_layers, num_pages, page_tokens, row_bytes, device=device, random_fill=False
     )
 
-    cfg = MooncakeConfig(enable_embedded_master=True)
+    cfg = MooncakeStoreConfig(enable_embedded_master=True)
     # Local stand-ins: replace Mooncake server & RDMA/TCP network transfer on one GPU.
-    control = MooncakeControlClient(cfg, store=_FakeMooncakeStore("127.0.0.1:16639"))
+    store_client = MooncakeStoreClient(cfg, store=_FakeMooncakeStore("127.0.0.1:16639"))
     runtime = _FakeTransportRuntime()
     policy = build_rate_policy(num_layers, use_compute_policy=use_compute_policy)
     ring_cfg = RingConfig(
@@ -117,18 +117,18 @@ def run_demo(
     )
 
     with (
-        control,
+        store_client,
         RivusTransport(
             [src_pool],
             nic="mlx5_0",
             runtime=runtime,
             start_rpc_server=False,
-            receiver_endpoint=control.transport_endpoint,
+            receiver_endpoint=store_client.transport_endpoint,
             rate_policy=policy,
             ring_config=ring_cfg,
         ) as prefill_tx,
         RivusCache(
-            [src_pool], cfg, nic="mlx5_0", control_client=control, transport=prefill_tx
+            [src_pool], cfg, nic="mlx5_0", store_client=store_client, transport=prefill_tx
         ) as cache,
         RivusTransport(
             [dst_pool],
