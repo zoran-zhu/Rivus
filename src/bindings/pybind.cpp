@@ -289,19 +289,14 @@ PYBIND11_MODULE(_C, m) {
         .def_readwrite("device_id", &rivus::AscendBackendConfig::device_id)
         .def_readwrite("numa_node", &rivus::AscendBackendConfig::numa_node)
         .def_readwrite("rail_name", &rivus::AscendBackendConfig::rail_name)
-        .def_readwrite("event_pool_size", &rivus::AscendBackendConfig::event_pool_size)
         .def_readwrite("set_device_retry_ms", &rivus::AscendBackendConfig::set_device_retry_ms)
-        .def_readwrite("urma_enabled", &rivus::AscendBackendConfig::urma_enabled)
-        .def_readwrite("urma_device_name", &rivus::AscendBackendConfig::urma_device_name)
-        .def_readwrite("urma_eid_index", &rivus::AscendBackendConfig::urma_eid_index)
-        .def_readwrite("urma_bind_host", &rivus::AscendBackendConfig::urma_bind_host)
-        .def_readwrite("urma_listen_port", &rivus::AscendBackendConfig::urma_listen_port)
-        .def_readwrite("urma_advertise_host", &rivus::AscendBackendConfig::urma_advertise_host)
-        .def_readwrite("urma_jfs_depth", &rivus::AscendBackendConfig::urma_jfs_depth)
-        .def_readwrite("urma_jfr_depth", &rivus::AscendBackendConfig::urma_jfr_depth)
-        .def_readwrite("urma_jfc_depth", &rivus::AscendBackendConfig::urma_jfc_depth)
-        .def_readwrite(
-            "urma_connect_timeout_ms", &rivus::AscendBackendConfig::urma_connect_timeout_ms);
+        .def_readwrite("bind_host", &rivus::AscendBackendConfig::bind_host)
+        .def_readwrite("listen_port", &rivus::AscendBackendConfig::listen_port)
+        .def_readwrite("advertise_host", &rivus::AscendBackendConfig::advertise_host)
+        .def_readwrite("connect_timeout_ms", &rivus::AscendBackendConfig::connect_timeout_ms)
+        .def_readwrite("jfs_depth", &rivus::AscendBackendConfig::jfs_depth)
+        .def_readwrite("jfr_depth", &rivus::AscendBackendConfig::jfr_depth)
+        .def_readwrite("jfc_depth", &rivus::AscendBackendConfig::jfc_depth);
 
     m.def(
         "create_ascend_backend",

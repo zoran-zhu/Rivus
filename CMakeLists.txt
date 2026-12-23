@@ -8,8 +8,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(RIVUS_WITH_MOONCAKE "Build MooncakeRdmaBackend against upstream mooncake-transfer-engine" OFF)
-option(RIVUS_WITH_ASCEND "Build unified AscendBackend (CANN ACL + optional UMDK URMA)" OFF)
-option(RIVUS_WITH_URMA "Require UMDK liburma inter-node transport inside AscendBackend" OFF)
+option(RIVUS_WITH_ASCEND "Build pure user-space URMA AscendBackend (Ascend 950DT)" OFF)
 option(RIVUS_BUILD_PYTHON "Build rivus._C pybind11 extension" OFF)
 option(RIVUS_BUILD_TESTS "Build C++ unit tests" ON)
 
@@ -47,7 +46,7 @@ target_compile_options(rivus_core PRIVATE
     -Wall -Wextra -Wpedantic -Wno-unused-parameter
 )
 
-# Public aggregate target: links Mooncake backend when enabled.
+# Public aggregate target: links enabled RDMA backends.
 add_library(rivus INTERFACE)
 target_link_libraries(rivus INTERFACE rivus_core)
 
@@ -113,7 +112,7 @@ if(RIVUS_WITH_ASCEND)
             "RIVUS_WITH_ASCEND=ON requires acl/acl.h and libascendcl (set ASCEND_TOOLKIT_ROOT or source CANN set_env.sh)")
     endif()
 
-    # Auto-detect UMDK liburma for inter-node UB transport inside AscendBackend.
+    # Pure user-space URMA is required for AscendBackend (zero ACL data-plane fallback).
     if(NOT URMA_INCLUDE_DIR)
         unset(URMA_INCLUDE_DIR CACHE)
         find_path(URMA_INCLUDE_DIR
@@ -128,29 +127,19 @@ if(RIVUS_WITH_ASCEND)
             HINTS /usr/lib64 /usr/lib /usr/local/lib64 /usr/local/lib
         )
     endif()
-    if(RIVUS_WITH_URMA AND (NOT URMA_INCLUDE_DIR OR NOT URMA_LIBRARY))
+    if(NOT URMA_INCLUDE_DIR OR NOT URMA_LIBRARY)
         message(FATAL_ERROR
-            "RIVUS_WITH_URMA=ON requires ub/umdk/urma/urma_api.h and liburma")
+            "RIVUS_WITH_ASCEND=ON requires UMDK ub/umdk/urma/urma_api.h and liburma")
     endif()
 
-    set(_ascend_sources src/backends/ascend/ascend.cpp)
-    set(_ascend_includes ${ASCEND_INCLUDE_DIR})
-    set(_ascend_libs rivus_core ${ASCEND_ACL_LIBRARY})
-    set(_ascend_defs RIVUS_WITH_ASCEND=1)
-    if(URMA_INCLUDE_DIR AND URMA_LIBRARY)
-        list(APPEND _ascend_sources src/backends/ascend/urma_transport.cpp)
-        list(APPEND _ascend_includes ${URMA_INCLUDE_DIR})
-        list(APPEND _ascend_libs ${URMA_LIBRARY})
-        list(APPEND _ascend_defs RIVUS_WITH_URMA=1)
-    endif()
-
-    add_library(rivus_ascend STATIC ${_ascend_sources})
-    target_include_directories(rivus_ascend PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ascend
-        ${_ascend_includes}
+    add_library(rivus_ascend STATIC
+        src/backends/ascend/ascend.cpp
+        src/backends/ascend/acl_driver.cpp
+        src/backends/ascend/peer_metadata.cpp
     )
-    target_link_libraries(rivus_ascend PUBLIC ${_ascend_libs})
-    target_compile_definitions(rivus_ascend PUBLIC ${_ascend_defs})
+    target_include_directories(rivus_ascend PRIVATE ${ASCEND_INCLUDE_DIR} ${URMA_INCLUDE_DIR})
+    target_link_libraries(rivus_ascend PUBLIC rivus_core ${ASCEND_ACL_LIBRARY} ${URMA_LIBRARY})
+    target_compile_definitions(rivus_ascend PUBLIC RIVUS_WITH_ASCEND=1)
     target_compile_options(rivus_ascend PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(rivus INTERFACE rivus_ascend)
 endif()

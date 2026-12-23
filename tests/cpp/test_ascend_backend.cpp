@@ -68,36 +68,46 @@ TransportRuntimeConfig MakeRuntimeConfig(Epoch epoch) {
     return cfg;
 }
 
-TEST_F(AscendBackendTest, ConfigValidation) {
+TEST(AscendBackendConfigTest, ValidationRejectsInvalidConfigs) {
     AscendBackendConfig bad_dev;
     bad_dev.device_id = -1;
     auto r1 = CreateAscendBackend(bad_dev);
     EXPECT_FALSE(r1.has_value());
     EXPECT_EQ(r1.error(), ErrorCode::kInvalidArgument);
 
-    AscendBackendConfig bad_pool;
-    bad_pool.device_id = 0;
-    bad_pool.event_pool_size = 0;
-    auto r2 = CreateAscendBackend(bad_pool);
+    AscendBackendConfig bad_jfs;
+    bad_jfs.jfs_depth = 63;
+    auto r2 = CreateAscendBackend(bad_jfs);
     EXPECT_FALSE(r2.has_value());
     EXPECT_EQ(r2.error(), ErrorCode::kInvalidArgument);
 
-#ifdef RIVUS_WITH_URMA
-    AscendBackendConfig bad_urma;
-    bad_urma.device_id = 0;
-    bad_urma.urma_enabled = true;
-    bad_urma.urma_jfs_depth = 0;
-    auto r3 = CreateAscendBackend(bad_urma);
+    AscendBackendConfig bad_jfr;
+    bad_jfr.jfr_depth = 0;
+    auto r3 = CreateAscendBackend(bad_jfr);
     EXPECT_FALSE(r3.has_value());
     EXPECT_EQ(r3.error(), ErrorCode::kInvalidArgument);
-#endif
+
+    AscendBackendConfig bad_jfc;
+    bad_jfc.jfs_depth = 512;
+    bad_jfc.jfc_depth = 128;
+    auto r4 = CreateAscendBackend(bad_jfc);
+    EXPECT_FALSE(r4.has_value());
+    EXPECT_EQ(r4.error(), ErrorCode::kInvalidArgument);
+
+    AscendBackendConfig bad_timeout;
+    bad_timeout.connect_timeout_ms = 0;
+    auto r5 = CreateAscendBackend(bad_timeout);
+    EXPECT_FALSE(r5.has_value());
+    EXPECT_EQ(r5.error(), ErrorCode::kInvalidArgument);
 }
 
 TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
     AscendBackendConfig backend_cfg;
     backend_cfg.device_id = 0;
-    backend_cfg.numa_node = 0;
+    backend_cfg.numa_node = -1;
     backend_cfg.rail_name = "npu0";
+    backend_cfg.bind_host = "127.0.0.1";
+    backend_cfg.advertise_host = "127.0.0.1";
     auto backend_res = CreateAscendBackend(backend_cfg);
     ASSERT_TRUE(backend_res.has_value()) << backend_res.status().message();
     auto backend = *backend_res;
@@ -129,11 +139,9 @@ TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
         aclrtMalloc(&npu_ring, kRingSlots * kLayerBytes, ACL_MEM_MALLOC_HUGE_FIRST), ACL_SUCCESS);
     ASSERT_TRUE(backend->RegisterMemory(npu_ring, kRingSlots * kLayerBytes, "npu:0", false).ok());
 
-    aclrtStream verify_stream = nullptr;
-    ASSERT_EQ(aclrtCreateStream(&verify_stream), ACL_SUCCESS);
-
-    void* host_readback = backend->AllocHostBuffer(kLayerBytes, 0);
+    void* host_readback = backend->AllocHostBuffer(kLayerBytes, -1);
     ASSERT_NE(host_readback, nullptr);
+    ASSERT_TRUE(backend->RegisterMemory(host_readback, kLayerBytes, "cpu", false).ok());
 
     SourcePages source;
     source.expected_epoch = cfg.source_epoch.value();
@@ -171,6 +179,9 @@ TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
     ASSERT_TRUE(reply.has_value()) << reply.status().message();
     EXPECT_EQ(warmup_slot, 0ULL);
 
+    aclrtStream verify_stream = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&verify_stream), ACL_SUCCESS);
+
     std::vector<uint8_t> expected(kLayerBytes);
     for (uint32_t l = 0; l < kNumLayers; ++l) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -203,7 +214,7 @@ TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
     }
     EXPECT_TRUE(runtime.EndSession(reply->session_id).ok());
 
-    // DirectPush D2H offload (local_addr is NPU HBM, remote_addr is SVM host buffer).
+    // DirectPush D2H offload over pure URMA (URMA_OPC_READ from local NPU HBM into host buffer).
     std::memset(host_readback, 0, kLayerBytes);
     const uint32_t last_slot = (kNumLayers - 1) % kRingSlots;
     const uint64_t dev_last_slot = reinterpret_cast<uint64_t>(npu_ring) + last_slot * kLayerBytes;
@@ -215,36 +226,118 @@ TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
     offload_req.ranges = {
         TransferRange{dev_last_slot, reinterpret_cast<uint64_t>(host_readback), kLayerBytes},
     };
-    EXPECT_TRUE(runtime.DirectPush(offload_req).ok());
+    ASSERT_TRUE(runtime.DirectPush(offload_req).ok());
     EXPECT_EQ(std::memcmp(host_readback, expected.data(), kLayerBytes), 0)
         << "DirectPush D2H offload mismatch";
 
     runtime.Close();
+    EXPECT_TRUE(backend->UnregisterMemory(host_readback).ok());
     backend->FreeHostBuffer(host_readback, kLayerBytes);
     EXPECT_TRUE(backend->UnregisterMemory(npu_ring).ok());
     ASSERT_EQ(aclrtDestroyStream(verify_stream), ACL_SUCCESS);
     ASSERT_EQ(aclrtFree(npu_ring), ACL_SUCCESS);
 }
 
-#ifdef RIVUS_WITH_URMA
+TEST_F(AscendBackendTest, SplitLargeWrAndValidationErrors) {
+    AscendBackendConfig backend_cfg;
+    backend_cfg.device_id = 0;
+    backend_cfg.numa_node = -1;
+    backend_cfg.rail_name = "npu0";
+    backend_cfg.bind_host = "127.0.0.1";
+    backend_cfg.advertise_host = "127.0.0.1";
+    auto backend_res = CreateAscendBackend(backend_cfg);
+    ASSERT_TRUE(backend_res.has_value()) << backend_res.status().message();
+    auto backend = *backend_res;
+
+    auto seg = backend->OpenSegment(backend->LocalEndpoint());
+    ASSERT_TRUE(seg.has_value());
+
+    // Validation error paths (empty batch, null address on local-host fast path, unknown handle).
+    EXPECT_EQ(backend->SubmitTransfers({}).error(), ErrorCode::kInvalidArgument);
+    TransferOp null_op{TransferOpCode::kWrite, nullptr, *seg, 0x1000, 64, -1};
+    EXPECT_EQ(backend->SubmitTransfers({&null_op, 1}).error(), ErrorCode::kInvalidArgument);
+    EXPECT_EQ(backend->PollBatch(999999ULL).error(), ErrorCode::kInvalidArgument);
+
+    // 6 MiB transfer exercises >4 MiB WR splitting (kMaxWrBytes) on both H2D and D2H.
+    constexpr size_t kLargeBytes = 6ULL * 1024 * 1024;
+    void* host_src = backend->AllocHostBuffer(kLargeBytes, -1);
+    void* host_dst = backend->AllocHostBuffer(kLargeBytes, -1);
+    ASSERT_NE(host_src, nullptr);
+    ASSERT_NE(host_dst, nullptr);
+    auto* src_bytes = static_cast<uint8_t*>(host_src);
+    for (size_t i = 0; i < kLargeBytes; ++i) {
+        src_bytes[i] = static_cast<uint8_t>((i * 73 + 5) & 0xFF);
+    }
+    void* npu_buf = nullptr;
+    ASSERT_EQ(aclrtMalloc(&npu_buf, kLargeBytes, ACL_MEM_MALLOC_HUGE_FIRST), ACL_SUCCESS);
+
+    // Unregistered local host buffer must fail fast.
+    ASSERT_TRUE(backend->RegisterMemory(npu_buf, kLargeBytes, "npu:0", false).ok());
+    TransferOp unreg_op{
+        TransferOpCode::kWrite, host_src, *seg, reinterpret_cast<uint64_t>(npu_buf), 4096, -1};
+    EXPECT_EQ(backend->SubmitTransfers({&unreg_op, 1}).error(), ErrorCode::kInvalidArgument);
+
+    // Local HBM-to-HBM direct copy must be rejected.
+    TransferOp hbm2hbm{
+        TransferOpCode::kWrite, npu_buf, *seg, reinterpret_cast<uint64_t>(npu_buf), 4096, -1};
+    EXPECT_EQ(backend->SubmitTransfers({&hbm2hbm, 1}).error(), ErrorCode::kInvalidArgument);
+
+    ASSERT_TRUE(backend->RegisterMemory(host_src, kLargeBytes, "cpu", false).ok());
+    ASSERT_TRUE(backend->RegisterMemory(host_dst, kLargeBytes, "cpu", false).ok());
+
+    auto poll_done = [&](BatchHandle bh) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (true) {
+            auto st = backend->PollBatch(bh);
+            ASSERT_TRUE(st.has_value()) << st.status().message();
+            if (*st == TransferPollState::kCompleted) break;
+            ASSERT_NE(*st, TransferPollState::kFailed);
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(backend->FreeBatch(bh).ok());
+    };
+
+    TransferOp h2d{TransferOpCode::kWrite, host_src, *seg, reinterpret_cast<uint64_t>(npu_buf),
+        kLargeBytes, -1};
+    auto b1 = backend->SubmitTransfers({&h2d, 1});
+    ASSERT_TRUE(b1.has_value()) << b1.status().message();
+    poll_done(*b1);
+
+    TransferOp d2h{TransferOpCode::kRead, host_dst, *seg, reinterpret_cast<uint64_t>(npu_buf),
+        kLargeBytes, -1};
+    auto b2 = backend->SubmitTransfers({&d2h, 1});
+    ASSERT_TRUE(b2.has_value()) << b2.status().message();
+    poll_done(*b2);
+
+    EXPECT_EQ(std::memcmp(host_src, host_dst, kLargeBytes), 0);
+
+    EXPECT_TRUE(backend->UnregisterMemory(host_src).ok());
+    EXPECT_TRUE(backend->UnregisterMemory(host_dst).ok());
+    EXPECT_TRUE(backend->UnregisterMemory(npu_buf).ok());
+    backend->FreeHostBuffer(host_src, kLargeBytes);
+    backend->FreeHostBuffer(host_dst, kLargeBytes);
+    ASSERT_EQ(aclrtFree(npu_buf), ACL_SUCCESS);
+}
+
 TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
-    // One unified AscendBackend handles BOTH local ACL H2D (to its own NPU 0 HBM) AND
-    // remote UB/URMA GatherPush + DirectPush (to a peer AscendBackend endpoint).
+    // Two independent pure-URMA AscendBackends (simulating peer nodes over UB):
+    // verifies remote Host GatherPush, remote Host DirectPush, AND remote direct write
+    // straight into peer NPU HBM over a single unified URMA pipeline (zero LD_PRELOAD).
     AscendBackendConfig sender_cfg;
     sender_cfg.device_id = 0;
-    sender_cfg.numa_node = 0;
+    sender_cfg.numa_node = -1;
     sender_cfg.rail_name = "npu0";
-    sender_cfg.urma_enabled = true;
-    sender_cfg.urma_bind_host = "127.0.0.1";
-    sender_cfg.urma_advertise_host = "127.0.0.1";
+    sender_cfg.bind_host = "127.0.0.1";
+    sender_cfg.advertise_host = "127.0.0.1";
 
+    uint32_t dev_count = 0;
+    ASSERT_EQ(aclrtGetDeviceCount(&dev_count), ACL_SUCCESS);
     AscendBackendConfig receiver_cfg = sender_cfg;
-    receiver_cfg.rail_name = "npu0_peer";
+    receiver_cfg.device_id = (dev_count > 1) ? 1 : 0;
+    receiver_cfg.rail_name = "npu_peer";
 
     auto sender_res = CreateAscendBackend(sender_cfg);
-    if (!sender_res && sender_res.error() == ErrorCode::kNotFound) {
-        GTEST_SKIP() << "no active UB URMA device available";
-    }
     ASSERT_TRUE(sender_res.has_value()) << sender_res.status().message();
     auto receiver_res = CreateAscendBackend(receiver_cfg);
     ASSERT_TRUE(receiver_res.has_value()) << receiver_res.status().message();
@@ -256,7 +349,7 @@ TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
     auto cfg = MakeRuntimeConfig(Epoch{0xB000, 0x0950});
     TransportRuntime runtime(sender, cfg);
 
-    // 1. Remote GatherPush over UB/URMA (576B MLA strided, 6 layers, 2 ring slots).
+    // 1. Remote GatherPush into peer NPU HBM ring + remote Host doorbell/credit flags!
     constexpr uint32_t kNumLayers = 6;
     constexpr uint32_t kRingSlots = 2;
     constexpr size_t kNumPages = 4;
@@ -275,12 +368,17 @@ TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
                 source_slab.size(), /*register_mr=*/false)
             .ok());
 
-    std::vector<uint8_t> recv_ring(kRingSlots * kLayerBytes, 0);
+    ASSERT_EQ(aclrtSetDevice(receiver_cfg.device_id), ACL_SUCCESS);
+    void* peer_npu_ring = nullptr;
+    ASSERT_EQ(aclrtMalloc(&peer_npu_ring, kRingSlots * kLayerBytes, ACL_MEM_MALLOC_HUGE_FIRST),
+        ACL_SUCCESS);
+    ASSERT_TRUE(
+        receiver->RegisterMemory(peer_npu_ring, kRingSlots * kLayerBytes, "npu", true).ok());
+
     std::vector<std::atomic<uint64_t>> flags(kNumLayers + kRingSlots);
     for (auto& f : flags) f.store(0, std::memory_order_relaxed);
     uint64_t warmup_slot = 0xDEADBEEF;
 
-    ASSERT_TRUE(receiver->RegisterMemory(recv_ring.data(), recv_ring.size(), "cpu", true).ok());
     ASSERT_TRUE(
         receiver->RegisterMemory(flags.data(), flags.size() * sizeof(uint64_t), "cpu", true).ok());
     ASSERT_TRUE(receiver->RegisterMemory(&warmup_slot, sizeof(warmup_slot), "cpu", true).ok());
@@ -301,7 +399,7 @@ TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
 
     ReceiveRing remote_target;
     remote_target.receiver_endpoint = receiver->LocalEndpoint();
-    remote_target.ring_base_addr = reinterpret_cast<uint64_t>(recv_ring.data());
+    remote_target.ring_base_addr = reinterpret_cast<uint64_t>(peer_npu_ring);
     remote_target.warmup_addr = reinterpret_cast<uint64_t>(&warmup_slot);
     remote_target.doorbell_base_addr = reinterpret_cast<uint64_t>(flags.data());
     remote_target.ring_slots = kRingSlots;
@@ -312,14 +410,28 @@ TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
     ASSERT_TRUE(reply.has_value()) << reply.status().message();
     EXPECT_EQ(warmup_slot, 0ULL);
 
+    void* readback = receiver->AllocHostBuffer(kLayerBytes, -1);
+    ASSERT_NE(readback, nullptr);
+    aclrtStream vs = nullptr;
+    ASSERT_EQ(aclrtCreateStream(&vs), ACL_SUCCESS);
+
     std::vector<uint8_t> expected(kLayerBytes);
     for (uint32_t l = 0; l < kNumLayers; ++l) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (flags[l].load(std::memory_order_acquire) != l + 1) {
-            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            const uint64_t fv = flags[l].load(std::memory_order_acquire);
+            ASSERT_NE(fv, 0xFFFFFFFFFFFFFFFFULL) << "source signaled DOORBELL_ERROR at layer " << l;
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+                << "timed out at layer " << l << " flag=" << fv;
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
-        const uint8_t* slot_ptr = recv_ring.data() + (l % kRingSlots) * kLayerBytes;
+        const void* dev_slot =
+            static_cast<const uint8_t*>(peer_npu_ring) + (l % kRingSlots) * kLayerBytes;
+        ASSERT_EQ(aclrtMemcpyAsync(
+                      readback, kLayerBytes, dev_slot, kLayerBytes, ACL_MEMCPY_DEVICE_TO_HOST, vs),
+            ACL_SUCCESS);
+        ASSERT_EQ(aclrtSynchronizeStream(vs), ACL_SUCCESS);
+
         size_t pos = 0;
         for (size_t p = 0; p < kNumPages; ++p) {
             for (size_t t = 0; t < kTokensPerPage; ++t) {
@@ -329,64 +441,41 @@ TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
                 pos += kRowBytes;
             }
         }
-        ASSERT_EQ(std::memcmp(slot_ptr, expected.data(), kLayerBytes), 0);
+        ASSERT_EQ(std::memcmp(readback, expected.data(), kLayerBytes), 0)
+            << "Remote peer HBM mismatch at layer " << l;
         flags[kNumLayers + (l % kRingSlots)].store(l + 1, std::memory_order_release);
     }
     EXPECT_TRUE(runtime.EndSession(reply->session_id).ok());
 
-    // 2. Local H2D DirectPush through the EXACT SAME sender backend into local NPU 0 HBM.
-    void* local_host = sender->AllocHostBuffer(65536, 0);
+    // 2. Remote Host DirectPush (lazy metadata refresh) through the same unified sender.
+    void* local_host = sender->AllocHostBuffer(65536, -1);
     ASSERT_NE(local_host, nullptr);
     std::memset(local_host, 0x5C, 65536);
-    void* local_npu = nullptr;
-    ASSERT_EQ(aclrtMalloc(&local_npu, 65536, ACL_MEM_MALLOC_HUGE_FIRST), ACL_SUCCESS);
-    ASSERT_TRUE(sender->RegisterMemory(local_npu, 65536, "npu:0", false).ok());
-
-    DirectPushRequest local_h2d;
-    local_h2d.config.peer_endpoint = sender->LocalEndpoint();
-    local_h2d.config.rail_hint = "npu0";
-    local_h2d.config.priority = TrafficPriority::kForeground;
-    local_h2d.ranges = {TransferRange{
-        reinterpret_cast<uint64_t>(local_host), reinterpret_cast<uint64_t>(local_npu), 65536}};
-    EXPECT_TRUE(runtime.DirectPush(local_h2d).ok());
-
-    // Verify local H2D wrote 0x5C into NPU 0 HBM.
-    void* verify_buf = sender->AllocHostBuffer(65536, 0);
-    std::memset(verify_buf, 0, 65536);
-    aclrtStream vs = nullptr;
-    ASSERT_EQ(aclrtCreateStream(&vs), ACL_SUCCESS);
-    ASSERT_EQ(aclrtMemcpyAsync(verify_buf, 65536, local_npu, 65536, ACL_MEMCPY_DEVICE_TO_HOST, vs),
-        ACL_SUCCESS);
-    ASSERT_EQ(aclrtSynchronizeStream(vs), ACL_SUCCESS);
-    EXPECT_EQ(std::memcmp(verify_buf, local_host, 65536), 0);
-
-    // 3. Remote DirectPush (lazy metadata refresh) through the SAME sender backend over UB/URMA.
-    std::vector<uint8_t> remote_dst(65536, 0);
+    std::vector<uint8_t> remote_host_dst(65536, 0);
     ASSERT_TRUE(sender->RegisterMemory(local_host, 65536, "cpu", false).ok());
-    ASSERT_TRUE(receiver->RegisterMemory(remote_dst.data(), remote_dst.size(), "cpu", true).ok());
+    ASSERT_TRUE(
+        receiver->RegisterMemory(remote_host_dst.data(), remote_host_dst.size(), "cpu", true).ok());
 
     DirectPushRequest remote_push;
     remote_push.config.peer_endpoint = receiver->LocalEndpoint();
     remote_push.config.rail_hint = "npu0";
     remote_push.config.priority = TrafficPriority::kForeground;
     remote_push.ranges = {TransferRange{reinterpret_cast<uint64_t>(local_host),
-        reinterpret_cast<uint64_t>(remote_dst.data()), 65536}};
-    EXPECT_TRUE(runtime.DirectPush(remote_push).ok());
-    EXPECT_EQ(std::memcmp(remote_dst.data(), local_host, 65536), 0);
+        reinterpret_cast<uint64_t>(remote_host_dst.data()), 65536}};
+    ASSERT_TRUE(runtime.DirectPush(remote_push).ok());
+    EXPECT_EQ(std::memcmp(remote_host_dst.data(), local_host, 65536), 0);
 
     runtime.Close();
     EXPECT_TRUE(sender->UnregisterMemory(local_host).ok());
-    EXPECT_TRUE(sender->UnregisterMemory(local_npu).ok());
-    EXPECT_TRUE(receiver->UnregisterMemory(remote_dst.data()).ok());
+    EXPECT_TRUE(receiver->UnregisterMemory(remote_host_dst.data()).ok());
     EXPECT_TRUE(receiver->UnregisterMemory(&warmup_slot).ok());
     EXPECT_TRUE(receiver->UnregisterMemory(flags.data()).ok());
-    EXPECT_TRUE(receiver->UnregisterMemory(recv_ring.data()).ok());
+    EXPECT_TRUE(receiver->UnregisterMemory(peer_npu_ring).ok());
     ASSERT_EQ(aclrtDestroyStream(vs), ACL_SUCCESS);
-    sender->FreeHostBuffer(verify_buf, 65536);
+    receiver->FreeHostBuffer(readback, kLayerBytes);
     sender->FreeHostBuffer(local_host, 65536);
-    ASSERT_EQ(aclrtFree(local_npu), ACL_SUCCESS);
+    ASSERT_EQ(aclrtFree(peer_npu_ring), ACL_SUCCESS);
 }
-#endif
 
 }  // namespace
 }  // namespace rivus
