@@ -8,6 +8,7 @@ import subprocess
 import threading
 import types
 import weakref
+from typing import Any
 
 import pytest
 import torch
@@ -22,6 +23,14 @@ from rivus.transport import (
     _infer_local_nic,
     _infer_receiver_endpoint,
 )
+
+
+def _npu_device(index: int | None = None) -> Any:
+    """Return a real ``torch.device('npu', ...)`` when ``torch_npu`` is loaded, else a stub."""
+    try:
+        return torch.device("npu") if index is None else torch.device("npu", index)
+    except RuntimeError:
+        return types.SimpleNamespace(type="npu", index=index)
 
 
 class _FakeStream:
@@ -48,7 +57,7 @@ class _FakeBackend:
 
 def test_accelerator_checks_and_dist_backend():
     cuda = torch.device("cuda", 0)
-    npu = torch.device("npu", 3)
+    npu = _npu_device(3)
     cpu = torch.device("cpu")
 
     assert dev_mod.is_accelerator(cuda)
@@ -66,7 +75,7 @@ def test_accelerator_checks_and_dist_backend():
 
 def test_stream_handle_supports_cuda_default_stream_and_transfer_to_npu():
     # Under SGLang's transfer_to_npu, stream.cuda_stream is None while npu_stream is valid.
-    npu_stream = _FakeStream(torch.device("npu", 0), cuda_stream=None, npu_stream=0x123456)
+    npu_stream = _FakeStream(_npu_device(0), cuda_stream=None, npu_stream=0x123456)
     cuda_stream = _FakeStream(torch.device("cuda", 0), cuda_stream=0xABCDEF, npu_stream=None)
     cuda_default = _FakeStream(torch.device("cuda", 0), cuda_stream=0, npu_stream=None)
 
@@ -75,9 +84,9 @@ def test_stream_handle_supports_cuda_default_stream_and_transfer_to_npu():
     assert dev_mod.stream_handle(cuda_default) == 0
 
     with pytest.raises(RuntimeError, match="native stream handle"):
-        dev_mod.stream_handle(_FakeStream(torch.device("npu", 0), npu_stream=None))
+        dev_mod.stream_handle(_FakeStream(_npu_device(0), npu_stream=None))
     with pytest.raises(RuntimeError, match="native stream handle"):
-        dev_mod.stream_handle(_FakeStream(torch.device("npu", 0), npu_stream=0))
+        dev_mod.stream_handle(_FakeStream(_npu_device(0), npu_stream=0))
     with pytest.raises(RuntimeError, match="native stream handle"):
         dev_mod.stream_handle(_FakeStream(torch.device("cuda", 0), cuda_stream=None))
     with pytest.raises(ValueError, match="unsupported stream device"):
@@ -89,9 +98,15 @@ def test_infer_active_device_prefers_npu_under_transfer_to_npu(monkeypatch):
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    orig_device = torch.device
+    monkeypatch.setattr(
+        dev_mod.torch,
+        "device",
+        lambda typ, idx=None: _npu_device(idx) if typ == "npu" else orig_device(typ, idx),
+    )
 
-    assert dev_mod.infer_active_device() == torch.device("npu", 2)
-    assert dev_mod.infer_active_device(5) == torch.device("npu", 5)
+    assert dev_mod.infer_active_device() == _npu_device(2)
+    assert dev_mod.infer_active_device(5) == _npu_device(5)
 
 
 def test_device_module_fallback_without_get_device_module(monkeypatch):
@@ -99,7 +114,7 @@ def test_device_module_fallback_without_get_device_module(monkeypatch):
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     monkeypatch.delattr(torch, "get_device_module", raising=False)
 
-    assert dev_mod.device_module(torch.device("npu", 0)) is fake_npu
+    assert dev_mod.device_module(_npu_device(0)) is fake_npu
     assert dev_mod.device_module(torch.device("cuda", 0)) is torch.cuda
 
 
@@ -111,16 +126,16 @@ def test_multi_processor_count_fallbacks(monkeypatch):
         monkeypatch.setattr(dev_mod, "device_module", lambda _d: fake_mod)
 
     _mock_props(multi_processor_count=64, vector_core_num=48)
-    assert dev_mod.multi_processor_count(torch.device("npu", 0)) == 64
+    assert dev_mod.multi_processor_count(_npu_device(0)) == 64
 
     _mock_props(multi_processor_count=0, vector_core_num=48)
-    assert dev_mod.multi_processor_count(torch.device("npu", 0)) == 48
+    assert dev_mod.multi_processor_count(_npu_device(0)) == 48
 
     _mock_props(cube_core_num=32)
-    assert dev_mod.multi_processor_count(torch.device("npu", 0)) == 32
+    assert dev_mod.multi_processor_count(_npu_device(0)) == 32
 
     _mock_props()
-    assert dev_mod.multi_processor_count(torch.device("npu", 0)) == 64
+    assert dev_mod.multi_processor_count(_npu_device(0)) == 64
 
 
 def test_npu_topo_parsing_visible_devices_and_transient_retry(monkeypatch):
@@ -177,7 +192,7 @@ def test_probe_device_numa_node_best_effort_on_unavailable_device(monkeypatch):
     # Unindexed device should respect explicit device_index before falling back to current_device().
     seen_indices: list[int] = []
     monkeypatch.setattr(dev_mod, "_probe_npu_numa_node", lambda idx: (seen_indices.append(idx) or 2))
-    assert dev_mod.probe_device_numa_node(torch.device("npu"), device_index=3) == 2
+    assert dev_mod.probe_device_numa_node(_npu_device(), device_index=3) == 2
     assert seen_indices == [3]
 
 
@@ -195,7 +210,7 @@ def test_transport_generic_backend_memory_hooks_and_endpoint():
     backend = _FakeBackend(endpoint="198.230.4.2:18200")
     dev_reg, dev_unreg, host_reg, host_unreg = RivusTransport._resolve_memory_hooks(
         backend=backend,
-        pool_device=torch.device("npu", 2),
+        pool_device=_npu_device(2),
         keepalive=owner,
         register_gpu_memory=None,
         unregister_gpu_memory=None,

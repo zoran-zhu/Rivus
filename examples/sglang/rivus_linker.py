@@ -425,6 +425,14 @@ class RivusDirectLinker(UnifiedCacheLinker):
         self._pending_offloads.append(handles)
         return True
 
+    def num_completed_loads(self) -> int:
+        # RivusDirectLinker executes loads layer-wise via start_layer_wise_loading /
+        # finish_layer_wise_loading rather than a separate background load queue.
+        return 0
+
+    def pop_completed_load(self) -> list[str]:
+        return []
+
     def num_completed_offloads(self) -> int:
         count = 0
         for item in self._pending_offloads:

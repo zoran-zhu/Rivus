@@ -1055,10 +1055,63 @@ def test_sglang_linker_shard_topology_for_tp_and_prefill_cp():
 
 def test_live_official_mooncake_embedded_master_store_client():
     """Smoke test against unmodified official MooncakeDistributedStore + TransferEngine."""
+    import shutil
+    import socket
+    import subprocess
+    import time
+
     pytest.importorskip("mooncake.engine")
     pytest.importorskip("mooncake.store")
 
-    cfg = MooncakeStoreConfig(
+    def _run_smoke(cfg: MooncakeStoreConfig) -> None:
+        with MooncakeStoreClient(cfg) as client:
+            assert client.transfer_engine is not None
+            assert client.transport_endpoint.startswith("127.0.0.1:")
+            assert client.segment_name.startswith("127.0.0.1:")
+
+            client.publish_peer("127.0.0.1:23456", 99, 100)
+            resolved = client.resolve_peer(client.transport_endpoint, refresh=True)
+            assert resolved == PeerEndpoint(client.transport_endpoint, "127.0.0.1:23456", 99, 100)
+
+            buf = torch.arange(4096, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+            client.register_host_buffer(buf.data_ptr(), buf.numel())
+            try:
+                put_rcs = client.batch_put_from(
+                    ["rivus:live:page0"], [buf.data_ptr()], [buf.numel()], prefer_local=True
+                )
+                assert put_rcs == [0]
+                assert client.batch_exists(["rivus:live:page0", "rivus:live:missing"]) == [
+                    True,
+                    False,
+                ]
+                hits = client.lookup_replicas(["rivus:live:page0", "rivus:live:missing"])
+                assert list(hits.keys()) == ["rivus:live:page0"]
+                loc = hits["rivus:live:page0"]
+                assert loc.transport_endpoint == client.transport_endpoint
+                assert loc.size_bytes == buf.numel()
+                assert loc.buffer_address != 0
+                raw = ctypes.string_at(loc.buffer_address, loc.size_bytes)
+                assert raw == bytes(buf.numpy().tobytes())
+
+                # When rivus._C is built with RIVUS_WITH_MOONCAKE_TRANSFER=ON,
+                # list_local_memory_regions() must cover the local Mooncake Store CPU segment.
+                try:
+                    from rivus import _C
+
+                    has_mc_backend = hasattr(_C, "create_mooncake_transfer_backend_from_ptr")
+                except ImportError:
+                    has_mc_backend = False
+                if has_mc_backend:
+                    regions = client.list_local_memory_regions()
+                    assert any(
+                        base <= loc.buffer_address
+                        and loc.buffer_address + loc.size_bytes <= base + size
+                        for base, size in regions
+                    ), f"replica 0x{loc.buffer_address:x} not covered by {regions}"
+            finally:
+                client.unregister_host_buffer(buf.data_ptr())
+
+    emb_cfg = MooncakeStoreConfig(
         local_hostname="127.0.0.1",
         metadata_server="P2PHANDSHAKE",
         protocol="tcp",
@@ -1066,34 +1119,49 @@ def test_live_official_mooncake_embedded_master_store_client():
         local_buffer_size=4 * 1024 * 1024,
         enable_embedded_master=True,
     )
-    with MooncakeStoreClient(cfg) as client:
-        assert client.transfer_engine is not None
-        assert client.transport_endpoint.startswith("127.0.0.1:")
-        assert client.segment_name.startswith("127.0.0.1:")
+    try:
+        _run_smoke(emb_cfg)
+        return
+    except TypeError:
+        # Older Mooncake releases (e.g. 0.3.13) omit enable_embedded_master on setup().
+        pass
 
-        client.publish_peer("127.0.0.1:23456", 99, 100)
-        resolved = client.resolve_peer(client.transport_endpoint, refresh=True)
-        assert resolved == PeerEndpoint(client.transport_endpoint, "127.0.0.1:23456", 99, 100)
+    master_bin = shutil.which("mooncake_master")
+    if master_bin is None:
+        pytest.skip("Mooncake setup() lacks enable_embedded_master and mooncake_master not found")
 
-        buf = torch.arange(4096, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
-        rc = client.transfer_engine.register_memory(buf.data_ptr(), buf.numel())
-        assert rc == 0
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        master_port = int(s.getsockname()[1])
+
+    proc = subprocess.Popen(
+        [master_bin, f"--port={master_port}", "--eviction_high_watermark_ratio=0.9"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", master_port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        ext_cfg = MooncakeStoreConfig(
+            master_server_address=f"127.0.0.1:{master_port}",
+            local_hostname="127.0.0.1",
+            metadata_server="P2PHANDSHAKE",
+            protocol="tcp",
+            global_segment_size=16 * 1024 * 1024,
+            local_buffer_size=4 * 1024 * 1024,
+        )
+        _run_smoke(ext_cfg)
+    finally:
+        proc.terminate()
         try:
-            put_rcs = client.batch_put_from(
-                ["rivus:live:page0"], [buf.data_ptr()], [buf.numel()], prefer_local=True
-            )
-            assert put_rcs == [0]
-            assert client.batch_exists(["rivus:live:page0", "rivus:live:missing"]) == [True, False]
-            hits = client.lookup_replicas(["rivus:live:page0", "rivus:live:missing"])
-            assert list(hits.keys()) == ["rivus:live:page0"]
-            loc = hits["rivus:live:page0"]
-            assert loc.transport_endpoint == client.transport_endpoint
-            assert loc.size_bytes == buf.numel()
-            assert loc.buffer_address != 0
-            raw = ctypes.string_at(loc.buffer_address, loc.size_bytes)
-            assert raw == bytes(buf.numpy().tobytes())
-        finally:
-            client.transfer_engine.unregister_memory(buf.data_ptr())
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def test_sglang_rivus_linker_pool_specs_and_lifecycle():
