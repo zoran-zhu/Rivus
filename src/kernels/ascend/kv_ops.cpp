@@ -8,6 +8,23 @@ constexpr uint32_t kBufferNum = 2;
 constexpr uint32_t kUBAlignBytes = 32;
 constexpr uint32_t kTileBytes = 64U * 1024U;
 constexpr uint64_t kVec16AlignBytes = 16ULL;
+constexpr uint64_t kDoorbellError = ~0ULL;
+
+// Reads a 32B-aligned uint64_t abort flag from GM via UB DataCopy (bypassing scalar cache).
+__aicore__ inline bool IsDeviceAborted(__gm__ uint64_t* abort_flag) {
+    if (abort_flag == nullptr) return false;
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 1> q;
+    pipe.InitBuffer(q, 1, 64);
+    AscendC::GlobalTensor<uint64_t> flag_gm;
+    flag_gm.SetGlobalBuffer(abort_flag, 4);
+    AscendC::LocalTensor<uint64_t> ub = q.AllocTensor<uint64_t>();
+    AscendC::DataCopy(ub, flag_gm, 4);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    const bool aborted = (ub.GetValue(0) != 0ULL);
+    q.FreeTensor(ub);
+    return aborted;
+}
 
 __aicore__ inline uint64_t DivCeil(uint64_t num, uint64_t den) { return (num + den - 1ULL) / den; }
 
@@ -207,7 +224,8 @@ class ScatterStridedToPagedOp {
 public:
     __aicore__ inline void Init(__gm__ uint64_t* src_page_ptrs, __gm__ int64_t* dst_index_tables,
         __gm__ int64_t* region_meta, uint64_t num_pages_max, uint64_t num_regions,
-        uint64_t page_tokens, uint64_t num_shards, uint64_t rank_stride_bytes) {
+        uint64_t page_tokens, uint64_t num_shards, uint64_t rank_stride_bytes,
+        __gm__ uint64_t* abort_flag) {
         src_page_ptrs_.SetGlobalBuffer(src_page_ptrs, num_pages_max * num_regions);
         dst_index_tables_.SetGlobalBuffer(dst_index_tables, num_regions * 2);
         region_meta_.SetGlobalBuffer(region_meta, num_regions * 5);
@@ -216,10 +234,22 @@ public:
         page_tokens_ = page_tokens;
         num_shards_ = num_shards;
         rank_stride_bytes_ = rank_stride_bytes;
+        abort_flag_ = abort_flag;
         pipe_.InitBuffer(copy_q_, kBufferNum, kTileBytes);
     }
 
     __aicore__ inline void Process() {
+        if (abort_flag_ != nullptr) {
+            AscendC::GlobalTensor<uint64_t> flag_gm;
+            flag_gm.SetGlobalBuffer(abort_flag_, 4);
+            AscendC::LocalTensor<uint8_t> ub = copy_q_.AllocTensor<uint8_t>();
+            AscendC::LocalTensor<uint64_t> ub_u64 = ub.ReinterpretCast<uint64_t>();
+            AscendC::DataCopy(ub_u64, flag_gm, 4);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            const bool aborted = (ub_u64.GetValue(0) != 0ULL);
+            copy_q_.FreeTensor(ub);
+            if (aborted) return;
+        }
         const uint64_t block_idx = AscendC::GetBlockIdx();
         const uint64_t block_num = AscendC::GetBlockNum();
         const uint64_t total_tasks = num_pages_max_ * num_regions_;
@@ -336,6 +366,7 @@ private:
     uint64_t page_tokens_{0};
     uint64_t num_shards_{1};
     uint64_t rank_stride_bytes_{0};
+    __gm__ uint64_t* abort_flag_{nullptr};
 };
 
 }  // namespace
@@ -365,22 +396,24 @@ extern "C" __global__ __aicore__ void rivus_ascend_scatter_contiguous_to_paged_k
 extern "C" __global__ __aicore__ void rivus_ascend_scatter_strided_to_paged_kernel(
     __gm__ uint64_t* src_page_ptrs, __gm__ int64_t* dst_index_tables, __gm__ int64_t* region_meta,
     uint64_t num_pages_max, uint64_t num_regions, uint64_t page_tokens, uint64_t num_shards,
-    uint64_t rank_stride_bytes) {
+    uint64_t rank_stride_bytes, __gm__ uint64_t* abort_flag) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ScatterStridedToPagedOp op;
     op.Init(src_page_ptrs, dst_index_tables, region_meta, num_pages_max, num_regions, page_tokens,
-        num_shards, rank_stride_bytes);
+        num_shards, rank_stride_bytes, abort_flag);
     op.Process();
 }
 
 // Stream-ordered HBM doorbell spin-wait bypassing scalar cache via 32B-aligned GM -> UB DataCopy.
+// If the observed value equals DOORBELL_ERROR (~0ULL) and abort_flag is non-null, sets *abort_flag
+// to 1 so downstream stream kernels skip without corrupting KV pools or credit slots.
 extern "C" __global__ __aicore__ void rivus_ascend_wait_doorbell_kernel(
-    GM_ADDR gm_base, uint64_t slot_idx, uint64_t target) {
+    GM_ADDR gm_base, uint64_t slot_idx, uint64_t target, __gm__ uint64_t* abort_flag) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if (AscendC::GetBlockIdx() != 0) return;
 
     AscendC::TPipe pipe;
-    AscendC::TQue<AscendC::QuePosition::VECIN, 1> q;
+    AscendC::TQueBind<AscendC::QuePosition::VECIN, AscendC::QuePosition::VECOUT, 1> q;
     pipe.InitBuffer(q, 1, 64);
 
     const uint64_t aligned_off = (slot_idx & ~3ULL) * sizeof(uint64_t);
@@ -389,10 +422,21 @@ extern "C" __global__ __aicore__ void rivus_ascend_wait_doorbell_kernel(
     flag_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(gm_base + aligned_off), 4);
 
     AscendC::LocalTensor<uint64_t> ub = q.AllocTensor<uint64_t>();
+    uint64_t observed = 0;
     while (true) {
         AscendC::DataCopy(ub, flag_gm, 4);
         AscendC::PipeBarrier<PIPE_ALL>();
-        if (ub.GetValue(lane) >= target) break;
+        observed = ub.GetValue(lane);
+        if (observed >= target) break;
+    }
+    if (observed == kDoorbellError && abort_flag != nullptr) {
+        ub.SetValue(0, 1ULL);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::GlobalTensor<uint8_t> abort_gm;
+        abort_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(abort_flag), sizeof(uint64_t));
+        AscendC::DataCopyExtParams copy_params{1, sizeof(uint64_t), 0, 0, 0};
+        AscendC::DataCopyPad(abort_gm, ub.ReinterpretCast<uint8_t>(), copy_params);
+        AscendC::PipeBarrier<PIPE_ALL>();
     }
     q.FreeTensor(ub);
 }
@@ -419,6 +463,35 @@ extern "C" __global__ __aicore__ void rivus_ascend_write_u32_kernel(
     q.FreeTensor(ub);
 }
 
+// Writes uint64_t `value` to `dst + (i * stride_u64 + offset_u64) * sizeof(uint64_t)`
+// for each `i in [0, count)` on stream (skipped immediately if abort_flag is non-zero).
+extern "C" __global__ __aicore__ void rivus_ascend_write_u64_strided_kernel(GM_ADDR dst,
+    uint64_t stride_u64, uint64_t offset_u64, uint64_t count, uint64_t value,
+    __gm__ uint64_t* abort_flag) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (AscendC::GetBlockIdx() != 0 || count == 0) return;
+    if (IsDeviceAborted(abort_flag)) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> q;
+    pipe.InitBuffer(q, 1, 64);
+
+    AscendC::LocalTensor<uint64_t> ub = q.AllocTensor<uint64_t>();
+    ub.SetValue(0, value);
+    AscendC::PipeBarrier<PIPE_ALL>();
+
+    AscendC::LocalTensor<uint8_t> ub_bytes = ub.ReinterpretCast<uint8_t>();
+    AscendC::DataCopyExtParams copy_params{1, sizeof(uint64_t), 0, 0, 0};
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint64_t byte_off = (i * stride_u64 + offset_u64) * sizeof(uint64_t);
+        AscendC::GlobalTensor<uint8_t> dst_gm;
+        dst_gm.SetGlobalBuffer(dst + byte_off, sizeof(uint64_t));
+        AscendC::DataCopyPad(dst_gm, ub_bytes, copy_params);
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+    q.FreeTensor(ub);
+}
+
 extern "C" void rivus_ascend_gather_paged_to_contiguous(void* stream, uint32_t block_dim,
     uint64_t* src_buf_ptrs, int64_t* src_page_ids, uint8_t* dst_contiguous, uint64_t num_pages,
     uint64_t num_layers, uint64_t full_page_bytes, uint64_t shard_bytes, uint64_t shard_index) {
@@ -441,19 +514,26 @@ extern "C" void rivus_ascend_scatter_contiguous_to_paged(void* stream, uint32_t 
 extern "C" void rivus_ascend_scatter_strided_to_paged(void* stream, uint32_t block_dim,
     uint64_t* src_page_ptrs, int64_t* dst_index_tables, int64_t* region_meta,
     uint64_t num_pages_max, uint64_t num_regions, uint64_t page_tokens, uint64_t num_shards,
-    uint64_t rank_stride_bytes) {
+    uint64_t rank_stride_bytes, uint64_t* abort_flag) {
     if (num_pages_max == 0 || num_regions == 0 || block_dim == 0) return;
     rivus_ascend_scatter_strided_to_paged_kernel<<<block_dim, nullptr, stream>>>(src_page_ptrs,
         dst_index_tables, region_meta, num_pages_max, num_regions, page_tokens, num_shards,
-        rank_stride_bytes);
+        rank_stride_bytes, abort_flag);
 }
 
 extern "C" void rivus_ascend_wait_doorbell(
-    void* stream, void* gm_base, uint64_t slot_idx, uint64_t target) {
+    void* stream, void* gm_base, uint64_t slot_idx, uint64_t target, uint64_t* abort_flag) {
     rivus_ascend_wait_doorbell_kernel<<<1, nullptr, stream>>>(
-        reinterpret_cast<uint8_t*>(gm_base), slot_idx, target);
+        reinterpret_cast<uint8_t*>(gm_base), slot_idx, target, abort_flag);
 }
 
 extern "C" void rivus_ascend_write_u32(void* stream, uint32_t* dst, uint32_t value) {
     rivus_ascend_write_u32_kernel<<<1, nullptr, stream>>>(dst, value);
+}
+
+extern "C" void rivus_ascend_write_u64_strided(void* stream, void* dst, uint64_t stride_u64,
+    uint64_t offset_u64, uint64_t count, uint64_t value, uint64_t* abort_flag) {
+    if (count == 0) return;
+    rivus_ascend_write_u64_strided_kernel<<<1, nullptr, stream>>>(
+        reinterpret_cast<uint8_t*>(dst), stride_u64, offset_u64, count, value, abort_flag);
 }

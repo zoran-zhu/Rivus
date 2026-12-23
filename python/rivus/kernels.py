@@ -216,7 +216,7 @@ def _check(cond: bool, msg: str) -> None:
 
 
 class _NpuKernelModule:
-    """Thin ctypes adapter exposing AscendC KV primitives with the exact rivus._kernels API."""
+    """Thin ctypes adapter implementing ``rivus._kernels`` plus Ascend doorbell/credit ops."""
 
     def __init__(self, so_path: Path) -> None:
         self._so_path = so_path
@@ -391,6 +391,7 @@ class _NpuKernelModule:
         block_quota: int = 32,
         num_shards: int = 1,
         rank_stride_bytes: int = 0,
+        abort_flag: torch.Tensor | int | None = None,
     ) -> None:
         _check(
             src_page_ptrs.device.type == "npu"
@@ -432,6 +433,7 @@ class _NpuKernelModule:
             ),
             "invalid scatter_strided_to_paged dimensions or shard configuration",
         )
+        abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
         if num_pages == 0:
             return
 
@@ -449,6 +451,7 @@ class _NpuKernelModule:
                 page_tokens,
                 num_shards,
                 rank_stride_bytes,
+                abort_ptr,
             )
             self._check_launch_error("scatter_strided_to_paged")
 
@@ -497,40 +500,110 @@ class _NpuKernelModule:
         slot_idx: int,
         target: int,
         stream: int | None = None,
+        abort_flag: torch.Tensor | int | None = None,
     ) -> None:
-        if isinstance(doorbell_hbm, torch.Tensor):
-            _check(
-                doorbell_hbm.device.type == "npu"
-                and doorbell_hbm.is_contiguous()
-                and _is_pointer_dtype(doorbell_hbm.dtype),
-                "doorbell_hbm must be a contiguous int64/uint64 NPU tensor",
-            )
+        gm_base, device, numel = self._resolve_u64_buffer(
+            doorbell_hbm, _DOORBELL_ALIGN_BYTES, "doorbell_hbm"
+        )
+        _check(0 <= slot_idx <= _UINT64_MAX, "slot_idx must fit in uint64")
+        if numel is not None:
             # Kernel reads a 32-byte aligned 4-slot uint64 block at (slot_idx & ~3).
             _check(
-                0 <= slot_idx < doorbell_hbm.numel()
-                and ((slot_idx & ~3) + 4) <= doorbell_hbm.numel(),
+                slot_idx < numel and ((slot_idx & ~3) + 4) <= numel,
                 f"slot_idx {slot_idx} requires 32B-aligned block ending at "
-                f"{(slot_idx & ~3) + 4} <= doorbell_hbm.numel() ({doorbell_hbm.numel()})",
+                f"{(slot_idx & ~3) + 4} <= doorbell_hbm.numel() ({numel})",
             )
-            gm_base = doorbell_hbm.data_ptr()
-            device = doorbell_hbm.device
+        _check(0 <= target <= _UINT64_MAX, "target must fit in uint64")
+        abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, stream)
+            self._lib.rivus_ascend_wait_doorbell(stream_ptr, gm_base, slot_idx, target, abort_ptr)
+            self._check_launch_error("wait_doorbell")
+
+    def write_u64_strided(
+        self,
+        dst: torch.Tensor | int,
+        stride_u64: int,
+        offset_u64: int,
+        count: int,
+        value: int,
+        stream: int | None = None,
+        abort_flag: torch.Tensor | int | None = None,
+    ) -> None:
+        _check(0 <= count <= _UINT64_MAX, "count must fit in uint64")
+        _check(0 <= stride_u64 <= _UINT64_MAX, "stride_u64 must fit in uint64")
+        _check(0 <= offset_u64 <= _UINT64_MAX, "offset_u64 must fit in uint64")
+        _check(0 <= value <= _UINT64_MAX, "value must fit in uint64")
+        if count == 0:
+            return
+        gm_base, device, numel = self._resolve_u64_buffer(dst, _VEC8_ALIGN_BYTES, "dst")
+        max_idx = (count - 1) * stride_u64 + offset_u64
+        _check(max_idx <= _UINT64_MAX // 8, "strided uint64 byte offset overflows uint64")
+        if numel is not None:
+            _check(
+                max_idx < numel,
+                f"strided offset {max_idx} exceeds dst.numel() ({numel})",
+            )
+        abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, stream)
+            self._lib.rivus_ascend_write_u64_strided(
+                stream_ptr, gm_base, stride_u64, offset_u64, count, value, abort_ptr
+            )
+            self._check_launch_error("write_u64_strided")
+
+    @staticmethod
+    def _resolve_u64_buffer(
+        buf: torch.Tensor | int, align_bytes: int, name: str
+    ) -> tuple[int, torch.device, int | None]:
+        if isinstance(buf, torch.Tensor):
+            _check(
+                buf.device.type == "npu"
+                and buf.is_contiguous()
+                and _is_pointer_dtype(buf.dtype),
+                f"{name} must be a contiguous int64/uint64 NPU tensor",
+            )
+            gm_base = buf.data_ptr()
+            device = buf.device
+            numel: int | None = buf.numel()
         else:
-            gm_base = int(doorbell_hbm)
-            _check(0 <= slot_idx <= _UINT64_MAX, "slot_idx must fit in uint64")
+            gm_base = int(buf)
             active = infer_active_device()
             device = (
                 active if active is not None and active.type == "npu" else torch.device("npu", 0)
             )
+            numel = None
         _check(
-            gm_base != 0 and gm_base % _DOORBELL_ALIGN_BYTES == 0,
-            "doorbell_hbm base pointer must be non-zero and 32-byte aligned",
+            gm_base != 0 and gm_base % align_bytes == 0,
+            f"{name} base pointer must be non-zero and {align_bytes}-byte aligned",
         )
-        _check(0 <= target <= _UINT64_MAX, "target must fit in uint64")
+        return gm_base, device, numel
 
-        with self._device_context(device):
-            stream_ptr = self._resolve_stream(device, stream)
-            self._lib.rivus_ascend_wait_doorbell(stream_ptr, gm_base, slot_idx, target)
-            self._check_launch_error("wait_doorbell")
+    @staticmethod
+    def _resolve_abort_flag_ptr(
+        abort_flag: torch.Tensor | int | None, expected_device: torch.device
+    ) -> int:
+        if abort_flag is None:
+            return 0
+        if isinstance(abort_flag, torch.Tensor):
+            _check(
+                abort_flag.device == expected_device
+                and abort_flag.is_contiguous()
+                and _is_pointer_dtype(abort_flag.dtype)
+                and abort_flag.numel() >= 4,
+                "abort_flag must be a contiguous int64/uint64 NPU tensor of at least 4 elements "
+                "on the same device",
+            )
+            ptr = abort_flag.data_ptr()
+        else:
+            ptr = int(abort_flag)
+        _check(
+            ptr != 0 and ptr % _DOORBELL_ALIGN_BYTES == 0,
+            "abort_flag pointer must be non-zero and 32-byte aligned",
+        )
+        return ptr
 
     def _bind_symbols(self) -> None:
         self._lib.rivus_ascend_gather_paged_to_contiguous.argtypes = [
@@ -569,17 +642,28 @@ class _NpuKernelModule:
             ctypes.c_uint64,
             ctypes.c_uint64,
             ctypes.c_uint64,
+            ctypes.c_void_p,
         ]
         self._lib.rivus_ascend_wait_doorbell.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_uint64,
             ctypes.c_uint64,
+            ctypes.c_void_p,
         ]
         self._lib.rivus_ascend_write_u32.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_uint32,
+        ]
+        self._lib.rivus_ascend_write_u64_strided.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
         ]
 
     def _npu_module(self, device: torch.device) -> Any:

@@ -14,8 +14,14 @@ import torch
 
 from rivus import device as dev_mod
 from rivus import kernels
+from rivus.backends import create_ascend_urma_backend
 from rivus.pd_transfer import PDLayerSignal
-from rivus.transport import RivusTransport, _infer_receiver_endpoint
+from rivus.prefix_load import RingConfig
+from rivus.transport import (
+    RivusTransport,
+    _infer_local_nic,
+    _infer_receiver_endpoint,
+)
 
 
 class _FakeStream:
@@ -275,6 +281,47 @@ def test_kernels_dispatch_validation(monkeypatch, tmp_path):
         kernels.load_kernels("cpu")
     with pytest.raises(ImportError, match="_kernels_npu.so"):
         kernels.load_kernels("npu")
+
+
+def test_ring_config_doorbell_mode_and_ascend_backend_helpers():
+    assert RingConfig().doorbell_mode == "auto"
+    assert RingConfig(doorbell_mode="host").doorbell_mode == "host"
+    assert RingConfig(doorbell_mode="device").doorbell_mode == "device"
+    with pytest.raises(ValueError, match="doorbell_mode"):
+        RingConfig(doorbell_mode="invalid")  # type: ignore[arg-type]
+
+    single_nic_backend = types.SimpleNamespace(
+        list_local_nics=lambda: [types.SimpleNamespace(name="npu2")]
+    )
+    multi_nic_backend = types.SimpleNamespace(
+        list_local_nics=lambda: [
+            types.SimpleNamespace(name="mlx5_0"),
+            types.SimpleNamespace(name="mlx5_1"),
+        ]
+    )
+    assert _infer_local_nic(single_nic_backend) == "npu2"
+    # Multi-NIC backends must not silently guess nics[0].
+    assert _infer_local_nic(multi_nic_backend) == ""
+    assert _infer_local_nic(types.SimpleNamespace()) == ""
+
+    # runtime= exposes backend symmetrically when runtime.backend is present.
+    fake_rt = types.SimpleNamespace(backend=single_nic_backend)
+    rt, be = RivusTransport._resolve_runtime(
+        runtime=fake_rt,
+        backend=None,
+        transfer_engine=None,
+        runtime_config=None,
+        hardware_profile_path=None,
+    )
+    assert rt is fake_rt and be is single_nic_backend
+
+    # Validation happens before checking _C Ascend support, rejecting cuda, negative, and bool.
+    with pytest.raises(ValueError, match="NPU device"):
+        create_ascend_urma_backend(torch.device("cuda", 0))
+    with pytest.raises(ValueError, match="device"):
+        create_ascend_urma_backend(-1)
+    with pytest.raises(ValueError, match="device"):
+        create_ascend_urma_backend(True)
 
 
 def test_live_npu_device_helpers():

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -275,17 +276,20 @@ Status TransportRuntime::WarmupConnection(GatherSession& session, SegmentHandle 
     return Status::Ok();
 }
 
-Expected<BatchHandle> TransportRuntime::SubmitDoorbell(
-    GatherSession& session, SegmentHandle segment, size_t layer_index, uint64_t value) {
-    void* source = static_cast<char*>(session.doorbell_scratch) + layer_index * sizeof(uint64_t);
-    std::memcpy(source, &value, sizeof(value));
+Expected<BatchHandle> TransportRuntime::SubmitDoorbell(GatherSession& session,
+    SegmentHandle segment, size_t layer_index, uint64_t value, size_t count) {
+    assert(count > 0 && layer_index + count <= session.num_layers);
+    char* base = static_cast<char*>(session.doorbell_scratch) + layer_index * sizeof(uint64_t);
+    for (size_t i = 0; i < count; ++i) {
+        std::memcpy(base + i * sizeof(uint64_t), &value, sizeof(value));
+    }
 
     TransferOp op;
     op.opcode = TransferOpCode::kWrite;
-    op.local_addr = source;
+    op.local_addr = base;
     op.target_segment = segment;
     op.remote_addr = session.doorbell_base_addr + layer_index * sizeof(uint64_t);
-    op.length_bytes = sizeof(uint64_t);
+    op.length_bytes = count * sizeof(uint64_t);
     op.local_device_hint = session.nic_index;
     return backend_->SubmitTransfers(std::span<const TransferOp>(&op, 1));
 }
@@ -566,8 +570,13 @@ bool TransportRuntime::AdvanceGatherSession(GatherSession& session, uint64_t now
             return progress;
         }
         if (!state.error_published) {
-            auto result = SubmitDoorbell(session, state.target_segment, session.num_layers - 1,
-                std::numeric_limits<uint64_t>::max());
+            // Broadcast DOORBELL_ERROR across every unpublished layer slot in one contiguous
+            // write so both host pollers and device-side wait_doorbell kernels unblock immediately.
+            const size_t first_err_layer =
+                std::min(state.next_doorbell_layer, session.num_layers - 1);
+            const size_t err_count = session.num_layers - first_err_layer;
+            auto result = SubmitDoorbell(session, state.target_segment, first_err_layer,
+                std::numeric_limits<uint64_t>::max(), err_count);
             if (result) {
                 state.doorbell_transfers.push_back(*result);
             }

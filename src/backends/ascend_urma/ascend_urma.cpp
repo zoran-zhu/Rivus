@@ -322,31 +322,35 @@ public:
         }
 
         // Single-pass validation & resolution into stack scratch (spilling to vector if >64 WRs).
-        std::array<ResolvedWr, kInlineWrs> inline_wrs;
-        std::vector<ResolvedWr> overflow_wrs;
-        std::vector<std::shared_ptr<RemotePeer>> pinned_peers;
-        size_t total_wrs = 0;
-        bool has_local_host_op = false;
-
-        if (Status s = ResolveBatchOps(
-                ops, &inline_wrs, &overflow_wrs, &pinned_peers, &total_wrs, &has_local_host_op);
-            !s.ok()) {
+        ResolvedBatch resolved;
+        if (Status s = ResolveBatchOps(ops, &resolved); !s.ok()) {
             return s;
         }
 
-        if (total_wrs == 0) {
+        if (!resolved.relay_ops.empty()) {
+            if (resolved.total_wrs > 0 || resolved.has_local_host_op) {
+                return Status::Error(ErrorCode::kInvalidArgument,
+                    "Ascend URMA: cannot mix HBM relay and direct ops in one batch");
+            }
+            if (Status s = ExecuteHbmRelayOps(resolved.relay_ops); !s.ok()) {
+                return s;
+            }
+            return kImmediateBatchBit | NextBatchId();
+        }
+        if (resolved.total_wrs == 0) {
             for (const auto& op : ops) {
                 ExecuteLocalHostOp(op);
             }
             return kImmediateBatchBit | NextBatchId();
         }
-        if (has_local_host_op) {
+        if (resolved.has_local_host_op) {
             return Status::Error(ErrorCode::kInvalidArgument,
                 "Ascend URMA: cannot mix local Host<->Host and URMA ops in one batch");
         }
 
-        const ResolvedWr* wr_ptr = overflow_wrs.empty() ? inline_wrs.data() : overflow_wrs.data();
-        return PostResolvedWrs(wr_ptr, total_wrs, std::move(pinned_peers));
+        const ResolvedWr* wr_ptr = resolved.overflow_wrs.empty() ? resolved.inline_wrs.data()
+                                                                 : resolved.overflow_wrs.data();
+        return PostResolvedWrs(wr_ptr, resolved.total_wrs, std::move(resolved.pinned_peers));
     }
 
     Expected<TransferPollState> PollBatch(BatchHandle batch) override {
@@ -443,6 +447,34 @@ private:
         uint32_t length_bytes;
     };
 
+    struct HbmRelayOp {
+        TransferOpCode opcode;
+        uint64_t local_addr;
+        urma_target_seg_t* local_tseg;
+        uint64_t remote_addr;
+        urma_target_seg_t* remote_tseg;
+        urma_target_jetty_t* remote_tjetty;
+        std::shared_ptr<RemotePeer> remote_peer;
+        size_t length_bytes;
+    };
+
+    struct ResolvedBatch {
+        std::array<ResolvedWr, kInlineWrs> inline_wrs{};
+        std::vector<ResolvedWr> overflow_wrs;
+        std::vector<HbmRelayOp> relay_ops;
+        std::vector<std::shared_ptr<RemotePeer>> pinned_peers;
+        size_t total_wrs = 0;
+        bool has_local_host_op = false;
+    };
+
+    struct RelayBuffer {
+        void* ptr = nullptr;
+        urma_target_seg_t* tseg = nullptr;
+    };
+
+    static constexpr size_t kRelaySlotBytes = 2ULL * 1024 * 1024;
+    static constexpr size_t kRelayBufferBytes = 2 * kRelaySlotBytes;
+
     struct BatchState {
         size_t remaining_cqes = 0;
         size_t total_wrs = 0;
@@ -520,22 +552,20 @@ private:
         return id;
     }
 
-    Status ResolveBatchOps(std::span<const TransferOp> ops,
-        std::array<ResolvedWr, kInlineWrs>* inline_wrs, std::vector<ResolvedWr>* overflow_wrs,
-        std::vector<std::shared_ptr<RemotePeer>>* pinned_peers, size_t* total_wrs,
-        bool* has_local_host_op) {
+    Status ResolveBatchOps(std::span<const TransferOp> ops, ResolvedBatch* resolved) {
         auto push_wr = [&](const ResolvedWr& w) {
-            if (overflow_wrs->empty() && *total_wrs < kInlineWrs) {
-                (*inline_wrs)[(*total_wrs)++] = w;
+            if (resolved->overflow_wrs.empty() && resolved->total_wrs < kInlineWrs) {
+                resolved->inline_wrs[resolved->total_wrs++] = w;
                 return;
             }
-            if (overflow_wrs->empty()) {
-                overflow_wrs->reserve(std::max<size_t>(kInlineWrs * 2, ops.size()));
-                overflow_wrs->insert(
-                    overflow_wrs->end(), inline_wrs->begin(), inline_wrs->begin() + *total_wrs);
+            if (resolved->overflow_wrs.empty()) {
+                resolved->overflow_wrs.reserve(std::max<size_t>(kInlineWrs * 2, ops.size()));
+                resolved->overflow_wrs.insert(resolved->overflow_wrs.end(),
+                    resolved->inline_wrs.begin(),
+                    resolved->inline_wrs.begin() + resolved->total_wrs);
             }
-            overflow_wrs->push_back(w);
-            ++(*total_wrs);
+            resolved->overflow_wrs.push_back(w);
+            ++resolved->total_wrs;
         };
         auto append_split = [&](urma_opcode_t opc, urma_target_jetty_t* tjetty, uint64_t src_va,
                                 urma_target_seg_t* src_tseg, uint64_t dst_va,
@@ -549,10 +579,10 @@ private:
             }
         };
         auto pin_peer = [&](const std::shared_ptr<RemotePeer>& peer) {
-            for (const auto& existing : *pinned_peers) {
+            for (const auto& existing : resolved->pinned_peers) {
                 if (existing.get() == peer.get()) return;
             }
-            pinned_peers->push_back(peer);
+            resolved->pinned_peers.push_back(peer);
         };
 
         // Single-entry cache avoids re-locking region_mutex_ across chunks in the same staging
@@ -581,12 +611,13 @@ private:
             if (op.target_segment == kLocalSegmentHandle) {
                 const DriverHbmSeg* remote_hbm = FindDriverHbmSeg(op.remote_addr, op.length_bytes);
                 if (!local_hbm && !remote_hbm) {
-                    *has_local_host_op = true;
+                    resolved->has_local_host_op = true;
                     continue;
                 }
                 if (local_hbm && remote_hbm) {
-                    return Status::Error(ErrorCode::kInvalidArgument,
-                        "Ascend URMA does not support local HBM-to-HBM direct copy");
+                    resolved->relay_ops.push_back({op.opcode, laddr, local_hbm->tseg,
+                        op.remote_addr, remote_hbm->tseg, npu_tjetty_, nullptr, op.length_bytes});
+                    continue;
                 }
                 if (!local_hbm && remote_hbm) {
                     // Local Host <-> Local NPU HBM: URMA src is always data source, dst is sink.
@@ -622,17 +653,21 @@ private:
             }
 
             // Remote peer segment (Host DRAM or remote NPU HBM via unified imported tjetty/tseg).
+            auto dst_res = ResolveRemoteTarget(op.target_segment, op.remote_addr, op.length_bytes);
+            if (!dst_res) return dst_res.status();
+
             if (local_hbm) {
-                return Status::Error(ErrorCode::kInvalidArgument,
-                    "Ascend URMA: remote transfers require a host local_addr");
+                // Host UDMA JFS cannot use an imported local NPU HBM tseg directly as a remote
+                // WR source; relay through a NUMA-local SVM host buffer in 2 pipelined URMA hops.
+                resolved->relay_ops.push_back({op.opcode, laddr, local_hbm->tseg, op.remote_addr,
+                    dst_res->tseg, dst_res->tjetty, std::move(dst_res->peer), op.length_bytes});
+                continue;
             }
             urma_target_seg_t* local_tseg = find_host_seg(laddr, op.length_bytes);
             if (!local_tseg) {
                 return Status::Error(ErrorCode::kInvalidArgument,
                     "Ascend URMA: local host buffer is not registered");
             }
-            auto dst_res = ResolveRemoteTarget(op.target_segment, op.remote_addr, op.length_bytes);
-            if (!dst_res) return dst_res.status();
             pin_peer(dst_res->peer);
 
             if (op.opcode == TransferOpCode::kWrite) {
@@ -644,6 +679,188 @@ private:
             }
         }
         return Status::Ok();
+    }
+
+    // Lazily allocates a NUMA-local SVM host relay slab for local HBM <-> local/remote transfers.
+    // requires relay_mutex_
+    Status EnsureRelayBuffer() {
+        if (relay_buf_.ptr && relay_buf_.tseg) return Status::Ok();
+        void* buf = AllocHostBuffer(kRelayBufferBytes, rail_.numa_node);
+        if (!buf) {
+            return Status::Error(
+                ErrorCode::kResourceExhausted, "Ascend URMA: failed to allocate SVM relay buffer");
+        }
+        urma_seg_cfg_t scfg{};
+        scfg.va = reinterpret_cast<uint64_t>(buf);
+        scfg.len = kRelayBufferBytes;
+        scfg.flag.bs.token_policy = URMA_TOKEN_NONE;
+        scfg.flag.bs.cacheable = URMA_NON_CACHEABLE;
+        scfg.flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
+        urma_target_seg_t* tseg = urma_register_seg(ctx_, &scfg);
+        if (!tseg) {
+            FreeHostBuffer(buf, kRelayBufferBytes);
+            return Status::Error(
+                ErrorCode::kInternal, "Ascend URMA: urma_register_seg failed for relay buffer");
+        }
+        relay_buf_ = {buf, tseg};
+        return Status::Ok();
+    }
+
+    // Detaches the active relay slab into quarantine so undrained DMA can never be overwritten.
+    // requires relay_mutex_
+    void QuarantineRelayBuffer() {
+        if (relay_buf_.ptr || relay_buf_.tseg) {
+            quarantined_relay_bufs_.push_back(relay_buf_);
+            relay_buf_ = {};
+        }
+    }
+
+    // Marks an undrained batch abandoned so PollJfc erases it when late CQEs arrive.
+    // Returns true if hardware DMA WRs are still in flight.
+    bool AbandonBatch(BatchHandle h) {
+        if ((h & kImmediateBatchBit) != 0) return false;
+        std::lock_guard<std::mutex> lock(jfc_mutex_);
+        PollJfc();
+        auto it = active_batches_.find(h);
+        if (it == active_batches_.end()) return false;
+        if (it->second.remaining_cqes == 0) {
+            active_batches_.erase(it);
+            return false;
+        }
+        it->second.abandoned = true;
+        return true;
+    }
+
+    Status WaitAndFreeRelayBatch(BatchHandle* batch, bool* still_in_flight) {
+        if (*batch == kInvalidBatchHandle) return Status::Ok();
+        const BatchHandle h = *batch;
+        *batch = kInvalidBatchHandle;
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        Status status = Status::Ok();
+        while (true) {
+            auto st = PollBatch(h);
+            if (!st) {
+                status = st.status();
+                break;
+            }
+            if (*st == TransferPollState::kCompleted) break;
+            if (*st != TransferPollState::kPending) {
+                status = Status::Error(ErrorCode::kTransferFailed, "Ascend URMA relay hop failed");
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                status = Status::Error(ErrorCode::kTimeout, "Ascend URMA relay hop timed out");
+                break;
+            }
+            std::this_thread::yield();
+        }
+        Status free_s = FreeBatch(h);
+        if (!free_s.ok()) {
+            if (AbandonBatch(h)) {
+                *still_in_flight = true;
+            }
+            return status.ok() ? free_s : status;
+        }
+        return status;
+    }
+
+    // Streams local HBM <-> local/remote ops across 2 ping-pong SVM slots so hop-1 READ (RX)
+    // and hop-2 WRITE (TX) overlap on UnifiedBus.
+    Status ExecuteHbmRelayOps(const std::vector<HbmRelayOp>& ops) {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        if (Status s = EnsureRelayBuffer(); !s.ok()) return s;
+
+        const uint64_t relay_base = reinterpret_cast<uint64_t>(relay_buf_.ptr);
+        urma_target_seg_t* const relay_tseg = relay_buf_.tseg;
+        std::vector<ResolvedWr> hop1;
+        std::vector<ResolvedWr> hop2;
+        std::vector<std::shared_ptr<RemotePeer>> hop1_peers;
+        std::vector<std::shared_ptr<RemotePeer>> hop2_peers;
+        size_t slot_idx = 0;
+        size_t used = 0;
+        BatchHandle prev_hop2_batch = kInvalidBatchHandle;
+        bool undrained_dma = false;
+
+        auto pin = [](std::vector<std::shared_ptr<RemotePeer>>& vec,
+                       const std::shared_ptr<RemotePeer>& p) {
+            if (!p) return;
+            for (const auto& existing : vec) {
+                if (existing.get() == p.get()) return;
+            }
+            vec.push_back(p);
+        };
+        auto flush_slot = [&]() -> Status {
+            if (hop1.empty()) return Status::Ok();
+            // Post current slot's hop-1 READ while previous slot's hop-2 WRITE is still in flight.
+            auto hop1_res = PostResolvedWrs(hop1.data(), hop1.size(), std::move(hop1_peers));
+            if (!hop1_res) {
+                undrained_dma = true;
+                (void)WaitAndFreeRelayBatch(&prev_hop2_batch, &undrained_dma);
+                return hop1_res.status();
+            }
+            BatchHandle hop1_batch = *hop1_res;
+
+            Status s1 = WaitAndFreeRelayBatch(&hop1_batch, &undrained_dma);
+            Status s2 = WaitAndFreeRelayBatch(&prev_hop2_batch, &undrained_dma);
+            if (!s1.ok()) return s1;
+            if (!s2.ok()) return s2;
+
+            auto hop2_res = PostResolvedWrs(hop2.data(), hop2.size(), std::move(hop2_peers));
+            if (!hop2_res) {
+                undrained_dma = true;
+                return hop2_res.status();
+            }
+            prev_hop2_batch = *hop2_res;
+
+            hop1.clear();
+            hop2.clear();
+            hop1_peers.clear();
+            hop2_peers.clear();
+            used = 0;
+            slot_idx ^= 1U;
+            return Status::Ok();
+        };
+
+        const size_t max_wrs_per_hop = std::max<size_t>(1, config_.jfs_depth / 4);
+        Status final_status = Status::Ok();
+        for (const auto& op : ops) {
+            size_t off = 0;
+            while (off < op.length_bytes) {
+                if (used >= kRelaySlotBytes || hop1.size() >= max_wrs_per_hop ||
+                    hop2.size() >= max_wrs_per_hop) {
+                    final_status = flush_slot();
+                    if (!final_status.ok()) break;
+                }
+                const size_t chunk =
+                    std::min({op.length_bytes - off, kRelaySlotBytes - used, kMaxWrBytes});
+                const uint64_t rva = relay_base + slot_idx * kRelaySlotBytes + used;
+                if (op.opcode == TransferOpCode::kWrite) {
+                    hop1.push_back({URMA_OPC_READ, npu_tjetty_, op.local_addr + off, op.local_tseg,
+                        rva, relay_tseg, static_cast<uint32_t>(chunk)});
+                    hop2.push_back({URMA_OPC_WRITE, op.remote_tjetty, rva, relay_tseg,
+                        op.remote_addr + off, op.remote_tseg, static_cast<uint32_t>(chunk)});
+                    pin(hop2_peers, op.remote_peer);
+                } else {
+                    hop1.push_back({URMA_OPC_READ, op.remote_tjetty, op.remote_addr + off,
+                        op.remote_tseg, rva, relay_tseg, static_cast<uint32_t>(chunk)});
+                    hop2.push_back({URMA_OPC_WRITE, npu_tjetty_, rva, relay_tseg,
+                        op.local_addr + off, op.local_tseg, static_cast<uint32_t>(chunk)});
+                    pin(hop1_peers, op.remote_peer);
+                }
+                used += chunk;
+                off += chunk;
+            }
+            if (!final_status.ok()) break;
+        }
+        if (final_status.ok()) {
+            final_status = flush_slot();
+        }
+        Status tail_s = WaitAndFreeRelayBatch(&prev_hop2_batch, &undrained_dma);
+        if (undrained_dma) {
+            QuarantineRelayBuffer();
+        }
+        return final_status.ok() ? tail_s : final_status;
     }
 
     Expected<BatchHandle> PostResolvedWrs(const ResolvedWr* wr_ptr, size_t total_wrs,
@@ -746,6 +963,10 @@ private:
             if (it->second.remaining_cqes > dropped_signals) {
                 it->second.remaining_cqes -= dropped_signals;
                 need_drain = true;
+            } else if (posted > 0 && (posted % kSignalInterval) != 0) {
+                // Unsignaled WRs remain in hardware JFS with no trailing CQE: keep pinned_peers
+                // and in_flight_wrs_ accounted so Shutdown() quarantines buffers rather than UAF.
+                it->second.remaining_cqes = 0;
             } else {
                 it->second.remaining_cqes = 0;
                 if (posted > 0) {
@@ -1034,19 +1255,38 @@ private:
         }
 
         // 3. Delete JFS/JFR before releasing any peer imports or local host MRs.
+        bool jfs_deleted = true;
         if (jfs_) {
-            (void)urma_delete_jfs(jfs_);
+            jfs_deleted = (urma_delete_jfs(jfs_) == URMA_SUCCESS);
             jfs_ = nullptr;
         }
         if (jfr_) {
             (void)urma_delete_jfr(jfr_);
             jfr_ = nullptr;
         }
+        const bool dma_drained =
+            jfs_deleted && (in_flight_wrs_.load(std::memory_order_acquire) == 0);
 
-        // 4. Release pinned batch peers, peer table, and local host MRs.
+        // 4. Release pinned batch peers, peer table, relay buffers, and local host MRs.
+        // If hardware DMA remained undrained, quarantine relay/host MRs rather than risking UAF.
         {
             std::lock_guard<std::mutex> lock(jfc_mutex_);
             active_batches_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(relay_mutex_);
+            if (dma_drained) {
+                auto release_relay = [this](RelayBuffer& rb) {
+                    if (rb.tseg) (void)urma_unregister_seg(rb.tseg);
+                    if (rb.ptr) FreeHostBuffer(rb.ptr, kRelayBufferBytes);
+                    rb = {};
+                };
+                release_relay(relay_buf_);
+                for (auto& rb : quarantined_relay_bufs_) {
+                    release_relay(rb);
+                }
+                quarantined_relay_bufs_.clear();
+            }
         }
         {
             std::lock_guard<std::mutex> lock(peer_mutex_);
@@ -1089,7 +1329,13 @@ private:
     urma_jfs_t* jfs_ = nullptr;
     urma_jfr_t* jfr_ = nullptr;
 
-    // Lock order: jfs_mutex_ -> jfc_mutex_. region_mutex_ and peer_mutex_ are leaf locks.
+    // Lock order: relay_mutex_ -> jfs_mutex_ -> jfc_mutex_. region_mutex_ and peer_mutex_ are
+    // leaf locks.
+    std::mutex relay_mutex_;
+    // Guarded by relay_mutex_.
+    RelayBuffer relay_buf_{};
+    std::vector<RelayBuffer> quarantined_relay_bufs_;
+
     std::mutex jfs_mutex_;
     std::mutex jfc_mutex_;
     std::atomic<size_t> in_flight_wrs_{0};

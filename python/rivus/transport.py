@@ -23,7 +23,7 @@ class RivusTransport:
     def __init__(
         self,
         pools: list[KVPoolSpec],
-        nic: str,
+        nic: str = "",
         transfer_engine: Any = None,
         *,
         rpc_host: str = "0.0.0.0",
@@ -75,6 +75,8 @@ class RivusTransport:
             runtime_config=runtime_config,
             hardware_profile_path=hardware_profile_path,
         )
+        if not self._nic and self._backend is not None:
+            self._nic = _infer_local_nic(self._backend)
         (
             self._register_gpu_memory,
             self._unregister_gpu_memory,
@@ -192,7 +194,7 @@ class RivusTransport:
         return self._receiver.start_load(sources, dst_token_indices, batch_meta)
 
     def wait_layer(self, handle: LoadHandle, layer: int) -> None:
-        """Order the current CUDA stream after ``layer`` has been scattered into KV pools."""
+        """Order the current device stream after ``layer`` has been scattered into KV pools."""
         self._ensure_open()
         assert self._receiver is not None
         self._receiver.wait_layer(handle, layer)
@@ -424,7 +426,7 @@ class RivusTransport:
                 "RivusTransport requires exactly one of transfer_engine, backend, or runtime"
             )
         if runtime is not None:
-            return runtime, None
+            return runtime, getattr(runtime, "backend", None)
         from rivus import _C
 
         if runtime_config is None:
@@ -538,6 +540,15 @@ def _make_backend_memory_hooks(
         backend.unregister_memory(ptr)
 
     return register_device, register_host, unregister
+
+
+def _infer_local_nic(backend: Any) -> str:
+    list_nics = getattr(backend, "list_local_nics", None)
+    if callable(list_nics):
+        nics = list_nics()
+        if len(nics) == 1:
+            return str(nics[0].name)
+    return ""
 
 
 def _infer_receiver_endpoint(backend: Any) -> str:

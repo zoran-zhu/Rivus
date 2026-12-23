@@ -166,8 +166,8 @@ private:
     void ReleaseSegment(SegmentHandle handle);
     void InvalidateSegment(const std::string& endpoint);
     Status WarmupConnection(GatherSession& session, SegmentHandle segment);
-    Expected<BatchHandle> SubmitDoorbell(
-        GatherSession& session, SegmentHandle segment, size_t layer_index, uint64_t value);
+    Expected<BatchHandle> SubmitDoorbell(GatherSession& session, SegmentHandle segment,
+        size_t layer_index, uint64_t value, size_t count = 1);
     Expected<bool> PollCredits(
         GatherSession& session, SegmentHandle segment, uint64_t target_addr, size_t count);
     Status FreeTransferBatch(BatchHandle batch);

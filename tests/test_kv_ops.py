@@ -351,6 +351,46 @@ def test_wait_doorbell_stream_order(active_device: torch.device):
         ops.wait_doorbell(db_short, 5, 1)  # 32B block [4..7] exceeds numel=6
 
 
+def test_write_u64_strided_credit_broadcast(active_device: torch.device):
+    dev = active_device
+    if dev.type != "npu":
+        pytest.skip("write_u64_strided is an Ascend NPU device-credit primitive")
+
+    mod = device_module(dev)
+    ops = load_kernels("npu")
+    num_sources = 3
+    stride_u64 = 12
+    buf = torch.zeros((num_sources, stride_u64), dtype=torch.int64, device=dev)
+    stream = mod.Stream(device=dev)
+
+    ops.write_u64_strided(buf.view(-1), stride_u64, 9, num_sources, 42, stream=stream_handle(stream))
+    stream.synchronize()
+
+    host = buf.cpu()
+    for src in range(num_sources):
+        assert int(host[src, 9].item()) == 42
+        for col in range(stride_u64):
+            if col != 9:
+                assert int(host[src, col].item()) == 0
+
+    # Verify abort_flag != 0 skips strided write without modifying destination.
+    abort_flag = torch.ones(4, dtype=torch.int64, device=dev)
+    ops.write_u64_strided(
+        buf.view(-1),
+        stride_u64,
+        9,
+        num_sources,
+        999,
+        stream=stream_handle(stream),
+        abort_flag=abort_flag,
+    )
+    stream.synchronize()
+    assert int(buf[0, 9].cpu().item()) == 42
+
+    with pytest.raises(RuntimeError):
+        ops.write_u64_strided(buf.view(-1), stride_u64, stride_u64, num_sources, 1)
+
+
 def test_validation_rejects_invalid_inputs(active_device: torch.device):
     dev = active_device
     mod = device_module(dev)

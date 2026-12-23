@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -22,6 +22,7 @@ from rivus.device import (
     dist_backend,
     multi_processor_count,
     require_accelerator,
+    stream_handle,
 )
 from rivus.kernels import load_kernels
 from rivus.kv_spec import (
@@ -39,6 +40,9 @@ from rivus.rate_policy import ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
 logger = logging.getLogger(__name__)
 
 DOORBELL_ERROR: int = 0xFFFFFFFFFFFFFFFF
+_DOORBELL_ERROR_I64: int = -1
+DoorbellMode = Literal["auto", "host", "device"]
+ResolvedDoorbellMode = Literal["host", "device"]
 # Cap scatter CTAs on small loads to avoid contending with concurrent forward kernels.
 _TOKENS_PER_SCATTER_BLOCK: int = 64
 
@@ -64,6 +68,7 @@ class RingConfig:
     max_pages: int = 4096
     scatter_blocks: int | None = None
     transfer_timeout_s: float = 30.0
+    doorbell_mode: DoorbellMode = "auto"
 
     def __post_init__(self) -> None:
         if self.ring_slots <= 0:
@@ -79,6 +84,10 @@ class RingConfig:
         if not math.isfinite(self.transfer_timeout_s) or self.transfer_timeout_s <= 0:
             raise ValueError(
                 f"transfer_timeout_s must be finite and positive, got {self.transfer_timeout_s}"
+            )
+        if self.doorbell_mode not in ("auto", "host", "device"):
+            raise ValueError(
+                f"doorbell_mode must be 'auto', 'host', or 'device', got {self.doorbell_mode!r}"
             )
 
 
@@ -132,6 +141,7 @@ class LoadHandle:
         self._first_layer_recorded = threading.Event()
         self._rate_applied = False
         self._layer0_start_event: DeviceEvent | None = None
+        self._layer0_wait_start_event: DeviceEvent | None = None
         self._restore_ms = 0.0
         self._startup_wait_ms = 0.0
 
@@ -169,6 +179,7 @@ class LoadHandle:
         self._canonical_meta = []
         self._canonical_gather_tables = []
         self._layer0_start_event = None
+        self._layer0_wait_start_event = None
 
 
 class LoadReceiver:
@@ -212,6 +223,16 @@ class LoadReceiver:
         first = pools[0]
         self._device = require_accelerator(first.device, "LoadReceiver")
         self._dev_mod = device_module(self._device)
+        resolved_mode: ResolvedDoorbellMode = (
+            ("device" if self._device.type == "npu" else "host")
+            if self._cfg.doorbell_mode == "auto"
+            else self._cfg.doorbell_mode
+        )
+        if resolved_mode == "device" and self._device.type != "npu":
+            raise ValueError(
+                "doorbell_mode='device' is currently supported only on Ascend NPU "
+                f"(got {self._device.type!r})"
+            )
         self._num_layers = first.num_layers
         self._page_tokens = first.page_tokens
         self._scatter_blocks = (
@@ -227,6 +248,23 @@ class LoadReceiver:
             else (tp_group, False)
         )
         try:
+            self._doorbell: _DoorbellChannel = (
+                _DeviceDoorbell(
+                    self._device,
+                    self._dev_mod,
+                    max_sources=self._cfg.max_sources,
+                    num_layers=self._num_layers,
+                    ring_slots=self._cfg.ring_slots,
+                )
+                if resolved_mode == "device"
+                else _HostDoorbell(
+                    self._device,
+                    self._dev_mod,
+                    max_sources=self._cfg.max_sources,
+                    num_layers=self._num_layers,
+                    ring_slots=self._cfg.ring_slots,
+                )
+            )
             self._allocate_buffers()
 
             self._prepare_stream = self._dev_mod.Stream(device=self._device)
@@ -267,7 +305,11 @@ class LoadReceiver:
 
     @property
     def flags_base_addr(self) -> int:
-        return self._flags_base_ptr
+        return self._doorbell.base_ptr
+
+    @property
+    def doorbell_mode(self) -> ResolvedDoorbellMode:
+        return self._doorbell.mode
 
     @property
     def quarantined(self) -> bool:
@@ -371,11 +413,11 @@ class LoadReceiver:
         return handle
 
     def wait_layer(self, handle: LoadHandle, layer: int) -> None:
-        """Order the current CUDA stream after ``layer`` has been scattered into KV pools.
+        """Order the current device stream after ``layer`` has been scattered into KV pools.
 
         In ``tp_sharded`` mode (``num_shards > 1``), transfer failures participate in a dummy
         ``all_gather_into_tensor`` (skipping KV scatter) so sibling TP ranks never deadlock on
-        NCCL; the underlying error is then raised by ``finish_load(handle)``.
+        the collective communicator; the underlying error is then raised by ``finish_load(handle)``.
         """
         if not (0 <= layer < handle.num_layers):
             raise ValueError(f"layer {layer} out of range [0, {handle.num_layers})")
@@ -474,7 +516,7 @@ class LoadReceiver:
                 )
 
     def close(self) -> None:
-        """Stop worker, drain CUDA streams, close RPC clients, and unregister MRs."""
+        """Stop worker, drain device streams, close RPC clients, and unregister MRs."""
         drained_handles: list[LoadHandle] = []
         with self._restore_lock, self._queue_lock:
             if self._closed:
@@ -510,6 +552,7 @@ class LoadReceiver:
 
         _run(self._prepare_stream.synchronize)
         _run(self._load_stream.synchronize)
+        _run(self._doorbell.close)
         _run(self._destroy_gather_group)
 
         with self._rpc_lock:
@@ -523,7 +566,7 @@ class LoadReceiver:
 
         if self._quarantined:
             _QUARANTINED_BUFFERS.append(self._ring)
-            _QUARANTINED_BUFFERS.append(self._flags_backing)
+            _QUARANTINED_BUFFERS.extend(self._doorbell.quarantine_buffers())
             raise RuntimeError("LoadReceiver closed while source DMA remained undrained")
 
         mr_error = self._unregister_all_mrs()
@@ -634,12 +677,7 @@ class LoadReceiver:
         )
         self._canonical_slot_buf: torch.Tensor | None = None
 
-        # Pinned host flags: [max_sources, num_layers + ring_slots] + 64B warmup slot.
-        self._flag_stride = self._num_layers + ring_slots
-        max_sources = self._cfg.max_sources
-        total_flag_u64 = max_sources * self._flag_stride + 8
         with self._dev_mod.device(self._device):
-            self._flags_backing = torch.zeros(total_flag_u64, dtype=torch.int64, pin_memory=True)
             # Pre-allocate CPU/GPU page tables and destination index tables (zero per-load alloc).
             distinct_patterns = max(1, len(set(self._active_regions_by_layer)))
             table_entries = ring_slots * self._cfg.max_pages * self._num_regions
@@ -649,14 +687,6 @@ class LoadReceiver:
             self._dst_index_tables_cpu = torch.zeros(
                 (self._num_regions, 2), dtype=torch.int64, pin_memory=True
             )
-        self._flags_u64 = (
-            self._flags_backing[: max_sources * self._flag_stride]
-            .numpy()
-            .view(np.uint64)
-            .reshape(max_sources, self._flag_stride)
-        )
-        self._flags_base_ptr = self._flags_backing.data_ptr()
-        self._warmup_addr = self._flags_base_ptr + max_sources * self._flag_stride * 8
 
         self._page_tables_gpu = torch.zeros(
             (distinct_patterns, table_entries), dtype=torch.int64, device=self._device
@@ -672,11 +702,14 @@ class LoadReceiver:
                 self._register_gpu_memory(ptr, self._ring.numel())
                 if self._unregister_gpu_memory is not None:
                     self._registered_mrs.append((self._unregister_gpu_memory, ptr))
-            if self._register_host_memory is not None:
-                ptr = self._flags_base_ptr
-                self._register_host_memory(ptr, self._flags_backing.numel() * 8)
-                if self._unregister_host_memory is not None:
-                    self._registered_mrs.append((self._unregister_host_memory, ptr))
+            entry = self._doorbell.register(
+                self._register_gpu_memory,
+                self._unregister_gpu_memory,
+                self._register_host_memory,
+                self._unregister_host_memory,
+            )
+            if entry is not None:
+                self._registered_mrs.append(entry)
         except Exception:
             self._unregister_all_mrs()
             raise
@@ -1149,7 +1182,7 @@ class LoadReceiver:
                 return
 
             num_sources = len(handle._sources)
-            self._flags_u64[:num_sources].fill(0)
+            self._doorbell.reset(num_sources, self._load_stream)
             initial_rate = self._rate_policy.initial_bytes_per_sec()
 
             started = time.perf_counter()
@@ -1157,10 +1190,8 @@ class LoadReceiver:
                 ring_desc = _C.ReceiveRing()
                 ring_desc.receiver_endpoint = self._receiver_endpoint
                 ring_desc.ring_base_addr = self._ring.data_ptr()
-                ring_desc.warmup_addr = self._warmup_addr
-                ring_desc.doorbell_base_addr = (
-                    self._flags_base_ptr + src_idx * self._flag_stride * 8
-                )
+                ring_desc.warmup_addr = self._doorbell.warmup_addr
+                ring_desc.doorbell_base_addr = self._doorbell.source_doorbell_addr(src_idx)
                 ring_desc.ring_slots = self._cfg.ring_slots
                 ring_desc.slot_bytes = slot_bytes
                 ring_desc.layer_offsets = source_offsets[src_idx]
@@ -1184,15 +1215,26 @@ class LoadReceiver:
                 )
 
             self._prepare_page_tables(handle)
-            self._wait_and_scatter(handle, started)
+            if isinstance(self._doorbell, _DeviceDoorbell):
+                self._wait_and_scatter_device(handle, started, self._doorbell)
+            else:
+                assert isinstance(self._doorbell, _HostDoorbell)
+                self._wait_and_scatter_host(handle, started, self._doorbell)
             self._load_stream.synchronize()
             transferred = True
         except BaseException as exc:
-            handle._error = exc
+            with self._restore_lock:
+                if handle._error is None or isinstance(handle._error, _LoadCancelled):
+                    handle._error = exc
         finally:
             if not transferred and handle._sessions:
-                num_s = len(handle._sessions)
-                self._flags_u64[:num_s, self._num_layers :] = DOORBELL_ERROR
+                try:
+                    self._doorbell.abort(len(handle._sessions))
+                except Exception as abort_exc:
+                    logger.error("Rivus: doorbell abort failed during teardown: %s", abort_exc)
+                    with self._restore_lock:
+                        if handle._error is None or isinstance(handle._error, _LoadCancelled):
+                            handle._error = abort_exc
 
             drained = self._end_all_sessions(handle)
             if not drained:
@@ -1314,10 +1356,35 @@ class LoadReceiver:
                 handle._restore_ms = float(handle._layer0_start_event.elapsed_time(ev))
             source_flags[:, self._num_layers + (done_layer % ring_slots)] = done_layer + 1
 
-    def _wait_and_scatter(self, handle: LoadHandle, transfer_started: float) -> None:
-        num_sources = len(handle._sessions)
-        source_flags = self._flags_u64[:num_sources]
+    def _maybe_apply_device_rate_policy(self, handle: LoadHandle) -> None:
+        if (
+            handle._rate_applied
+            or handle._batch_meta is None
+            or not handle._first_layer_recorded.is_set()
+        ):
+            return
+        ev0 = handle._layer_events[0]
+        if ev0 is None or not ev0.query():
+            # Wait until layer 0 actually completes on device so elapsed_time is real, not 0.0.
+            return
+        if handle._layer0_start_event is not None:
+            handle._restore_ms = float(handle._layer0_start_event.elapsed_time(ev0))
+        if (
+            handle._layer0_wait_start_event is not None
+            and handle._layer0_start_event is not None
+        ):
+            handle._startup_wait_ms = float(
+                handle._layer0_wait_start_event.elapsed_time(handle._layer0_start_event)
+            )
+        current_layer = self._num_layers
+        for idx in range(1, self._num_layers):
+            ev = handle._layer_events[idx]
+            if ev is None or not ev.query():
+                current_layer = idx
+                break
+        self._maybe_apply_rate_policy(handle, current_layer)
 
+    def _prepare_load_stream_tables(self, handle: LoadHandle) -> None:
         if handle._indices_ready_event is not None:
             self._load_stream.wait_event(handle._indices_ready_event)
 
@@ -1334,6 +1401,13 @@ class LoadReceiver:
         handle._scatter_blocks = min(
             self._scatter_blocks, max(1, history_tokens // _TOKENS_PER_SCATTER_BLOCK)
         )
+
+    def _wait_and_scatter_host(
+        self, handle: LoadHandle, transfer_started: float, doorbell: _HostDoorbell
+    ) -> None:
+        num_sources = len(handle._sessions)
+        source_flags = doorbell.flags_u64[:num_sources]
+        self._prepare_load_stream_tables(handle)
 
         ring_slots = self._cfg.ring_slots
         pending_credits: deque[tuple[int, DeviceEvent]] = deque()
@@ -1368,6 +1442,48 @@ class LoadReceiver:
         while pending_credits:
             self._drain_ready_credits(pending_credits, handle, source_flags, block_one=True)
 
+    def _wait_and_scatter_device(
+        self, handle: LoadHandle, transfer_started: float, doorbell: _DeviceDoorbell
+    ) -> None:
+        """Zero-host-sync device doorbell pipeline with unified watchdog and dynamic RatePolicy."""
+        num_sources = len(handle._sessions)
+        self._prepare_load_stream_tables(handle)
+
+        if self._num_shards == 1:
+            for layer in range(self._num_layers):
+                event = self._restore_layer_on_stream(handle, layer)
+                handle._layer_events[layer] = event
+                handle._layer_ready[layer].set()
+            done_event = handle._layer_events[self._num_layers - 1]
+            is_complete = lambda: done_event is None or done_event.query()
+        else:
+            for layer in range(self._num_layers):
+                handle._layer_ready[layer].set()
+            last_consumed = handle._layer_consumed[self._num_layers - 1]
+
+            def is_complete() -> bool:
+                if not last_consumed.is_set():
+                    return False
+                last_ev = handle._layer_events[self._num_layers - 1]
+                return last_ev is None or last_ev.query()
+
+        while not is_complete():
+            self._maybe_apply_device_rate_policy(handle)
+            if handle._cancelled.is_set():
+                raise _LoadCancelled("Rivus load cancelled during device-doorbell transfer")
+            if time.perf_counter() - transfer_started > self._cfg.transfer_timeout_s:
+                err = TimeoutError("Rivus transfer timed out in device-doorbell mode")
+                with self._restore_lock:
+                    if handle._error is None:
+                        handle._error = err
+                raise err
+            time.sleep(0.001)
+        self._maybe_apply_device_rate_policy(handle)
+
+        # Single post-load check catches mid-transfer DOORBELL_ERROR published by a source.
+        if doorbell.has_source_error(num_sources):
+            raise RuntimeError("Rivus source aborted transfer (DOORBELL_ERROR)")
+
     def _dummy_sharded_allgather_on_stream(
         self, handle: LoadHandle, layer: int
     ) -> DeviceEvent:
@@ -1396,8 +1512,22 @@ class LoadReceiver:
         event = self._dev_mod.Event(blocking=True, enable_timing=(layer == 0))
         slot = layer % self._cfg.ring_slots
         layer_bytes = handle._layer_bytes[layer]
+        dev_db = self._doorbell if isinstance(self._doorbell, _DeviceDoorbell) else None
+        num_sources = len(handle._sessions)
 
         with self._dev_mod.stream(self._load_stream):
+            load_sh = stream_handle(self._load_stream) if dev_db is not None else None
+            wait_start_ev = (
+                self._dev_mod.Event(enable_timing=True)
+                if (layer == 0 and dev_db is not None)
+                else None
+            )
+            if wait_start_ev is not None:
+                wait_start_ev.record(self._load_stream)
+
+            if dev_db is not None:
+                dev_db.enqueue_layer_wait(kernels, num_sources, layer, load_sh)
+
             start_ev = self._dev_mod.Event(enable_timing=True) if layer == 0 else None
             if start_ev is not None:
                 start_ev.record(self._load_stream)
@@ -1436,19 +1566,37 @@ class LoadReceiver:
                     scatter_table = handle._slot_tables[layer][slot]
                     rank_stride = 0
 
-                kernels.scatter_strided_to_paged(
-                    scatter_table,
-                    self._dst_index_tables_gpu,
-                    self._region_meta[layer],
-                    self._page_tokens,
-                    handle._scatter_blocks,
-                    self._num_shards,
-                    rank_stride,
-                )
+                if dev_db is not None:
+                    kernels.scatter_strided_to_paged(
+                        scatter_table,
+                        self._dst_index_tables_gpu,
+                        self._region_meta[layer],
+                        self._page_tokens,
+                        handle._scatter_blocks,
+                        self._num_shards,
+                        rank_stride,
+                        abort_flag=dev_db.abort_flag,
+                    )
+                else:
+                    kernels.scatter_strided_to_paged(
+                        scatter_table,
+                        self._dst_index_tables_gpu,
+                        self._region_meta[layer],
+                        self._page_tokens,
+                        handle._scatter_blocks,
+                        self._num_shards,
+                        rank_stride,
+                    )
+
+            if dev_db is not None and layer < self._num_layers - self._cfg.ring_slots:
+                dev_db.enqueue_layer_credit(kernels, num_sources, layer, slot, load_sh)
             event.record(self._load_stream)
 
-        if layer == 0 and start_ev is not None:
-            handle._layer0_start_event = start_ev
+        if layer == 0:
+            if start_ev is not None:
+                handle._layer0_start_event = start_ev
+            if wait_start_ev is not None:
+                handle._layer0_wait_start_event = wait_start_ev
         return event
 
     def _destroy_gather_group(self) -> None:
@@ -1479,6 +1627,194 @@ class LoadReceiver:
 
 class _LoadCancelled(RuntimeError):
     """Internal sentinel distinguishing intentional cancellation from transfer failures."""
+
+
+class _DoorbellChannel:
+    """Internal owner for doorbell, credit, warmup, and optional device-side abort buffers."""
+
+    mode: ResolvedDoorbellMode
+    _backing: torch.Tensor
+    _flag_stride: int
+    _num_layers: int
+    _max_sources: int
+    _base_ptr: int
+    _warmup_addr: int
+
+    @property
+    def base_ptr(self) -> int:
+        return self._base_ptr
+
+    @property
+    def warmup_addr(self) -> int:
+        return self._warmup_addr
+
+    def source_doorbell_addr(self, src_idx: int) -> int:
+        return self._base_ptr + src_idx * self._flag_stride * 8
+
+    def quarantine_buffers(self) -> list[torch.Tensor]:
+        return [self._backing]
+
+    def register(
+        self,
+        reg_gpu: RegisterFn | None,
+        unreg_gpu: UnregisterFn | None,
+        reg_host: RegisterFn | None,
+        unreg_host: UnregisterFn | None,
+    ) -> tuple[UnregisterFn, int] | None:
+        raise NotImplementedError
+
+    def reset(self, num_sources: int, load_stream: Any) -> None:
+        raise NotImplementedError
+
+    def abort(self, num_sources: int) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class _HostDoorbell(_DoorbellChannel):
+    """Pinned host-memory doorbell and credit channel polled by the worker thread."""
+
+    mode: ResolvedDoorbellMode = "host"
+
+    def __init__(
+        self,
+        device: torch.device,
+        dev_mod: Any,
+        *,
+        max_sources: int,
+        num_layers: int,
+        ring_slots: int,
+    ) -> None:
+        self._max_sources = max_sources
+        self._num_layers = num_layers
+        self._flag_stride = num_layers + ring_slots
+        total_u64 = max_sources * self._flag_stride + 8
+        with dev_mod.device(device):
+            self._backing = torch.zeros(total_u64, dtype=torch.int64, pin_memory=True)
+        self.flags_u64 = (
+            self._backing[: max_sources * self._flag_stride]
+            .numpy()
+            .view(np.uint64)
+            .reshape(max_sources, self._flag_stride)
+        )
+        self._base_ptr = self._backing.data_ptr()
+        self._warmup_addr = self._base_ptr + max_sources * self._flag_stride * 8
+
+    def register(
+        self,
+        reg_gpu: RegisterFn | None,
+        unreg_gpu: UnregisterFn | None,
+        reg_host: RegisterFn | None,
+        unreg_host: UnregisterFn | None,
+    ) -> tuple[UnregisterFn, int] | None:
+        if reg_host is None:
+            return None
+        reg_host(self._base_ptr, self._backing.numel() * 8)
+        return (unreg_host, self._base_ptr) if unreg_host is not None else None
+
+    def reset(self, num_sources: int, load_stream: Any) -> None:
+        _ = load_stream
+        self.flags_u64[:num_sources].fill(0)
+
+    def abort(self, num_sources: int) -> None:
+        self.flags_u64[:num_sources, self._num_layers :] = DOORBELL_ERROR
+
+
+class _DeviceDoorbell(_DoorbellChannel):
+    """Device HBM doorbell, credit, and abort-flag channel for zero-host-sync pipelines."""
+
+    mode: ResolvedDoorbellMode = "device"
+
+    def __init__(
+        self,
+        device: torch.device,
+        dev_mod: Any,
+        *,
+        max_sources: int,
+        num_layers: int,
+        ring_slots: int,
+    ) -> None:
+        self._dev_mod = dev_mod
+        self._max_sources = max_sources
+        self._num_layers = num_layers
+        # Align each source row to 4 uint64s (32B) so every row is 32B-aligned for wait_doorbell.
+        self._flag_stride = align_up(num_layers + ring_slots, 4)
+        flags_u64 = max_sources * self._flag_stride
+        warmup_u64 = 8  # 64B warmup tail (multiple of 32B)
+        abort_u64 = 4  # 32B-aligned abort_flag block for device kernels
+        with dev_mod.device(device):
+            self._backing = torch.zeros(
+                flags_u64 + warmup_u64 + abort_u64, dtype=torch.int64, device=device
+            )
+            self._abort_stream = dev_mod.Stream(device=device)
+        self.flags_device = self._backing[:flags_u64].view(max_sources, self._flag_stride)
+        self.abort_flag = self._backing[flags_u64 + warmup_u64 :]
+        self._base_ptr = self._backing.data_ptr()
+        self._warmup_addr = self._base_ptr + flags_u64 * 8
+
+    def register(
+        self,
+        reg_gpu: RegisterFn | None,
+        unreg_gpu: UnregisterFn | None,
+        reg_host: RegisterFn | None,
+        unreg_host: UnregisterFn | None,
+    ) -> tuple[UnregisterFn, int] | None:
+        if reg_gpu is None:
+            return None
+        reg_gpu(self._base_ptr, self._backing.numel() * 8)
+        return (unreg_gpu, self._base_ptr) if unreg_gpu is not None else None
+
+    def reset(self, num_sources: int, load_stream: Any) -> None:
+        with self._dev_mod.stream(load_stream):
+            self.flags_device[:num_sources].zero_()
+            self.abort_flag.zero_()
+        load_stream.synchronize()
+
+    def abort(self, num_sources: int) -> None:
+        with self._dev_mod.stream(self._abort_stream):
+            # Mark abort_flag first so downstream scatter/credit kernels skip immediately once
+            # wait_doorbell unblocks on DOORBELL_ERROR (_DOORBELL_ERROR_I64 == UINT64_MAX).
+            self.abort_flag.fill_(1)
+            self.flags_device[:num_sources].fill_(_DOORBELL_ERROR_I64)
+        self._abort_stream.synchronize()
+
+    def enqueue_layer_wait(
+        self, kernels: Any, num_sources: int, layer: int, stream_ptr: int | None
+    ) -> None:
+        for src_idx in range(num_sources):
+            kernels.wait_doorbell(
+                self.flags_device[src_idx],
+                layer,
+                layer + 1,
+                stream=stream_ptr,
+                abort_flag=self.abort_flag,
+            )
+
+    def enqueue_layer_credit(
+        self, kernels: Any, num_sources: int, layer: int, slot: int, stream_ptr: int | None
+    ) -> None:
+        if num_sources <= 0:
+            return
+        kernels.write_u64_strided(
+            self._backing,
+            self._flag_stride,
+            self._num_layers + slot,
+            num_sources,
+            layer + 1,
+            stream=stream_ptr,
+            abort_flag=self.abort_flag,
+        )
+
+    def has_source_error(self, num_sources: int) -> bool:
+        if int(self.abort_flag[0].item()) != 0:
+            return True
+        flags_cpu = self.flags_device[:num_sources, : self._num_layers].cpu()
+        return bool((flags_cpu == _DOORBELL_ERROR_I64).any().item())
+
+    def close(self) -> None:
+        self._abort_stream.synchronize()
 
 
 @dataclass(frozen=True)

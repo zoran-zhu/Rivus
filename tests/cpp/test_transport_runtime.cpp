@@ -225,10 +225,14 @@ TEST(TransportRuntimeTest, CancelMidFlight) {
     // ResetPeer must reject while session is active.
     EXPECT_EQ(runtime.ResetPeer("127.0.0.1:16000").code(), ErrorCode::kInvalidArgument);
 
-    // Cancel via EndSession: must drain cleanly and publish abort doorbell UINT64_MAX.
+    // Cancel via EndSession: must drain cleanly and broadcast abort doorbell UINT64_MAX across
+    // all unpublished layers (layers 2..kNumLayers-1) while keeping published layers intact.
     EXPECT_TRUE(runtime.EndSession(reply->session_id).ok());
-    EXPECT_EQ(flags[kNumLayers - 1].load(std::memory_order_acquire),
-        std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(flags[0].load(std::memory_order_acquire), 1u);
+    EXPECT_EQ(flags[1].load(std::memory_order_acquire), 2u);
+    for (uint32_t l = 2; l < kNumLayers; ++l) {
+        EXPECT_EQ(flags[l].load(std::memory_order_acquire), std::numeric_limits<uint64_t>::max());
+    }
     EXPECT_EQ(backend->active_batches(), 0u);
 
     // Now ResetPeer succeeds and invokes backend InvalidatePeer.

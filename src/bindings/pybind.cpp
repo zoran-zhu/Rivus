@@ -313,6 +313,7 @@ PYBIND11_MODULE(_C, m) {
         .def(py::init<std::shared_ptr<rivus::TransferBackend>,
                  const rivus::TransportRuntimeConfig&>(),
             py::arg("backend").none(false), py::arg("config") = rivus::TransportRuntimeConfig{})
+        .def_property_readonly("backend", &rivus::TransportRuntime::backend)
         .def(
             "register_source_region",
             [](rivus::TransportRuntime& self, uint64_t base_addr, uint64_t size_bytes,

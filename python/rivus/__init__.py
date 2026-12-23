@@ -1,5 +1,6 @@
 """Rivus: high-performance KV cache data-plane library for LLM serving."""
 
+from rivus.backends import create_ascend_urma_backend
 from rivus.cache import LoadRequest, RivusCache
 from rivus.kv_spec import KVBuffer, KVPoolSpec
 from rivus.mooncake_control import MooncakeConfig
@@ -44,4 +45,5 @@ __all__ = [
     "RatePolicy",
     "RingConfig",
     "UnlimitedRatePolicy",
+    "create_ascend_urma_backend",
 ]
