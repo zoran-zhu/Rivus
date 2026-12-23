@@ -20,12 +20,14 @@ from rivus.mooncake_control import (
     MooncakeConfig,
     MooncakeControlClient,
     ReplicaLocation,
+    format_host_port,
+    split_host_port,
 )
 from rivus.offload import OffloadHandle, PageOffloader
 from rivus.page_packer import PackedPageLayout, compute_packed_page_layout
 from rivus.prefix_load import LoadHandle, LoadSource, RingConfig
 from rivus.rate_policy import ForwardBatchMeta, RatePolicy
-from rivus.transport import RivusTransport, format_host_port, split_host_port
+from rivus.transport import RivusTransport
 
 logger = logging.getLogger(__name__)
 

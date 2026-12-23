@@ -649,13 +649,6 @@ class PDReceivePool:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def _release_session(self, request_id: str, sid: int) -> None:
-        with self._lock:
-            if self._sessions.get(request_id) == sid:
-                del self._sessions[request_id]
-            self._cancelled_ids.pop(request_id, None)
-        self._runtime.end_session(sid)
-
     def _build_raw_targets(
         self, pools: list[KVPoolSpec], capacity_pages: dict[str, int]
     ) -> list[_RawTarget]:

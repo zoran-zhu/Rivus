@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import threading
+from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -88,6 +89,68 @@ def dist_backend(device: torch.device) -> str:
     """Return the ``torch.distributed`` collective backend (``nccl`` or ``hccl``) for ``device``."""
     require_accelerator(device, "dist_backend")
     return _DIST_BACKENDS[device.type]
+
+
+def create_gather_group(
+    tp_group: Any, device: torch.device, timeout_s: float
+) -> tuple[Any, bool]:
+    """Create a dedicated collective communicator so AllGather never serializes with forward."""
+    if (
+        tp_group is None
+        or not (torch.distributed.is_available() and torch.distributed.is_initialized())
+        or not isinstance(tp_group, torch.distributed.ProcessGroup)
+    ):
+        return tp_group, False
+
+    ranks = list(torch.distributed.get_process_group_ranks(tp_group))
+    if len(ranks) <= 1:
+        return tp_group, False
+
+    timeout = timedelta(seconds=max(30.0, float(timeout_s)))
+    world_size = torch.distributed.get_world_size()
+    backend = dist_backend(device)
+    dedicated: Any = None
+    if len(ranks) == world_size:
+        dedicated = torch.distributed.new_group(ranks=ranks, backend=backend, timeout=timeout)
+    elif hasattr(torch.distributed, "split_group"):
+        try:
+            dedicated = torch.distributed.split_group(
+                parent_pg=tp_group,
+                split_ranks=[list(range(len(ranks)))],
+                timeout=timeout,
+                backend=backend,
+            )
+        except Exception as exc:
+            logger.debug("Rivus: split_group fallback to world new_group: %s", exc)
+            dedicated = None
+
+    if dedicated is None:
+        all_groups: list[tuple[int, ...] | None] = [None] * world_size
+        my_ranks = tuple(ranks)
+        torch.distributed.all_gather_object(all_groups, my_ranks)
+        unique_groups = sorted({g for g in all_groups if g is not None})
+        for grp_ranks in unique_groups:
+            pg = torch.distributed.new_group(
+                ranks=list(grp_ranks), backend=backend, timeout=timeout
+            )
+            if grp_ranks == my_ranks:
+                dedicated = pg
+
+    if dedicated is None:
+        return tp_group, False
+
+    # Eagerly initialize the collective communicator outside the first request's critical path.
+    dev_mod = device_module(device)
+    try:
+        with dev_mod.device(device):
+            probe_out = torch.empty(len(ranks), dtype=torch.uint8, device=device)
+            probe_in = torch.zeros(1, dtype=torch.uint8, device=device)
+            torch.distributed.all_gather_into_tensor(probe_out, probe_in, group=dedicated)
+            dev_mod.synchronize(device)
+    except BaseException:
+        torch.distributed.destroy_process_group(dedicated)
+        raise
+    return dedicated, True
 
 
 def multi_processor_count(device: torch.device) -> int:

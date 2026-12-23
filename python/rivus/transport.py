@@ -498,27 +498,6 @@ class RivusTransport:
             return self._packer
 
 
-def split_host_port(endpoint: str) -> tuple[str, str]:
-    """Split ``host:port`` or ``[ipv6]:port`` into ``(host, port)``; bare hosts return ``""``."""
-    ep = endpoint.strip()
-    if ep.startswith("["):
-        end = ep.find("]")
-        if end != -1:
-            rest = ep[end + 1 :]
-            return ep[1:end], (rest[1:] if rest.startswith(":") else "")
-    if ep.count(":") == 1:
-        host, port = ep.split(":", 1)
-        return host, port
-    return ep, ""
-
-
-def format_host_port(host: str, port: int | str) -> str:
-    """Format ``host`` and ``port`` as ``host:port`` (bracketing bare IPv6 hosts)."""
-    if ":" in host and not host.startswith("["):
-        return f"[{host}]:{port}"
-    return f"{host}:{port}"
-
-
 def _make_backend_memory_hooks(
     backend: Any,
     device_location: str,

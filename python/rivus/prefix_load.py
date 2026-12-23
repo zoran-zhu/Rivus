@@ -10,7 +10,6 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Any, Literal
 
 import numpy as np
@@ -18,8 +17,8 @@ import torch
 
 from rivus.device import (
     DeviceEvent,
+    create_gather_group,
     device_module,
-    dist_backend,
     multi_processor_count,
     require_accelerator,
     stream_handle,
@@ -27,14 +26,13 @@ from rivus.device import (
 from rivus.kernels import load_kernels
 from rivus.kv_spec import (
     SHARD_ALIGNMENT_BYTES,
-    KVBuffer,
     KVPoolSpec,
     RegisterFn,
     UnregisterFn,
     align_up,
-    compute_shard_bytes,
     normalize_pool_map,
 )
+from rivus.prefix_ring import PrefixRingPlanner, ScatterPlan
 from rivus.rate_policy import ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
 
 logger = logging.getLogger(__name__)
@@ -125,16 +123,10 @@ class LoadHandle:
         self._cancelled = threading.Event()
         self._error: BaseException | None = None
         self._sessions: list[_OpenedSession] = []
-        self._slot_tables: list[tuple[torch.Tensor, ...]] = []
+        self._plan: ScatterPlan | None = None
         self._canonical_layer_bytes: list[int] = []
         self._canonical_slot_bytes = 0
-        self._canonical_indices_gpu: torch.Tensor | None = None
-        self._canonical_index_tables_gpu: torch.Tensor | None = None
-        self._canonical_meta: list[torch.Tensor] = []
-        self._canonical_gather_tables: list[tuple[torch.Tensor, ...]] = []
         self._scatter_blocks = 1
-        self._layer_bytes: list[int] = []
-        self._ring_slot_bytes = 0
         self._next_sharded_layer = 0
         self._first_layer_begin_ns = 0
         self._first_layer_end_ns = 0
@@ -173,11 +165,7 @@ class LoadHandle:
         self._batch_meta = None
         self._indices_ready_event = None
         self._sessions = []
-        self._slot_tables = []
-        self._canonical_indices_gpu = None
-        self._canonical_index_tables_gpu = None
-        self._canonical_meta = []
-        self._canonical_gather_tables = []
+        self._plan = None
         self._layer0_start_event = None
         self._layer0_wait_start_event = None
 
@@ -241,9 +229,19 @@ class LoadReceiver:
             else 16 * multi_processor_count(self._device)
         )
 
-        self._init_regions(pools, tp_group)
+        self._ring_planner = PrefixRingPlanner(
+            pools,
+            device=self._device,
+            dev_mod=self._dev_mod,
+            tp_group=tp_group,
+            ring_bytes=self._cfg.ring_bytes,
+            ring_slots=self._cfg.ring_slots,
+            max_pages=self._cfg.max_pages,
+        )
+        self._ring = self._ring_planner.ring
+        self._num_shards = self._ring_planner.num_shards
         self._gather_group, self._owns_gather_group = (
-            _create_gather_group(tp_group, self._device, self._cfg.transfer_timeout_s)
+            create_gather_group(tp_group, self._device, self._cfg.transfer_timeout_s)
             if self._num_shards > 1
             else (tp_group, False)
         )
@@ -265,9 +263,14 @@ class LoadReceiver:
                     ring_slots=self._cfg.ring_slots,
                 )
             )
-            self._allocate_buffers()
+            with self._dev_mod.device(self._device):
+                self._dst_index_tables_cpu = torch.zeros(
+                    (self._ring_planner.num_regions, 2), dtype=torch.int64, pin_memory=True
+                )
+            self._dst_index_tables_gpu = torch.zeros(
+                (self._ring_planner.num_regions, 2), dtype=torch.int64, device=self._device
+            )
 
-            self._prepare_stream = self._dev_mod.Stream(device=self._device)
             self._load_stream = self._dev_mod.Stream(device=self._device)
             self._load_queue: queue.Queue[LoadHandle | None] = queue.Queue()
             self._queue_lock = threading.Lock()
@@ -382,13 +385,13 @@ class LoadReceiver:
         canonical_layer_bytes: list[int] = []
         canonical_slot_bytes = 0
         if self._num_shards > 1:
-            canonical_layer_bytes, canonical_slot_bytes, _ = self._compute_canonical_sharded_layout(
-                num_pages_by_pool
+            canonical_layer_bytes, canonical_slot_bytes, _ = (
+                self._ring_planner.compute_canonical_layout(num_pages_by_pool)
             )
-            if canonical_slot_bytes > self._slot_capacity_bytes:
+            if canonical_slot_bytes > self._ring_planner.slot_capacity_bytes:
                 raise ValueError(
                     f"required canonical sharded slot_bytes ({canonical_slot_bytes}) exceeds "
-                    f"receiver capacity ({self._slot_capacity_bytes})"
+                    f"receiver capacity ({self._ring_planner.slot_capacity_bytes})"
                 )
 
         indices_ready = self._dev_mod.Event()
@@ -550,7 +553,7 @@ class LoadReceiver:
                 if first_error is None:
                     first_error = exc
 
-        _run(self._prepare_stream.synchronize)
+        _run(self._ring_planner.synchronize)
         _run(self._load_stream.synchronize)
         _run(self._doorbell.close)
         _run(self._destroy_gather_group)
@@ -582,118 +585,6 @@ class LoadReceiver:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
-
-    def _init_regions(self, pools: list[KVPoolSpec], tp_group: Any) -> None:
-        tp_size = 1 if tp_group is None else int(torch.distributed.get_world_size(group=tp_group))
-        seen_names: set[str] = set()
-        resolved_shards: set[int] = set()
-        for pool in pools:
-            if pool.name in seen_names:
-                raise ValueError(f"duplicate pool name {pool.name!r}")
-            if pool.device != self._device:
-                raise ValueError(f"pool {pool.name!r} device mismatch: {pool.device}")
-            if pool.num_layers != self._num_layers:
-                raise ValueError(
-                    f"pool {pool.name!r} num_layers ({pool.num_layers}) != {self._num_layers}"
-                )
-            if pool.page_tokens != self._page_tokens:
-                raise ValueError(
-                    f"pool {pool.name!r} page_tokens ({pool.page_tokens}) != {self._page_tokens}"
-                )
-            _, num_shards = pool.resolve_sharding(tp_size)
-            resolved_shards.add(num_shards)
-            seen_names.add(pool.name)
-
-        if len(resolved_shards) != 1:
-            raise ValueError(
-                "all pools in a LoadReceiver must resolve to the same num_shards; "
-                f"got {sorted(resolved_shards)}"
-            )
-        self._num_shards = next(iter(resolved_shards))
-
-        self._regions: list[_RegionInfo] = []
-        for pool in pools:
-            for b_idx, buf in enumerate(pool.buffers):
-                shard_bytes = compute_shard_bytes(buf.full_page_bytes, self._num_shards)
-                if self._num_shards > 1 and buf.full_page_bytes % SHARD_ALIGNMENT_BYTES != 0:
-                    raise ValueError(
-                        f"tp_sharded pool {pool.name!r} buffer {b_idx} full_page_bytes "
-                        f"({buf.full_page_bytes}) must be a multiple of {SHARD_ALIGNMENT_BYTES}"
-                    )
-                self._regions.append(
-                    _RegionInfo(
-                        region_index=len(self._regions),
-                        pool_name=pool.name,
-                        buffer=buf,
-                        index_divisor=self._page_tokens // buf.rows_per_page,
-                        shard_page_bytes=shard_bytes,
-                    )
-                )
-
-        self._num_regions = len(self._regions)
-        self._active_regions_by_layer: list[tuple[int, ...]] = [
-            tuple(r.region_index for r in self._regions if layer in r.buffer.layer_mapping)
-            for layer in range(self._num_layers)
-        ]
-
-        self._region_meta: list[torch.Tensor] = []
-        for layer in range(self._num_layers):
-            rows = []
-            for r in self._regions:
-                phys = r.buffer.layer_mapping.get(layer)
-                if phys is None:
-                    rows.append([0, 0, 0, 0, 1])
-                else:
-                    tensor = r.buffer.layer_tensors[phys]
-                    rows.append(
-                        [
-                            tensor.data_ptr(),
-                            r.buffer.row_stride_bytes,
-                            r.buffer.row_bytes,
-                            r.buffer.rows_per_page,
-                            r.index_divisor,
-                        ]
-                    )
-            self._region_meta.append(torch.tensor(rows, dtype=torch.int64, device=self._device))
-
-    def _allocate_buffers(self) -> None:
-        ring_slots = self._cfg.ring_slots
-        self._slot_capacity_bytes = (
-            (self._cfg.ring_bytes // ring_slots) // SHARD_ALIGNMENT_BYTES
-        ) * SHARD_ALIGNMENT_BYTES
-        self._ring = torch.empty(
-            self._slot_capacity_bytes * ring_slots,
-            dtype=torch.uint8,
-            device=self._device,
-        )
-        self._gather_ring: torch.Tensor | None = (
-            torch.empty(
-                self._slot_capacity_bytes * ring_slots * self._num_shards,
-                dtype=torch.uint8,
-                device=self._device,
-            )
-            if self._num_shards > 1
-            else None
-        )
-        self._canonical_slot_buf: torch.Tensor | None = None
-
-        with self._dev_mod.device(self._device):
-            # Pre-allocate CPU/GPU page tables and destination index tables (zero per-load alloc).
-            distinct_patterns = max(1, len(set(self._active_regions_by_layer)))
-            table_entries = ring_slots * self._cfg.max_pages * self._num_regions
-            self._page_tables_cpu = torch.zeros(
-                (distinct_patterns, table_entries), dtype=torch.int64, pin_memory=True
-            )
-            self._dst_index_tables_cpu = torch.zeros(
-                (self._num_regions, 2), dtype=torch.int64, pin_memory=True
-            )
-
-        self._page_tables_gpu = torch.zeros(
-            (distinct_patterns, table_entries), dtype=torch.int64, device=self._device
-        )
-        self._dst_index_tables_gpu = torch.zeros(
-            (self._num_regions, 2), dtype=torch.int64, device=self._device
-        )
 
     def _register_all_mrs(self) -> None:
         try:
@@ -829,355 +720,47 @@ class LoadReceiver:
 
     def _warmup_scatter_kernel(self) -> None:
         kernels = load_kernels(self._device.type)
+        num_regions = self._ring_planner.num_regions
         with self._dev_mod.stream(self._load_stream):
-            src = torch.zeros((self._num_regions, 16), dtype=torch.uint8, device=self._device)
+            src = torch.zeros((num_regions, 16), dtype=torch.uint8, device=self._device)
             dst = torch.zeros_like(src)
             ptrs = torch.tensor(
-                [[src[i].data_ptr() for i in range(self._num_regions)]],
+                [[src[i].data_ptr() for i in range(num_regions)]],
                 dtype=torch.int64,
                 device=self._device,
             )
             indices = torch.zeros(1, dtype=torch.int64, device=self._device)
             dst_tables = torch.tensor(
-                [[indices.data_ptr(), 1]] * self._num_regions,
+                [[indices.data_ptr(), 1]] * num_regions,
                 dtype=torch.int64,
                 device=self._device,
             )
             meta = torch.tensor(
-                [[dst[i].data_ptr(), 16, 16, 1, 1] for i in range(self._num_regions)],
+                [[dst[i].data_ptr(), 16, 16, 1, 1] for i in range(num_regions)],
                 dtype=torch.int64,
                 device=self._device,
             )
             kernels.scatter_strided_to_paged(ptrs, dst_tables, meta, 1, 1, 1, 0)
         self._load_stream.synchronize()
 
-    def _compute_source_layout(
-        self, handle: LoadHandle
-    ) -> tuple[list[list[int]], list[list[int]], list[int], int]:
-        num_sources = len(handle._sources)
-        source_layer_bytes: list[list[int]] = [
-            [0] * self._num_layers for _ in range(num_sources)
-        ]
-        source_offsets: list[list[int]] = [[0] * self._num_layers for _ in range(num_sources)]
-        total_layer_bytes: list[int] = [0] * self._num_layers
-
-        for layer in range(self._num_layers):
-            offset = 0
-            for src_idx, source in enumerate(handle._sources):
-                n_bytes = sum(
-                    len(source.layout.components[slc.component].addrs) * slc.slice_bytes
-                    for slc in source.layout.layer_layouts[layer].slices
-                )
-                source_offsets[src_idx][layer] = offset
-                source_layer_bytes[src_idx][layer] = n_bytes
-                offset = align_up(offset + n_bytes, SHARD_ALIGNMENT_BYTES)
-            total_layer_bytes[layer] = offset
-
-        slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(total_layer_bytes, default=0))
-        if slot_bytes > self._slot_capacity_bytes:
-            raise ValueError(
-                f"required ring slot_bytes ({slot_bytes}) exceeds receiver capacity "
-                f"({self._slot_capacity_bytes})"
-            )
-        return source_offsets, source_layer_bytes, total_layer_bytes, slot_bytes
-
-    @staticmethod
-    def _resolve_source_positions(handle: LoadHandle) -> list[dict[int, np.ndarray]]:
-        positions: list[dict[int, np.ndarray]] = []
-        comp_cursors: dict[int, int] = {}
-        for source, explicit in zip(handle._sources, handle._dst_page_positions):
-            if explicit is not None:
-                pos_map = {
-                    comp_idx: np.asarray(pos_list, dtype=np.int64)
-                    for comp_idx, pos_list in explicit.items()
-                }
-                positions.append(pos_map)
-                for comp_idx, arr in pos_map.items():
-                    if arr.size > 0:
-                        comp_cursors[comp_idx] = max(
-                            comp_cursors.get(comp_idx, 0), int(arr.max()) + 1
-                        )
-                continue
-            pos_map = {}
-            for comp_idx, comp_pages in enumerate(source.layout.components):
-                start = comp_cursors.get(comp_idx, 0)
-                count = len(comp_pages.addrs)
-                pos_map[comp_idx] = np.arange(start, start + count, dtype=np.int64)
-                comp_cursors[comp_idx] = start + count
-            positions.append(pos_map)
-        return positions
-
-    def _build_pattern_table(
-        self,
-        handle: LoadHandle,
-        layer: int,
-        pat_idx: int,
-        positions_by_source: list[dict[int, np.ndarray]],
-        ring_base: int,
-        slot_offsets: np.ndarray,
-    ) -> torch.Tensor:
-        if pat_idx >= self._page_tables_cpu.size(0):
-            self._grow_page_table_patterns(pat_idx + 1)
-
-        ring_slots = self._cfg.ring_slots
-        shape = (ring_slots, handle._max_num_pages, self._num_regions)
-        entries = ring_slots * handle._max_num_pages * self._num_regions
-        cpu_table = self._page_tables_cpu[pat_idx, :entries].view(shape)
-        gpu_table = self._page_tables_gpu[pat_idx, :entries].view(shape)
-        pointers = cpu_table.numpy()
-        pointers.fill(0)
-
-        active_regions = self._active_regions_by_layer[layer]
-        covered: dict[int, np.ndarray] = {
-            r_idx: np.zeros(
-                handle._num_pages_by_pool[self._regions[r_idx].pool_name], dtype=bool
-            )
-            for r_idx in active_regions
-        }
-
-        for src_idx, (source, session) in enumerate(zip(handle._sources, handle._sessions)):
-            slices = source.layout.layer_layouts[layer].slices
-            if len(slices) != len(active_regions):
-                raise ValueError(
-                    f"source[{src_idx}] layer {layer} has {len(slices)} slices, "
-                    f"expected {len(active_regions)} active regions"
-                )
-            src_base = ring_base + session.layer_offsets[layer]
-            slice_offset = 0
-            for region_idx, slc in zip(active_regions, slices):
-                region = self._regions[region_idx]
-                if slc.slice_bytes != region.shard_page_bytes:
-                    raise ValueError(
-                        f"source[{src_idx}] layer {layer} region {region_idx} "
-                        f"slice_bytes ({slc.slice_bytes}) != expected "
-                        f"shard_page_bytes ({region.shard_page_bytes})"
-                    )
-                count = len(source.layout.components[slc.component].addrs)
-                if count == 0:
-                    continue
-                dst_pos = positions_by_source[src_idx].get(slc.component)
-                if dst_pos is None or dst_pos.size != count:
-                    raise ValueError(
-                        f"source[{src_idx}] component {slc.component} "
-                        f"dst_page_positions count does not match addr count ({count})"
-                    )
-                pool_pages = handle._num_pages_by_pool[region.pool_name]
-                if np.any(dst_pos < 0) or np.any(dst_pos >= pool_pages):
-                    raise ValueError(
-                        f"source[{src_idx}] component {slc.component} "
-                        f"dst_page_positions out of range [0, {pool_pages})"
-                    )
-                page_offsets = np.arange(count, dtype=np.int64)[None, :] * slc.slice_bytes
-                pointers[:, dst_pos, region_idx] = (
-                    src_base + slice_offset + page_offsets + slot_offsets
-                )
-                covered[region_idx][dst_pos] = True
-                slice_offset += count * slc.slice_bytes
-
-        for region_idx, mask in covered.items():
-            if mask.size > 0 and not np.all(mask):
-                missing = int(np.count_nonzero(~mask))
-                raise ValueError(
-                    f"layer {layer} region {region_idx} is missing {missing} "
-                    f"destination page(s) in source coverage"
-                )
-
-        gpu_table.copy_(cpu_table, non_blocking=True)
-        return gpu_table
-
-    def _prepare_page_tables(self, handle: LoadHandle) -> None:
-        if handle._max_num_pages == 0:
-            for src_idx, source in enumerate(handle._sources):
-                for comp_idx, comp in enumerate(source.layout.components):
-                    if len(comp.addrs) > 0:
-                        raise ValueError(
-                            f"source[{src_idx}] component {comp_idx} has {len(comp.addrs)} pages "
-                            "but destination token indices are empty"
-                        )
-            return
-
-        positions_by_source = self._resolve_source_positions(handle)
-        is_canonical_sharded = self._num_shards > 1 and self._is_canonical_ring_layout(
-            handle, positions_by_source
-        )
-        patterns: dict[Any, tuple[torch.Tensor, ...]] = {}
-        slot_tables: list[tuple[torch.Tensor, ...]] = []
-
-        with self._dev_mod.stream(self._prepare_stream):
-            if self._num_shards > 1:
-                self._prepare_canonical_sharded(handle, is_canonical_ring=is_canonical_sharded)
-
-            if self._num_shards > 1 and is_canonical_sharded:
-                assert self._gather_ring is not None
-                ring_base = self._gather_ring.data_ptr()
-                slot_stride = handle._canonical_slot_bytes * self._num_shards
-            else:
-                ring_base = self._ring.data_ptr()
-                slot_stride = handle._ring_slot_bytes
-            slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * slot_stride
-
-            for layer in range(self._num_layers):
-                pattern_key = (
-                    self._active_regions_by_layer[layer],
-                    tuple(
-                        (
-                            session.layer_offsets[layer],
-                            tuple(
-                                (slc.component, slc.slice_bytes)
-                                for slc in source.layout.layer_layouts[layer].slices
-                            ),
-                        )
-                        for source, session in zip(handle._sources, handle._sessions)
-                    ),
-                )
-                views = patterns.get(pattern_key)
-                if views is None:
-                    tbl = self._build_pattern_table(
-                        handle,
-                        layer,
-                        len(patterns),
-                        positions_by_source,
-                        ring_base,
-                        slot_offsets,
-                    )
-                    tbl.record_stream(self._load_stream)
-                    views = tuple(tbl.unbind(0))
-                    patterns[pattern_key] = views
-                slot_tables.append(views)
-
-            ready = self._dev_mod.Event()
-            ready.record(self._prepare_stream)
-
-        handle._slot_tables = slot_tables
-        self._load_stream.wait_event(ready)
-
-    def _is_canonical_ring_layout(
-        self, handle: LoadHandle, positions_by_source: list[dict[int, np.ndarray]]
-    ) -> bool:
-        """True when ``self._ring`` already matches canonical ``(region, page)`` byte order."""
-        if len(handle._sources) != 1:
-            return False
-        pos_map = positions_by_source[0]
-        for arr in pos_map.values():
-            if arr.size > 0 and not np.array_equal(arr, np.arange(arr.size, dtype=np.int64)):
-                return False
-        return True
-
-    def _compute_canonical_sharded_layout(
-        self, num_pages_by_pool: dict[str, int]
-    ) -> tuple[list[int], int, list[dict[int, int]]]:
-        canonical_layer_bytes: list[int] = [0] * self._num_layers
-        region_offsets_by_layer: list[dict[int, int]] = []
-        for layer in range(self._num_layers):
-            offset = 0
-            reg_offsets: dict[int, int] = {}
-            for r_idx in self._active_regions_by_layer[layer]:
-                region = self._regions[r_idx]
-                reg_offsets[r_idx] = offset
-                offset += num_pages_by_pool[region.pool_name] * region.shard_page_bytes
-            canonical_layer_bytes[layer] = offset
-            region_offsets_by_layer.append(reg_offsets)
-        canonical_slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(canonical_layer_bytes, default=0))
-        return canonical_layer_bytes, canonical_slot_bytes, region_offsets_by_layer
-
-    def _prepare_canonical_sharded(
-        self, handle: LoadHandle, *, is_canonical_ring: bool
-    ) -> None:
-        """Build rank-invariant canonical sharded layout so multi-source AllGather aligns."""
-        assert self._gather_ring is not None
-        if is_canonical_ring:
-            return
-
-        _, canonical_slot_bytes, region_offsets_by_layer = self._compute_canonical_sharded_layout(
-            handle._num_pages_by_pool
-        )
-
-        if self._canonical_slot_buf is None:
-            self._canonical_slot_buf = torch.empty(
-                self._slot_capacity_bytes, dtype=torch.uint8, device=self._device
-            )
-        canon_base = self._canonical_slot_buf.data_ptr()
-        gather_base = self._gather_ring.data_ptr()
-        gather_slot_stride = canonical_slot_bytes * self._num_shards
-        slot_offsets = np.arange(self._cfg.ring_slots, dtype=np.int64)[:, None] * gather_slot_stride
-
-        indices_gpu = torch.arange(handle._max_num_pages, dtype=torch.int64, device=self._device)
-        indices_ptr = indices_gpu.data_ptr()
-        index_rows = [
-            [indices_ptr, handle._num_pages_by_pool[r.pool_name]] for r in self._regions
-        ]
-        index_tables_gpu = torch.tensor(index_rows, dtype=torch.int64, device=self._device)
-
-        canonical_meta: list[torch.Tensor] = []
-        gather_tables_by_pattern: dict[tuple[int, ...], tuple[torch.Tensor, ...]] = {}
-        canonical_gather_tables: list[tuple[torch.Tensor, ...]] = []
-
-        for layer in range(self._num_layers):
-            active = self._active_regions_by_layer[layer]
-            reg_offsets = region_offsets_by_layer[layer]
-            meta_rows = []
-            for r in self._regions:
-                off = reg_offsets.get(r.region_index)
-                if off is None:
-                    meta_rows.append([0, 0, 0, 0, 1])
-                else:
-                    meta_rows.append(
-                        [canon_base + off, r.shard_page_bytes, r.shard_page_bytes, 1, 1]
-                    )
-            canonical_meta.append(torch.tensor(meta_rows, dtype=torch.int64, device=self._device))
-
-            views = gather_tables_by_pattern.get(active)
-            if views is None:
-                tbl_np = np.zeros(
-                    (self._cfg.ring_slots, handle._max_num_pages, self._num_regions),
-                    dtype=np.int64,
-                )
-                for r_idx in active:
-                    r = self._regions[r_idx]
-                    count = handle._num_pages_by_pool[r.pool_name]
-                    if count == 0:
-                        continue
-                    page_offsets = np.arange(count, dtype=np.int64)[None, :] * r.shard_page_bytes
-                    tbl_np[:, :count, r_idx] = (
-                        gather_base + reg_offsets[r_idx] + page_offsets + slot_offsets
-                    )
-                tbl_gpu = torch.from_numpy(tbl_np).to(device=self._device)
-                views = tuple(tbl_gpu.unbind(0))
-                gather_tables_by_pattern[active] = views
-            canonical_gather_tables.append(views)
-
-        handle._canonical_indices_gpu = indices_gpu
-        handle._canonical_index_tables_gpu = index_tables_gpu
-        handle._canonical_meta = canonical_meta
-        handle._canonical_gather_tables = canonical_gather_tables
-
-    def _grow_page_table_patterns(self, needed_patterns: int) -> None:
-        # Drain pending H2D copies from the old pinned CPU staging before replacing it.
-        self._prepare_stream.synchronize()
-        old_rows = self._page_tables_cpu.size(0)
-        new_rows = min(self._num_layers, max(needed_patterns, old_rows * 2))
-        entries = self._page_tables_cpu.size(1)
-        with self._dev_mod.device(self._device):
-            self._page_tables_cpu = torch.zeros(
-                (new_rows, entries), dtype=torch.int64, pin_memory=True
-            )
-        self._page_tables_gpu = torch.zeros(
-            (new_rows, entries), dtype=torch.int64, device=self._device
-        )
-
     def _run_load_task(self, handle: LoadHandle) -> None:
         from rivus import _C
 
         transferred = False
         try:
-            source_offsets, source_layer_bytes, layer_bytes, slot_bytes = (
-                self._compute_source_layout(handle)
-            )
-            handle._layer_bytes = layer_bytes
-            handle._ring_slot_bytes = slot_bytes
+            ring_layout = self._ring_planner.compute_source_layout(handle._sources)
 
             if handle._max_num_pages == 0:
-                self._prepare_page_tables(handle)
+                handle._plan = self._ring_planner.prepare_plan(
+                    sources=handle._sources,
+                    dst_page_positions=handle._dst_page_positions,
+                    num_pages_by_pool=handle._num_pages_by_pool,
+                    max_num_pages=handle._max_num_pages,
+                    ring_layout=ring_layout,
+                    canonical_layer_bytes=handle._canonical_layer_bytes,
+                    canonical_slot_bytes=handle._canonical_slot_bytes,
+                    load_stream=self._load_stream,
+                )
                 transferred = True
                 return
 
@@ -1189,12 +772,12 @@ class LoadReceiver:
             for src_idx, source in enumerate(handle._sources):
                 ring_desc = _C.ReceiveRing()
                 ring_desc.receiver_endpoint = self._receiver_endpoint
-                ring_desc.ring_base_addr = self._ring.data_ptr()
+                ring_desc.ring_base_addr = self._ring_planner.ring_base_addr
                 ring_desc.warmup_addr = self._doorbell.warmup_addr
                 ring_desc.doorbell_base_addr = self._doorbell.source_doorbell_addr(src_idx)
                 ring_desc.ring_slots = self._cfg.ring_slots
-                ring_desc.slot_bytes = slot_bytes
-                ring_desc.layer_offsets = source_offsets[src_idx]
+                ring_desc.slot_bytes = ring_layout.slot_bytes
+                ring_desc.layer_offsets = ring_layout.source_offsets[src_idx]
 
                 req = _C.GatherPushRequest()
                 req.source = source
@@ -1209,12 +792,21 @@ class LoadReceiver:
                     _OpenedSession(
                         source_rpc_addr=source.source_rpc_addr,
                         session_id=reply.session_id,
-                        layer_offsets=source_offsets[src_idx],
-                        layer_bytes=source_layer_bytes[src_idx],
+                        layer_offsets=ring_layout.source_offsets[src_idx],
+                        layer_bytes=ring_layout.source_layer_bytes[src_idx],
                     )
                 )
 
-            self._prepare_page_tables(handle)
+            handle._plan = self._ring_planner.prepare_plan(
+                sources=handle._sources,
+                dst_page_positions=handle._dst_page_positions,
+                num_pages_by_pool=handle._num_pages_by_pool,
+                max_num_pages=handle._max_num_pages,
+                ring_layout=ring_layout,
+                canonical_layer_bytes=handle._canonical_layer_bytes,
+                canonical_slot_bytes=handle._canonical_slot_bytes,
+                load_stream=self._load_stream,
+            )
             if isinstance(self._doorbell, _DeviceDoorbell):
                 self._wait_and_scatter_device(handle, started, self._doorbell)
             else:
@@ -1245,9 +837,9 @@ class LoadReceiver:
             # enqueuing on _load_stream before GPU streams drain and runtime refs are released.
             with self._restore_lock:
                 if not transferred:
-                    for stream in (self._prepare_stream, self._load_stream):
+                    for sync_fn in (self._ring_planner.synchronize, self._load_stream.synchronize):
                         try:
-                            stream.synchronize()
+                            sync_fn()
                         except Exception as sync_exc:
                             if handle._error is None or isinstance(handle._error, _LoadCancelled):
                                 handle._error = sync_exc
@@ -1389,7 +981,7 @@ class LoadReceiver:
             self._load_stream.wait_event(handle._indices_ready_event)
 
         dst_cpu = self._dst_index_tables_cpu.numpy()
-        for r in self._regions:
+        for r in self._ring_planner.regions:
             dst_cpu[r.region_index, 0] = handle._dst_token_indices[r.pool_name].data_ptr()
             dst_cpu[r.region_index, 1] = handle._num_pages_by_pool[r.pool_name]
         with self._dev_mod.stream(self._load_stream):
@@ -1487,7 +1079,8 @@ class LoadReceiver:
     def _dummy_sharded_allgather_on_stream(
         self, handle: LoadHandle, layer: int
     ) -> DeviceEvent:
-        assert self._gather_ring is not None
+        gather_ring = self._ring_planner.gather_ring
+        assert gather_ring is not None
         event = self._dev_mod.Event(blocking=True)
         slot = layer % self._cfg.ring_slots
         canon_bytes = handle._canonical_layer_bytes[layer]
@@ -1496,7 +1089,7 @@ class LoadReceiver:
                 local_start = slot * handle._canonical_slot_bytes
                 local_slice = self._ring[local_start : local_start + canon_bytes]
                 gather_start = slot * handle._canonical_slot_bytes * self._num_shards
-                gather_slice = self._gather_ring[
+                gather_slice = gather_ring[
                     gather_start : gather_start + canon_bytes * self._num_shards
                 ]
                 torch.distributed.all_gather_into_tensor(
@@ -1508,10 +1101,12 @@ class LoadReceiver:
     def _restore_layer_on_stream(
         self, handle: LoadHandle, layer: int
     ) -> DeviceEvent:
+        plan = handle._plan
+        assert plan is not None
         kernels = load_kernels(self._device.type)
         event = self._dev_mod.Event(blocking=True, enable_timing=(layer == 0))
         slot = layer % self._cfg.ring_slots
-        layer_bytes = handle._layer_bytes[layer]
+        layer_bytes = plan.layer_bytes[layer]
         dev_db = self._doorbell if isinstance(self._doorbell, _DeviceDoorbell) else None
         num_sources = len(handle._sessions)
 
@@ -1534,28 +1129,30 @@ class LoadReceiver:
 
             if layer_bytes > 0 and handle._max_num_pages > 0:
                 if self._num_shards > 1:
-                    assert self._gather_ring is not None
-                    canon_bytes = handle._canonical_layer_bytes[layer]
-                    if handle._canonical_gather_tables:
-                        assert self._canonical_slot_buf is not None
-                        assert handle._canonical_index_tables_gpu is not None
+                    gather_ring = self._ring_planner.gather_ring
+                    assert gather_ring is not None
+                    canon_bytes = plan.canonical_layer_bytes[layer]
+                    if plan.canonical_gather_tables:
+                        canon_buf = self._ring_planner.canonical_slot_buf
+                        assert canon_buf is not None
+                        assert plan.canonical_index_tables_gpu is not None
                         kernels.scatter_strided_to_paged(
-                            handle._slot_tables[layer][slot],
-                            handle._canonical_index_tables_gpu,
-                            handle._canonical_meta[layer],
+                            plan.slot_tables[layer][slot],
+                            plan.canonical_index_tables_gpu,
+                            plan.canonical_meta[layer],
                             1,
                             handle._scatter_blocks,
                             1,
                             0,
                         )
-                        local_slice = self._canonical_slot_buf[:canon_bytes]
-                        scatter_table = handle._canonical_gather_tables[layer][slot]
+                        local_slice = canon_buf[:canon_bytes]
+                        scatter_table = plan.canonical_gather_tables[layer][slot]
                     else:
-                        local_start = slot * handle._ring_slot_bytes
+                        local_start = slot * plan.ring_slot_bytes
                         local_slice = self._ring[local_start : local_start + canon_bytes]
-                        scatter_table = handle._slot_tables[layer][slot]
-                    gather_start = slot * handle._canonical_slot_bytes * self._num_shards
-                    gather_slice = self._gather_ring[
+                        scatter_table = plan.slot_tables[layer][slot]
+                    gather_start = slot * plan.canonical_slot_bytes * self._num_shards
+                    gather_slice = gather_ring[
                         gather_start : gather_start + canon_bytes * self._num_shards
                     ]
                     torch.distributed.all_gather_into_tensor(
@@ -1563,14 +1160,14 @@ class LoadReceiver:
                     )
                     rank_stride = canon_bytes
                 else:
-                    scatter_table = handle._slot_tables[layer][slot]
+                    scatter_table = plan.slot_tables[layer][slot]
                     rank_stride = 0
 
                 if dev_db is not None:
                     kernels.scatter_strided_to_paged(
                         scatter_table,
                         self._dst_index_tables_gpu,
-                        self._region_meta[layer],
+                        self._ring_planner.region_meta[layer],
                         self._page_tokens,
                         handle._scatter_blocks,
                         self._num_shards,
@@ -1581,7 +1178,7 @@ class LoadReceiver:
                     kernels.scatter_strided_to_paged(
                         scatter_table,
                         self._dst_index_tables_gpu,
-                        self._region_meta[layer],
+                        self._ring_planner.region_meta[layer],
                         self._page_tokens,
                         handle._scatter_blocks,
                         self._num_shards,
@@ -1817,83 +1414,12 @@ class _DeviceDoorbell(_DoorbellChannel):
         self._abort_stream.synchronize()
 
 
-@dataclass(frozen=True)
-class _RegionInfo:
-    region_index: int
-    pool_name: str
-    buffer: KVBuffer
-    index_divisor: int
-    shard_page_bytes: int
-
-
 @dataclass
 class _OpenedSession:
     source_rpc_addr: str
     session_id: int
     layer_offsets: list[int]
     layer_bytes: list[int]
-
-
-def _create_gather_group(
-    tp_group: Any, device: torch.device, timeout_s: float
-) -> tuple[Any, bool]:
-    """Create a dedicated collective communicator so AllGather never serializes with forward."""
-    if (
-        tp_group is None
-        or not (torch.distributed.is_available() and torch.distributed.is_initialized())
-        or not isinstance(tp_group, torch.distributed.ProcessGroup)
-    ):
-        return tp_group, False
-
-    ranks = list(torch.distributed.get_process_group_ranks(tp_group))
-    if len(ranks) <= 1:
-        return tp_group, False
-
-    timeout = timedelta(seconds=max(30.0, float(timeout_s)))
-    world_size = torch.distributed.get_world_size()
-    backend = dist_backend(device)
-    dedicated: Any = None
-    if len(ranks) == world_size:
-        dedicated = torch.distributed.new_group(ranks=ranks, backend=backend, timeout=timeout)
-    elif hasattr(torch.distributed, "split_group"):
-        try:
-            dedicated = torch.distributed.split_group(
-                parent_pg=tp_group,
-                split_ranks=[list(range(len(ranks)))],
-                timeout=timeout,
-                backend=backend,
-            )
-        except Exception as exc:
-            logger.debug("Rivus: split_group fallback to world new_group: %s", exc)
-            dedicated = None
-
-    if dedicated is None:
-        all_groups: list[tuple[int, ...] | None] = [None] * world_size
-        my_ranks = tuple(ranks)
-        torch.distributed.all_gather_object(all_groups, my_ranks)
-        unique_groups = sorted({g for g in all_groups if g is not None})
-        for grp_ranks in unique_groups:
-            pg = torch.distributed.new_group(
-                ranks=list(grp_ranks), backend=backend, timeout=timeout
-            )
-            if grp_ranks == my_ranks:
-                dedicated = pg
-
-    if dedicated is None:
-        return tp_group, False
-
-    # Eagerly initialize the collective communicator outside the first request's critical path.
-    dev_mod = device_module(device)
-    try:
-        with dev_mod.device(device):
-            probe_out = torch.empty(len(ranks), dtype=torch.uint8, device=device)
-            probe_in = torch.zeros(1, dtype=torch.uint8, device=device)
-            torch.distributed.all_gather_into_tensor(probe_out, probe_in, group=dedicated)
-            dev_mod.synchronize(device)
-    except BaseException:
-        torch.distributed.destroy_process_group(dedicated)
-        raise
-    return dedicated, True
 
 
 def _is_drained_end_session_error(exc: BaseException) -> bool:
