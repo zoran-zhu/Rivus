@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 import torch
 
+from rivus.device import DeviceEvent, is_accelerator
 from rivus.kv_spec import KVPoolSpec, compute_shard_bytes, normalize_pool_map
 from rivus.mooncake_control import (
     MooncakeConfig,
@@ -144,16 +145,14 @@ class RivusCache:
                 _C.apply_mooncake_env(profile)
                 runtime_config = profile.runtime
 
-            device_index = (
-                pools[0].device.index if pools[0].device.type == "cuda" else None
-            )
+            pool_device = pools[0].device if is_accelerator(pools[0].device) else None
             self._control = (
                 control_client
                 if control_client is not None
                 else MooncakeControlClient(
                     mooncake_config,
                     transfer_engine=transfer_engine,
-                    device_index=device_index,
+                    device=pool_device,
                 )
             )
             self._transport = (
@@ -431,7 +430,7 @@ class RivusCache:
         pool_name: str,
         keys: Sequence[str],
         src_page_ids: torch.Tensor,
-        ready_event: torch.cuda.Event | None = None,
+        ready_event: DeviceEvent | None = None,
     ) -> OffloadHandle:
         """Enqueue an asynchronous GPU-staging offload into Mooncake Store."""
         self._ensure_open()

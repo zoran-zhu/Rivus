@@ -16,6 +16,13 @@ from typing import Any
 import numpy as np
 import torch
 
+from rivus.device import (
+    DeviceEvent,
+    device_module,
+    dist_backend,
+    multi_processor_count,
+    require_accelerator,
+)
 from rivus.kernels import load_kernels
 from rivus.kv_spec import (
     SHARD_ALIGNMENT_BYTES,
@@ -87,7 +94,7 @@ class LoadHandle:
         dst_page_positions: list[dict[int, list[int]] | None],
         dst_token_indices: dict[str, torch.Tensor],
         batch_meta: ForwardBatchMeta | None,
-        indices_ready_event: torch.cuda.Event,
+        indices_ready_event: DeviceEvent,
         num_pages_by_pool: dict[str, int],
         max_num_pages: int,
     ) -> None:
@@ -96,12 +103,12 @@ class LoadHandle:
         self._dst_page_positions: list[dict[int, list[int]] | None] = dst_page_positions
         self._dst_token_indices: dict[str, torch.Tensor] = dst_token_indices
         self._batch_meta = batch_meta
-        self._indices_ready_event: torch.cuda.Event | None = indices_ready_event
+        self._indices_ready_event: DeviceEvent | None = indices_ready_event
         self._num_pages_by_pool = num_pages_by_pool
         self._max_num_pages = max_num_pages
 
         self._layer_ready = [threading.Event() for _ in range(num_layers)]
-        self._layer_events: list[torch.cuda.Event | None] = [None] * num_layers
+        self._layer_events: list[DeviceEvent | None] = [None] * num_layers
         self._layer_consumed: tuple[threading.Event, ...] = (
             tuple(threading.Event() for _ in range(num_layers)) if sharded else ()
         )
@@ -124,7 +131,7 @@ class LoadHandle:
         self._first_layer_end_ns = 0
         self._first_layer_recorded = threading.Event()
         self._rate_applied = False
-        self._layer0_start_event: torch.cuda.Event | None = None
+        self._layer0_start_event: DeviceEvent | None = None
         self._restore_ms = 0.0
         self._startup_wait_ms = 0.0
 
@@ -203,15 +210,14 @@ class LoadReceiver:
         self._unregister_host_memory = unregister_host_memory
 
         first = pools[0]
-        self._device = first.device
-        if self._device.type != "cuda":
-            raise ValueError(f"LoadReceiver requires CUDA tensors, got {self._device}")
+        self._device = require_accelerator(first.device, "LoadReceiver")
+        self._dev_mod = device_module(self._device)
         self._num_layers = first.num_layers
         self._page_tokens = first.page_tokens
         self._scatter_blocks = (
             self._cfg.scatter_blocks
             if self._cfg.scatter_blocks is not None
-            else 16 * int(torch.cuda.get_device_properties(self._device).multi_processor_count)
+            else 16 * multi_processor_count(self._device)
         )
 
         self._init_regions(pools, tp_group)
@@ -223,8 +229,8 @@ class LoadReceiver:
         try:
             self._allocate_buffers()
 
-            self._prepare_stream = torch.cuda.Stream(device=self._device)
-            self._load_stream = torch.cuda.Stream(device=self._device)
+            self._prepare_stream = self._dev_mod.Stream(device=self._device)
+            self._load_stream = self._dev_mod.Stream(device=self._device)
             self._load_queue: queue.Queue[LoadHandle | None] = queue.Queue()
             self._queue_lock = threading.Lock()
             self._active_handle: LoadHandle | None = None
@@ -343,8 +349,8 @@ class LoadReceiver:
                     f"receiver capacity ({self._slot_capacity_bytes})"
                 )
 
-        indices_ready = torch.cuda.Event()
-        indices_ready.record(torch.cuda.current_stream(self._device))
+        indices_ready = self._dev_mod.Event()
+        indices_ready.record(self._dev_mod.current_stream(self._device))
 
         handle = LoadHandle(
             num_layers=self._num_layers,
@@ -417,7 +423,7 @@ class LoadReceiver:
 
         event = handle._layer_events[layer]
         if event is not None:
-            torch.cuda.current_stream(self._device).wait_event(event)
+            self._dev_mod.current_stream(self._device).wait_event(event)
 
     def cancel_load(self, handle: LoadHandle) -> None:
         """Request early cancellation of an in-flight prefix load."""
@@ -632,7 +638,17 @@ class LoadReceiver:
         self._flag_stride = self._num_layers + ring_slots
         max_sources = self._cfg.max_sources
         total_flag_u64 = max_sources * self._flag_stride + 8
-        self._flags_backing = torch.zeros(total_flag_u64, dtype=torch.int64, pin_memory=True)
+        with self._dev_mod.device(self._device):
+            self._flags_backing = torch.zeros(total_flag_u64, dtype=torch.int64, pin_memory=True)
+            # Pre-allocate CPU/GPU page tables and destination index tables (zero per-load alloc).
+            distinct_patterns = max(1, len(set(self._active_regions_by_layer)))
+            table_entries = ring_slots * self._cfg.max_pages * self._num_regions
+            self._page_tables_cpu = torch.zeros(
+                (distinct_patterns, table_entries), dtype=torch.int64, pin_memory=True
+            )
+            self._dst_index_tables_cpu = torch.zeros(
+                (self._num_regions, 2), dtype=torch.int64, pin_memory=True
+            )
         self._flags_u64 = (
             self._flags_backing[: max_sources * self._flag_stride]
             .numpy()
@@ -642,17 +658,8 @@ class LoadReceiver:
         self._flags_base_ptr = self._flags_backing.data_ptr()
         self._warmup_addr = self._flags_base_ptr + max_sources * self._flag_stride * 8
 
-        # Pre-allocate CPU/GPU page tables and destination index tables (zero per-load alloc).
-        distinct_patterns = max(1, len(set(self._active_regions_by_layer)))
-        table_entries = ring_slots * self._cfg.max_pages * self._num_regions
-        self._page_tables_cpu = torch.zeros(
-            (distinct_patterns, table_entries), dtype=torch.int64, pin_memory=True
-        )
         self._page_tables_gpu = torch.zeros(
             (distinct_patterns, table_entries), dtype=torch.int64, device=self._device
-        )
-        self._dst_index_tables_cpu = torch.zeros(
-            (self._num_regions, 2), dtype=torch.int64, pin_memory=True
         )
         self._dst_index_tables_gpu = torch.zeros(
             (self._num_regions, 2), dtype=torch.int64, device=self._device
@@ -748,7 +755,7 @@ class LoadReceiver:
 
     def _load_loop(self) -> None:
         try:
-            torch.cuda.set_device(self._device)
+            self._dev_mod.set_device(self._device)
             self._warmup_scatter_kernel()
         except BaseException as exc:
             self._worker_error = exc
@@ -788,8 +795,8 @@ class LoadReceiver:
         handle._done.set()
 
     def _warmup_scatter_kernel(self) -> None:
-        kernels = load_kernels()
-        with torch.cuda.stream(self._load_stream):
+        kernels = load_kernels(self._device.type)
+        with self._dev_mod.stream(self._load_stream):
             src = torch.zeros((self._num_regions, 16), dtype=torch.uint8, device=self._device)
             dst = torch.zeros_like(src)
             ptrs = torch.tensor(
@@ -963,7 +970,7 @@ class LoadReceiver:
         patterns: dict[Any, tuple[torch.Tensor, ...]] = {}
         slot_tables: list[tuple[torch.Tensor, ...]] = []
 
-        with torch.cuda.stream(self._prepare_stream):
+        with self._dev_mod.stream(self._prepare_stream):
             if self._num_shards > 1:
                 self._prepare_canonical_sharded(handle, is_canonical_ring=is_canonical_sharded)
 
@@ -1005,7 +1012,7 @@ class LoadReceiver:
                     patterns[pattern_key] = views
                 slot_tables.append(views)
 
-            ready = torch.cuda.Event()
+            ready = self._dev_mod.Event()
             ready.record(self._prepare_stream)
 
         handle._slot_tables = slot_tables
@@ -1117,7 +1124,10 @@ class LoadReceiver:
         old_rows = self._page_tables_cpu.size(0)
         new_rows = min(self._num_layers, max(needed_patterns, old_rows * 2))
         entries = self._page_tables_cpu.size(1)
-        self._page_tables_cpu = torch.zeros((new_rows, entries), dtype=torch.int64, pin_memory=True)
+        with self._dev_mod.device(self._device):
+            self._page_tables_cpu = torch.zeros(
+                (new_rows, entries), dtype=torch.int64, pin_memory=True
+            )
         self._page_tables_gpu = torch.zeros(
             (new_rows, entries), dtype=torch.int64, device=self._device
         )
@@ -1262,7 +1272,7 @@ class LoadReceiver:
         source_flags: np.ndarray,
         layer: int,
         transfer_started: float,
-        pending_credits: deque[tuple[int, torch.cuda.Event]],
+        pending_credits: deque[tuple[int, DeviceEvent]],
     ) -> None:
         expected_doorbell = layer + 1
         while True:
@@ -1285,7 +1295,7 @@ class LoadReceiver:
 
     def _drain_ready_credits(
         self,
-        pending_credits: deque[tuple[int, torch.cuda.Event]],
+        pending_credits: deque[tuple[int, DeviceEvent]],
         handle: LoadHandle,
         source_flags: np.ndarray,
         *,
@@ -1315,7 +1325,7 @@ class LoadReceiver:
         for r in self._regions:
             dst_cpu[r.region_index, 0] = handle._dst_token_indices[r.pool_name].data_ptr()
             dst_cpu[r.region_index, 1] = handle._num_pages_by_pool[r.pool_name]
-        with torch.cuda.stream(self._load_stream):
+        with self._dev_mod.stream(self._load_stream):
             self._dst_index_tables_gpu.copy_(self._dst_index_tables_cpu, non_blocking=True)
 
         history_tokens = max(
@@ -1326,7 +1336,7 @@ class LoadReceiver:
         )
 
         ring_slots = self._cfg.ring_slots
-        pending_credits: deque[tuple[int, torch.cuda.Event]] = deque()
+        pending_credits: deque[tuple[int, DeviceEvent]] = deque()
         for layer in range(self._num_layers):
             if len(pending_credits) >= ring_slots:
                 self._drain_ready_credits(
@@ -1360,12 +1370,12 @@ class LoadReceiver:
 
     def _dummy_sharded_allgather_on_stream(
         self, handle: LoadHandle, layer: int
-    ) -> torch.cuda.Event:
+    ) -> DeviceEvent:
         assert self._gather_ring is not None
-        event = torch.cuda.Event(blocking=True)
+        event = self._dev_mod.Event(blocking=True)
         slot = layer % self._cfg.ring_slots
         canon_bytes = handle._canonical_layer_bytes[layer]
-        with torch.cuda.stream(self._load_stream):
+        with self._dev_mod.stream(self._load_stream):
             if canon_bytes > 0 and handle._max_num_pages > 0:
                 local_start = slot * handle._canonical_slot_bytes
                 local_slice = self._ring[local_start : local_start + canon_bytes]
@@ -1381,14 +1391,14 @@ class LoadReceiver:
 
     def _restore_layer_on_stream(
         self, handle: LoadHandle, layer: int
-    ) -> torch.cuda.Event:
-        kernels = load_kernels()
-        event = torch.cuda.Event(blocking=True, enable_timing=(layer == 0))
+    ) -> DeviceEvent:
+        kernels = load_kernels(self._device.type)
+        event = self._dev_mod.Event(blocking=True, enable_timing=(layer == 0))
         slot = layer % self._cfg.ring_slots
         layer_bytes = handle._layer_bytes[layer]
 
-        with torch.cuda.stream(self._load_stream):
-            start_ev = torch.cuda.Event(enable_timing=True) if layer == 0 else None
+        with self._dev_mod.stream(self._load_stream):
+            start_ev = self._dev_mod.Event(enable_timing=True) if layer == 0 else None
             if start_ev is not None:
                 start_ev.record(self._load_stream)
 
@@ -1491,7 +1501,7 @@ class _OpenedSession:
 def _create_gather_group(
     tp_group: Any, device: torch.device, timeout_s: float
 ) -> tuple[Any, bool]:
-    """Create a dedicated NCCL communicator so AllGather never serializes with forward."""
+    """Create a dedicated collective communicator so AllGather never serializes with forward."""
     if (
         tp_group is None
         or not (torch.distributed.is_available() and torch.distributed.is_initialized())
@@ -1505,16 +1515,17 @@ def _create_gather_group(
 
     timeout = timedelta(seconds=max(30.0, float(timeout_s)))
     world_size = torch.distributed.get_world_size()
+    backend = dist_backend(device)
     dedicated: Any = None
     if len(ranks) == world_size:
-        dedicated = torch.distributed.new_group(ranks=ranks, backend="nccl", timeout=timeout)
+        dedicated = torch.distributed.new_group(ranks=ranks, backend=backend, timeout=timeout)
     elif hasattr(torch.distributed, "split_group"):
         try:
             dedicated = torch.distributed.split_group(
                 parent_pg=tp_group,
                 split_ranks=[list(range(len(ranks)))],
                 timeout=timeout,
-                backend="nccl",
+                backend=backend,
             )
         except Exception as exc:
             logger.debug("Rivus: split_group fallback to world new_group: %s", exc)
@@ -1527,7 +1538,7 @@ def _create_gather_group(
         unique_groups = sorted({g for g in all_groups if g is not None})
         for grp_ranks in unique_groups:
             pg = torch.distributed.new_group(
-                ranks=list(grp_ranks), backend="nccl", timeout=timeout
+                ranks=list(grp_ranks), backend=backend, timeout=timeout
             )
             if grp_ranks == my_ranks:
                 dedicated = pg
@@ -1535,13 +1546,14 @@ def _create_gather_group(
     if dedicated is None:
         return tp_group, False
 
-    # Eagerly initialize the NCCL communicator outside the first request's critical path.
+    # Eagerly initialize the collective communicator outside the first request's critical path.
+    dev_mod = device_module(device)
     try:
-        with torch.cuda.device(device):
+        with dev_mod.device(device):
             probe_out = torch.empty(len(ranks), dtype=torch.uint8, device=device)
             probe_in = torch.zeros(1, dtype=torch.uint8, device=device)
             torch.distributed.all_gather_into_tensor(probe_out, probe_in, group=dedicated)
-            torch.cuda.synchronize(device)
+            dev_mod.synchronize(device)
     except BaseException:
         torch.distributed.destroy_process_group(dedicated)
         raise

@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from rivus.device import DeviceEvent
 from rivus.kv_spec import KVPoolSpec, RegisterFn, UnregisterFn
 from rivus.page_packer import PagePacker
 from rivus.pd_transfer import PDReceivePool, PDSender, PDSession
@@ -67,7 +68,7 @@ class RivusTransport:
         )
 
         self._owns_runtime = runtime is None
-        self._runtime = self._resolve_runtime(
+        self._runtime, self._backend = self._resolve_runtime(
             runtime=runtime,
             backend=backend,
             transfer_engine=transfer_engine,
@@ -80,7 +81,9 @@ class RivusTransport:
             self._register_host_memory,
             self._unregister_host_memory,
         ) = self._resolve_memory_hooks(
-            transfer_engine=transfer_engine,
+            backend=self._backend,
+            pool_device=self._pools[0].device,
+            keepalive=self._transfer_engine,
             register_gpu_memory=register_gpu_memory,
             unregister_gpu_memory=unregister_gpu_memory,
             register_host_memory=register_host_memory,
@@ -89,7 +92,7 @@ class RivusTransport:
         self._receiver_endpoint = (
             receiver_endpoint
             if receiver_endpoint is not None
-            else _infer_engine_endpoint(transfer_engine)
+            else _infer_receiver_endpoint(self._backend)
         )
 
         self._rpc_server: Any = None
@@ -100,7 +103,7 @@ class RivusTransport:
         self._pd_sender = PDSender(self._runtime, self._nic)
         self._pd_pools: weakref.WeakSet[PDReceivePool] = weakref.WeakSet()
         self._pd_pools_lock = threading.Lock()
-        self._user_mrs: dict[int, int] = {}
+        self._user_mrs: dict[int, tuple[int, bool]] = {}
         self._user_mrs_lock = threading.Lock()
 
         try:
@@ -220,7 +223,7 @@ class RivusTransport:
         self,
         pool_name: str,
         src_page_ids: torch.Tensor,
-        ready_event: torch.cuda.Event | None = None,
+        ready_event: DeviceEvent | None = None,
     ) -> tuple[list[int], list[int]]:
         """Pack scattered GPU pages into registered contiguous staging buffers."""
         return self._ensure_packer().pack_pages(pool_name, src_page_ids, ready_event)
@@ -257,33 +260,39 @@ class RivusTransport:
             raise RuntimeError("RivusTransport is closed")
         return pool
 
-    def register_memory(self, addr: int, size_bytes: int) -> None:
-        """Register an external GPU/host memory range for RDMA (idempotent on exact match)."""
+    def register_memory(
+        self, addr: int, size_bytes: int, *, is_host: bool = False
+    ) -> None:
+        """Register an external device or host memory range for RDMA (idempotent on exact match)."""
         self._ensure_open()
         if addr <= 0 or size_bytes <= 0:
             raise ValueError(f"addr ({addr}) and size_bytes ({size_bytes}) must be positive")
-        reg_fn = self._register_gpu_memory or self._register_host_memory
-        if reg_fn is None:
-            return
+        reg_fn = self._register_host_memory if is_host else self._register_gpu_memory
         with self._user_mrs_lock:
             self._ensure_open()
             prev = self._user_mrs.get(addr)
             if prev is not None:
-                if prev != size_bytes:
+                prev_size, prev_is_host = prev
+                if prev_size != size_bytes or prev_is_host != is_host:
                     raise ValueError(
-                        f"memory addr 0x{addr:x} already registered with {prev} bytes, "
-                        f"got {size_bytes}"
+                        f"memory addr 0x{addr:x} already registered with "
+                        f"({prev_size} bytes, is_host={prev_is_host}), "
+                        f"got ({size_bytes} bytes, is_host={is_host})"
                     )
                 return
+            if reg_fn is None:
+                return
             reg_fn(addr, size_bytes)
-            self._user_mrs[addr] = size_bytes
+            self._user_mrs[addr] = (size_bytes, is_host)
 
     def unregister_memory(self, addr: int) -> None:
         """Unregister a memory range previously registered via ``register_memory``."""
-        unreg_fn = self._unregister_gpu_memory or self._unregister_host_memory
         with self._user_mrs_lock:
-            if addr not in self._user_mrs:
+            entry = self._user_mrs.get(addr)
+            if entry is None:
                 return
+            _, is_host = entry
+            unreg_fn = self._unregister_host_memory if is_host else self._unregister_gpu_memory
             try:
                 if unreg_fn is not None:
                     unreg_fn(addr)
@@ -383,13 +392,13 @@ class RivusTransport:
         if packer is not None:
             _run(packer.close)
 
-        unreg_fn = self._unregister_gpu_memory or self._unregister_host_memory
         with self._user_mrs_lock:
-            user_addrs = list(self._user_mrs)
+            user_mrs = list(self._user_mrs.items())
             self._user_mrs.clear()
-        if unreg_fn is not None:
-            for addr in user_addrs:
-                _run(lambda a=addr: unreg_fn(a))
+        for addr, (_, is_host) in user_mrs:
+            unreg_fn = self._unregister_host_memory if is_host else self._unregister_gpu_memory
+            if unreg_fn is not None:
+                _run(lambda a=addr, fn=unreg_fn: fn(a))
 
         if first_error is not None:
             raise first_error
@@ -408,9 +417,14 @@ class RivusTransport:
         transfer_engine: Any,
         runtime_config: Any,
         hardware_profile_path: str | None,
-    ) -> Any:
+    ) -> tuple[Any, Any]:
+        provided = sum(x is not None for x in (transfer_engine, backend, runtime))
+        if provided != 1:
+            raise ValueError(
+                "RivusTransport requires exactly one of transfer_engine, backend, or runtime"
+            )
         if runtime is not None:
-            return runtime
+            return runtime, None
         from rivus import _C
 
         if runtime_config is None:
@@ -421,10 +435,6 @@ class RivusTransport:
                 runtime_config = _C.TransportRuntimeConfig()
 
         if backend is None:
-            if transfer_engine is None:
-                raise ValueError(
-                    "RivusTransport requires one of transfer_engine, backend, or runtime"
-                )
             if not hasattr(_C, "create_mooncake_backend_from_ptr"):
                 raise RuntimeError(
                     "rivus._C was built without Mooncake support (RIVUS_WITH_MOONCAKE=OFF); "
@@ -432,12 +442,14 @@ class RivusTransport:
                 )
             backend = _C.create_mooncake_backend_from_ptr(int(transfer_engine.get_engine_ptr()))
 
-        return _C.TransportRuntime(backend, runtime_config)
+        return _C.TransportRuntime(backend, runtime_config), backend
 
     @staticmethod
     def _resolve_memory_hooks(
         *,
-        transfer_engine: Any,
+        backend: Any,
+        pool_device: torch.device,
+        keepalive: Any = None,
         register_gpu_memory: RegisterFn | None,
         unregister_gpu_memory: UnregisterFn | None,
         register_host_memory: RegisterFn | None,
@@ -445,12 +457,19 @@ class RivusTransport:
     ) -> tuple[
         RegisterFn | None, UnregisterFn | None, RegisterFn | None, UnregisterFn | None
     ]:
-        if transfer_engine is not None:
-            eng_reg, eng_unreg = _make_engine_memory_hooks(transfer_engine)
-            register_gpu_memory = register_gpu_memory or eng_reg
-            unregister_gpu_memory = unregister_gpu_memory or eng_unreg
-            register_host_memory = register_host_memory or eng_reg
-            unregister_host_memory = unregister_host_memory or eng_unreg
+        if backend is not None and callable(getattr(backend, "register_memory", None)):
+            dev_loc = (
+                f"{pool_device.type}:{pool_device.index}"
+                if pool_device.index is not None
+                else pool_device.type
+            )
+            dev_reg, host_reg, backend_unreg = _make_backend_memory_hooks(
+                backend, dev_loc, keepalive=keepalive
+            )
+            register_gpu_memory = register_gpu_memory or dev_reg
+            unregister_gpu_memory = unregister_gpu_memory or backend_unreg
+            register_host_memory = register_host_memory or host_reg
+            unregister_host_memory = unregister_host_memory or backend_unreg
         return (
             register_gpu_memory,
             unregister_gpu_memory,
@@ -498,57 +517,35 @@ def format_host_port(host: str, port: int | str) -> str:
     return f"{host}:{port}"
 
 
-def infer_engine_endpoint(transfer_engine: Any, *, fallback_host: str = "") -> str | None:
-    """Extract ``host:rpc_port`` from a Mooncake ``TransferEngine`` (or return ``None``)."""
-    if transfer_engine is None:
-        return None
-    get_port = getattr(transfer_engine, "get_rpc_port", None)
-    if not callable(get_port):
-        return None
-    raw_port = get_port()
-    if raw_port is None:
-        return None
-    port = int(raw_port)
-    if port <= 0:
-        return None
-    get_host = getattr(transfer_engine, "get_hostname", None)
-    raw_host = get_host() if callable(get_host) else None
-    host = split_host_port(str(raw_host))[0] if raw_host else ""
-    if not host:
-        host = split_host_port(fallback_host)[0] if fallback_host else ""
-    if not host:
-        return None
-    return format_host_port(host, port)
+def _make_backend_memory_hooks(
+    backend: Any,
+    device_location: str,
+    *,
+    keepalive: Any = None,
+) -> tuple[RegisterFn, RegisterFn, UnregisterFn]:
+    """Wrap C++ ``RdmaBackend`` register/unregister APIs with separate device and host locations."""
 
+    def register_device(ptr: int, size_bytes: int) -> None:
+        _ = keepalive
+        backend.register_memory(ptr, size_bytes, device_location, True)
 
-def _make_engine_memory_hooks(
-    transfer_engine: Any,
-) -> tuple[RegisterFn, UnregisterFn]:
-    """Wrap official Mooncake ``TransferEngine`` register/unregister memory APIs."""
-
-    def register(ptr: int, size_bytes: int) -> None:
-        rc = transfer_engine.register_memory(ptr, size_bytes)
-        if rc != 0:
-            raise RuntimeError(
-                f"TransferEngine.register_memory(0x{ptr:x}, {size_bytes}) failed with rc={rc}"
-            )
+    def register_host(ptr: int, size_bytes: int) -> None:
+        _ = keepalive
+        backend.register_memory(ptr, size_bytes, "cpu", True)
 
     def unregister(ptr: int) -> None:
-        rc = transfer_engine.unregister_memory(ptr)
-        if rc != 0:
-            raise RuntimeError(
-                f"TransferEngine.unregister_memory(0x{ptr:x}) failed with rc={rc}"
-            )
+        _ = keepalive
+        backend.unregister_memory(ptr)
 
-    return register, unregister
+    return register_device, register_host, unregister
 
 
-def _infer_engine_endpoint(transfer_engine: Any) -> str:
-    if transfer_engine is None:
+def _infer_receiver_endpoint(backend: Any) -> str:
+    if backend is None:
         return "local"
-    endpoint = infer_engine_endpoint(transfer_engine)
-    if endpoint is None:
+    raw_endpoint = getattr(backend, "local_endpoint", "")
+    if not raw_endpoint:
         raise ValueError(
-            "cannot infer receiver_endpoint from transfer_engine; pass receiver_endpoint explicitly"
+            "cannot infer receiver_endpoint from backend; pass receiver_endpoint explicitly"
         )
-    return endpoint
+    return str(raw_endpoint)

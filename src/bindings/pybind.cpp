@@ -243,7 +243,32 @@ PYBIND11_MODULE(_C, m) {
     m.def("apply_mooncake_env", &rivus::ApplyMooncakeEnv, py::arg("profile"),
         py::arg("overwrite") = false);
 
-    py::class_<rivus::RdmaBackend, std::shared_ptr<rivus::RdmaBackend>>(m, "RdmaBackend");
+    py::class_<rivus::NicDeviceInfo>(m, "NicDeviceInfo")
+        .def(py::init<>())
+        .def_readwrite("name", &rivus::NicDeviceInfo::name)
+        .def_readwrite("device_index", &rivus::NicDeviceInfo::device_index)
+        .def_readwrite("numa_node", &rivus::NicDeviceInfo::numa_node);
+
+    py::class_<rivus::RdmaBackend, std::shared_ptr<rivus::RdmaBackend>>(m, "RdmaBackend")
+        .def_property_readonly("local_endpoint", &rivus::RdmaBackend::LocalEndpoint)
+        .def("list_local_nics", &rivus::RdmaBackend::ListLocalNics)
+        .def(
+            "register_memory",
+            [](rivus::RdmaBackend& self, uint64_t addr, uint64_t size_bytes,
+                const std::string& location, bool remote_accessible) {
+                py::gil_scoped_release release;
+                ThrowIfError(self.RegisterMemory(
+                    reinterpret_cast<void*>(addr), size_bytes, location, remote_accessible));
+            },
+            py::arg("addr"), py::arg("size_bytes"), py::arg("location") = "*",
+            py::arg("remote_accessible") = true)
+        .def(
+            "unregister_memory",
+            [](rivus::RdmaBackend& self, uint64_t addr) {
+                py::gil_scoped_release release;
+                ThrowIfError(self.UnregisterMemory(reinterpret_cast<void*>(addr)));
+            },
+            py::arg("addr"));
 
 #ifdef RIVUS_WITH_MOONCAKE
     m.def(

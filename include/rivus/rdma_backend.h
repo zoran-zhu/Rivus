@@ -77,6 +77,9 @@ public:
         (void)size_bytes;
     }
 
+    // Registers [ptr, ptr + bytes) with the backend.
+    // Canonical location tags: "*" or "" (backend auto-detect), "cpu" or "cpu:<numa>" (host
+    // memory), "device", "cuda[:<idx>]", or "npu[:<idx>]" (accelerator memory).
     virtual Status RegisterMemory(
         void* ptr, size_t bytes, const std::string& location, bool remote_accessible) = 0;
     virtual Status UnregisterMemory(void* ptr) = 0;

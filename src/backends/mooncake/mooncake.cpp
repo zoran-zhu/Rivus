@@ -32,7 +32,12 @@ public:
 
     Status RegisterMemory(
         void* ptr, size_t bytes, const std::string& location, bool remote_accessible) override {
-        const std::string& loc = location.empty() ? mooncake::kWildcardLocation : location;
+        // Map generic host/CUDA tags to wildcard so Mooncake auto-detects exact GPU/HIP/NUMA
+        // topology (matching TransferEngine.register_memory), while passing explicit overrides
+        // such as "cpu:<numa>" or "npu:<idx>" through verbatim.
+        const bool use_wildcard = location.empty() || location == "cpu" || location == "cuda" ||
+            location == "device" || location.starts_with("cuda:");
+        const std::string& loc = use_wildcard ? mooncake::kWildcardLocation : location;
         const int rc = engine_->registerLocalMemory(ptr, bytes, loc, remote_accessible,
             /*update_metadata=*/remote_accessible);
         if (rc != 0) {
@@ -51,7 +56,6 @@ public:
             auto it = mr_remote_flags_.find(ptr);
             if (it != mr_remote_flags_.end()) {
                 update_metadata = it->second;
-                mr_remote_flags_.erase(it);
             }
         }
         const int rc = engine_->unregisterLocalMemory(ptr, update_metadata);
@@ -59,6 +63,8 @@ public:
             return Status::Error(ErrorCode::kTransferFailed,
                 "mooncake unregisterLocalMemory failed with code " + std::to_string(rc));
         }
+        std::lock_guard<std::mutex> lock(mutex_);
+        mr_remote_flags_.erase(ptr);
         return Status::Ok();
     }
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
+from rivus.device import DeviceEvent, device_module, require_accelerator
 from rivus.kernels import load_kernels
 from rivus.kv_spec import (
     KVPoolSpec,
@@ -50,9 +51,7 @@ class PagePacker:
         if max_pages <= 0:
             raise ValueError(f"max_pages must be positive, got {max_pages}")
 
-        device = pools[0].device
-        if device.type != "cuda":
-            raise ValueError(f"PagePacker requires CUDA tensors, got device {device}")
+        device = require_accelerator(pools[0].device, "PagePacker")
 
         self._pool_specs: dict[str, KVPoolSpec] = {}
         for pool in pools:
@@ -68,7 +67,8 @@ class PagePacker:
         self._register_memory = register_memory
         self._unregister_memory = unregister_memory
         self._device = device
-        self._stream = torch.cuda.Stream(device=device)
+        self._dev_mod = device_module(device)
+        self._stream = self._dev_mod.Stream(device=device)
         self._lock = threading.Lock()
         self._closed = False
         self._staging: dict[str, _KVPoolStaging] = {}
@@ -88,7 +88,7 @@ class PagePacker:
         self,
         pool_name: str,
         src_page_ids: torch.Tensor,
-        ready_event: torch.cuda.Event | None = None,
+        ready_event: DeviceEvent | None = None,
     ) -> tuple[list[int], list[int]]:
         """Pack scattered GPU page IDs into the pool's registered staging buffer."""
         if src_page_ids.ndim != 1 or src_page_ids.dtype != torch.int64:
@@ -109,9 +109,9 @@ class PagePacker:
                 )
 
             state = self._get_or_allocate_staging(pool_name)
-            kernels = load_kernels()
-            caller_stream = torch.cuda.current_stream(self._device)
-            with torch.cuda.stream(self._stream):
+            kernels = load_kernels(self._device.type)
+            caller_stream = self._dev_mod.current_stream(self._device)
+            with self._dev_mod.stream(self._stream):
                 if ready_event is not None:
                     self._stream.wait_event(ready_event)
                 else:
@@ -198,7 +198,7 @@ class PagePacker:
         buf_staging: list[torch.Tensor] = []
         page_object_bytes = 0
 
-        with torch.cuda.stream(self._stream):
+        with self._dev_mod.stream(self._stream):
             for idx, buf in enumerate(pool.buffers):
                 validate_packed_buffer(pool.name, idx, buf, "PagePacker")
                 full_bytes = buf.full_page_bytes

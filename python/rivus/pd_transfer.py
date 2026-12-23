@@ -14,6 +14,13 @@ from typing import Any
 
 import torch
 
+from rivus.device import (
+    DeviceEvent,
+    DeviceStream,
+    device_module,
+    require_accelerator,
+    stream_handle,
+)
 from rivus.kernels import load_kernels
 from rivus.kv_spec import (
     SHARD_ALIGNMENT_BYTES,
@@ -294,11 +301,18 @@ class PDSender:
 class PDLayerSignal:
     """Stream-ordered layer completion counter in pinned mapped host memory."""
 
-    def __init__(self, num_layers: int) -> None:
+    def __init__(self, num_layers: int, *, device: torch.device | None = None) -> None:
         if num_layers <= 0:
             raise ValueError(f"num_layers must be positive, got {num_layers}")
         self._num_layers = num_layers
-        self._tensor = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        self._device = (
+            require_accelerator(device, "PDLayerSignal") if device is not None else None
+        )
+        if self._device is not None:
+            with device_module(self._device).device(self._device):
+                self._tensor = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        else:
+            self._tensor = torch.zeros(1, dtype=torch.int32, pin_memory=True)
 
     @property
     def num_layers(self) -> int:
@@ -308,16 +322,24 @@ class PDLayerSignal:
     def tensor(self) -> torch.Tensor:
         return self._tensor
 
-    def publish(self, layer: int, stream: torch.cuda.Stream | None = None) -> None:
+    def publish(self, layer: int, stream: DeviceStream | None = None) -> None:
         """Record completion of 0-based ``layer`` on ``stream`` (default current stream)."""
         if not (0 <= layer < self._num_layers):
             raise ValueError(f"layer {layer} out of range [0, {self._num_layers})")
-        kernels = load_kernels()
+        dev_type = (
+            stream.device.type
+            if stream is not None
+            else (self._device.type if self._device is not None else None)
+        )
+        kernels = load_kernels(dev_type)
         if stream is not None:
-            with torch.cuda.device(stream.device):
+            with device_module(stream.device).device(stream.device):
                 kernels.signal_layer_pd_transfer_ready(
-                    self._tensor, layer + 1, stream.cuda_stream
+                    self._tensor, layer + 1, stream_handle(stream)
                 )
+        elif self._device is not None:
+            with device_module(self._device).device(self._device):
+                kernels.signal_layer_pd_transfer_ready(self._tensor, layer + 1, None)
         else:
             kernels.signal_layer_pd_transfer_ready(self._tensor, layer + 1, None)
 
@@ -386,10 +408,9 @@ class PDReceivePool:
             )
         self._num_shards = next(iter(resolved_shards))
 
-        device = pools[0].device
-        if device.type != "cuda":
-            raise ValueError(f"PDReceivePool requires CUDA tensors, got {device}")
+        device = require_accelerator(pools[0].device, "PDReceivePool")
         self._device = device
+        self._dev_mod = device_module(device)
 
         self._pool_targets: dict[str, tuple[str, ...]] = {}
         raw_targets = self._build_raw_targets(pools, capacity_pages)
@@ -501,15 +522,15 @@ class PDReceivePool:
                 )
             active.dst_page_ids = bound
             # Order restore stream after current-stream writes to dst_page_ids.
-            ev = torch.cuda.Event()
-            ev.record(torch.cuda.current_stream(self._device))
+            ev = self._dev_mod.Event()
+            ev.record(self._dev_mod.current_stream(self._device))
             active.indices_event = ev
 
     def restore(
         self,
         request: str | PDReservation,
-        stream: torch.cuda.Stream | None = None,
-    ) -> torch.cuda.Event:
+        stream: DeviceStream | None = None,
+    ) -> DeviceEvent:
         """Restore received shards (with TP AllGather if sharded) into paged KV tensors."""
         request_id = self._resolve_request_id(request)
         with self._lock:
@@ -531,14 +552,14 @@ class PDReceivePool:
             indices_event = active.indices_event
 
         exec_stream = (
-            stream if stream is not None else torch.cuda.current_stream(self._device)
+            stream if stream is not None else self._dev_mod.current_stream(self._device)
         )
-        kernels = load_kernels()
-        done_event = torch.cuda.Event()
+        kernels = load_kernels(self._device.type)
+        done_event = self._dev_mod.Event()
         launched_any = False
 
         try:
-            with torch.cuda.stream(exec_stream):
+            with self._dev_mod.stream(exec_stream):
                 if indices_event is not None:
                     exec_stream.wait_event(indices_event)
                 for name, slc in slices_snapshot:
@@ -606,7 +627,7 @@ class PDReceivePool:
 
         first_error: Exception | None = None
         try:
-            torch.cuda.synchronize(self._device)
+            self._dev_mod.synchronize(self._device)
         except Exception as exc:
             first_error = exc
 
@@ -723,7 +744,7 @@ class PDReceivePool:
         state: _TargetState,
         local_slice: torch.Tensor,
         dst_ids: torch.Tensor,
-        exec_stream: torch.cuda.Stream,
+        exec_stream: DeviceStream,
         kernels: Any,
     ) -> None:
         with state.gather_lock:
@@ -741,7 +762,7 @@ class PDReceivePool:
                     state.full_page_bytes,
                 )
             finally:
-                gather_ev = torch.cuda.Event()
+                gather_ev = self._dev_mod.Event()
                 gather_ev.record(exec_stream)
                 state.gather_event = gather_ev
 
@@ -796,8 +817,8 @@ class PDReceivePool:
 class _ActiveReservation:
     reservation: PDReservation
     dst_page_ids: dict[str, torch.Tensor] = field(default_factory=dict)
-    indices_event: torch.cuda.Event | None = None
-    restore_event: torch.cuda.Event | None = None
+    indices_event: DeviceEvent | None = None
+    restore_event: DeviceEvent | None = None
     restore_submitted: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self) -> None:
@@ -827,4 +848,4 @@ class _TargetState:
     free_ranges: list[tuple[int, int]]  # sorted disjoint half-open [start, end) page ranges
     gather_lock: threading.Lock = field(default_factory=threading.Lock)
     gather_scratch: torch.Tensor | None = None  # 1D uint8 CUDA for contiguous AllGather output
-    gather_event: torch.cuda.Event | None = None  # orders cross-stream reuse of gather_scratch
+    gather_event: DeviceEvent | None = None  # orders cross-stream reuse of gather_scratch

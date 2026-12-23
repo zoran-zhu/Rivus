@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
 import os
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from rivus.transport import format_host_port, infer_engine_endpoint, split_host_port
+from rivus.transport import format_host_port, split_host_port
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,7 @@ class MooncakeControlClient:
         transfer_engine: Any = None,
         store: Any = None,
         device_index: int | None = None,
+        device: torch.device | None = None,
     ) -> None:
         self._config = config
         self._peer_lock = threading.Lock()
@@ -142,7 +145,7 @@ class MooncakeControlClient:
             if store is not None:
                 self._store = store
             else:
-                self._numa_node = setup_gpu_numa_hint(device_index)
+                self._numa_node = setup_gpu_numa_hint(device_index, device=device)
                 if transfer_engine is None:
                     from mooncake.engine import TransferEngine
 
@@ -487,8 +490,33 @@ def parse_byte_size(value: int | str) -> int:
     return parsed
 
 
-def setup_gpu_numa_hint(device_index: int | None = None) -> int:
-    """Bind NUMA preference to the current GPU's PCIe NUMA node (best-effort)."""
+def infer_engine_endpoint(transfer_engine: Any, *, fallback_host: str = "") -> str | None:
+    """Extract ``host:rpc_port`` from a Mooncake ``TransferEngine`` (or return ``None``)."""
+    if transfer_engine is None:
+        return None
+    get_port = getattr(transfer_engine, "get_rpc_port", None)
+    if not callable(get_port):
+        return None
+    raw_port = get_port()
+    if raw_port is None:
+        return None
+    port = int(raw_port)
+    if port <= 0:
+        return None
+    get_host = getattr(transfer_engine, "get_hostname", None)
+    raw_host = get_host() if callable(get_host) else None
+    host = split_host_port(str(raw_host))[0] if raw_host else ""
+    if not host:
+        host = split_host_port(fallback_host)[0] if fallback_host else ""
+    if not host:
+        return None
+    return format_host_port(host, port)
+
+
+def setup_gpu_numa_hint(
+    device_index: int | None = None, *, device: torch.device | None = None
+) -> int:
+    """Bind NUMA preference to the active accelerator's NUMA node (best-effort)."""
     existing = os.environ.get("MOONCAKE_PREFERRED_NUMA", "")
     if existing.startswith("cpu:"):
         try:
@@ -500,22 +528,15 @@ def setup_gpu_numa_hint(device_index: int | None = None) -> int:
             pass
 
     try:
-        import torch
+        from rivus.device import probe_device_numa_node
 
-        if not torch.cuda.is_available():
-            return -1
-        dev = torch.cuda.current_device() if device_index is None else device_index
-        libcudart = ctypes.CDLL("libcudart.so")
-        buf = ctypes.create_string_buffer(64)
-        if libcudart.cudaDeviceGetPCIBusId(buf, 64, ctypes.c_int(dev)) != 0:
-            return -1
-        bus_id = buf.value.decode().lower()
-        with open(f"/sys/bus/pci/devices/{bus_id}/numa_node") as f:
-            node = int(f.read().strip())
+        node = probe_device_numa_node(device=device, device_index=device_index)
         if node >= 0:
             os.environ["MOONCAKE_PREFERRED_NUMA"] = f"cpu:{node}"
             _try_bind_mooncake_numa(node)
-            logger.info("Rivus NUMA hint: gpu %d (%s) -> cpu:%d", dev, bus_id, node)
+            logger.info(
+                "Rivus NUMA hint: device=%s index=%s -> cpu:%d", device, device_index, node
+            )
             return node
     except (OSError, RuntimeError, ValueError) as exc:
         logger.debug("Rivus NUMA hint unavailable: %s", exc)

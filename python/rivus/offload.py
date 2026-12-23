@@ -11,12 +11,13 @@ from dataclasses import dataclass
 
 import torch
 
+from rivus.device import DeviceEvent, device_module, is_accelerator
 from rivus.rate_policy import UNLIMITED_RATE
 
 logger = logging.getLogger(__name__)
 
 PackPagesFn = Callable[
-    [str, torch.Tensor, torch.cuda.Event | None], tuple[list[int], list[int]]
+    [str, torch.Tensor, DeviceEvent | None], tuple[list[int], list[int]]
 ]
 PutPagesFn = Callable[[str, list[str], list[int], list[int]], list[int]]
 AvailableBandwidthFn = Callable[[], int]
@@ -101,7 +102,7 @@ class PageOffloader:
         pool_name: str,
         scoped_keys: Sequence[str],
         src_page_ids: torch.Tensor,
-        ready_event: torch.cuda.Event | None = None,
+        ready_event: DeviceEvent | None = None,
     ) -> OffloadHandle:
         """Enqueue one asynchronous chunked offload and return its completion handle."""
         with self._lock:
@@ -125,13 +126,17 @@ class PageOffloader:
         cloned_ids = src_page_ids.detach().clone()
         pool_device = self._pool_devices[pool_name]
         caller_event = ready_event is not None
-        if not caller_event and pool_device.type == "cuda":
-            ready_event = torch.cuda.Event()
-            ready_event.record(torch.cuda.current_stream(pool_device))
-        ids_ready_event: torch.cuda.Event | None = None
-        if cloned_ids.is_cuda and (caller_event or cloned_ids.device != pool_device):
-            ids_ready_event = torch.cuda.Event()
-            ids_ready_event.record(torch.cuda.current_stream(cloned_ids.device))
+        if not caller_event and is_accelerator(pool_device):
+            dev_mod = device_module(pool_device)
+            ready_event = dev_mod.Event()
+            ready_event.record(dev_mod.current_stream(pool_device))
+        ids_ready_event: DeviceEvent | None = None
+        if is_accelerator(cloned_ids.device) and (
+            caller_event or cloned_ids.device != pool_device
+        ):
+            ids_mod = device_module(cloned_ids.device)
+            ids_ready_event = ids_mod.Event()
+            ids_ready_event.record(ids_mod.current_stream(cloned_ids.device))
 
         task = _OffloadTask(
             pool_name=pool_name,
@@ -175,11 +180,11 @@ class PageOffloader:
 
     def _offload_loop(self) -> None:
         try:
-            cuda_device = next(
-                (dev for dev in self._pool_devices.values() if dev.type == "cuda"), None
+            accel_device = next(
+                (dev for dev in self._pool_devices.values() if is_accelerator(dev)), None
             )
-            if cuda_device is not None:
-                torch.cuda.set_device(cuda_device)
+            if accel_device is not None:
+                device_module(accel_device).set_device(accel_device)
         except BaseException as exc:
             self._worker_error = exc
             self._worker_ready.set()
@@ -254,6 +259,6 @@ class _OffloadTask:
     pool_name: str
     scoped_keys: list[str]
     src_page_ids: torch.Tensor
-    ready_event: torch.cuda.Event | None
-    ids_ready_event: torch.cuda.Event | None
+    ready_event: DeviceEvent | None
+    ids_ready_event: DeviceEvent | None
     handle: OffloadHandle
