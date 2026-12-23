@@ -4,13 +4,13 @@
 #include <memory>
 #include <string>
 
-#include "rivus/rdma_backend.h"
 #include "rivus/status.h"
+#include "rivus/transfer_backend.h"
 
 namespace rivus {
 
 // Configuration for the pure user-space URMA Ascend 950DT backend.
-struct AscendBackendConfig {
+struct AscendUrmaBackendConfig {
     int32_t device_id = 0;
     int numa_node = -1;
     // Logical rail name exposed via ListLocalNics() (defaults to "npu<device_id>").
@@ -31,9 +31,10 @@ struct AscendBackendConfig {
     uint32_t jfc_depth = 4096;
 };
 
-// Creates a unified pure-URMA RdmaBackend bound to a single Ascend 950DT NPU.
+// Creates a unified pure-URMA TransferBackend bound to a single Ascend 950DT NPU.
 // Handles local Host <-> NPU HBM and remote Host <-> Host/HBM transfers over one RM pipeline.
 // Requires UMDK liburma and Ascend HAL SVM-URMA support; fails fast if unavailable.
-Expected<std::shared_ptr<RdmaBackend>> CreateAscendBackend(const AscendBackendConfig& config = {});
+Expected<std::shared_ptr<TransferBackend>> CreateAscendUrmaBackend(
+    const AscendUrmaBackendConfig& config = {});
 
 }  // namespace rivus

@@ -57,11 +57,11 @@ struct RegisteredRegion {
     }
 };
 
-// Narrow RDMA/transport abstraction isolating Rivus core from Mooncake
-// TransferEngine (and allowing mock or future NIXL/UCX backends).
-class RdmaBackend {
+// Narrow one-sided memory transfer abstraction isolating Rivus core from
+// concrete backends (Mooncake, Ascend URMA, or future NIXL/UCX backends).
+class TransferBackend {
 public:
-    virtual ~RdmaBackend() = default;
+    virtual ~TransferBackend() = default;
 
     virtual std::string LocalEndpoint() const = 0;
 

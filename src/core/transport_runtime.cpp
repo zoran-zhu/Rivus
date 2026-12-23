@@ -30,7 +30,7 @@ bool ContainsInRegions(const std::vector<RegisteredRegion>& regions, uint64_t ad
 }  // namespace
 
 TransportRuntime::TransportRuntime(
-    std::shared_ptr<RdmaBackend> backend, const TransportRuntimeConfig& config)
+    std::shared_ptr<TransferBackend> backend, const TransportRuntimeConfig& config)
     : backend_(std::move(backend)), config_(config) {
     assert(backend_ != nullptr);
     if (!config_.source_epoch.has_value() || config_.source_epoch->IsZero()) {

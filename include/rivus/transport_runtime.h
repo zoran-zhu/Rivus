@@ -15,8 +15,8 @@
 #include <vector>
 
 #include "rivus/protocol.h"
-#include "rivus/rdma_backend.h"
 #include "rivus/status.h"
+#include "rivus/transfer_backend.h"
 
 namespace rivus {
 
@@ -95,7 +95,7 @@ struct TransportRuntimeConfig {
 class TransportRuntime {
 public:
     TransportRuntime(
-        std::shared_ptr<RdmaBackend> backend, const TransportRuntimeConfig& config = {});
+        std::shared_ptr<TransferBackend> backend, const TransportRuntimeConfig& config = {});
     ~TransportRuntime();
 
     TransportRuntime(const TransportRuntime&) = delete;
@@ -130,7 +130,7 @@ public:
 
     Epoch source_epoch() const noexcept { return source_epoch_; }
     const TransportRuntimeConfig& config() const noexcept { return config_; }
-    std::shared_ptr<RdmaBackend> backend() const noexcept { return backend_; }
+    std::shared_ptr<TransferBackend> backend() const noexcept { return backend_; }
 
 private:
     struct GatherSession;
@@ -172,7 +172,7 @@ private:
         GatherSession& session, SegmentHandle segment, uint64_t target_addr, size_t count);
     Status FreeTransferBatch(BatchHandle batch);
 
-    std::shared_ptr<RdmaBackend> backend_;
+    std::shared_ptr<TransferBackend> backend_;
     TransportRuntimeConfig config_;
     Epoch source_epoch_;
 

@@ -9,15 +9,15 @@
 #include <unordered_set>
 #include <vector>
 
-#include "rivus/rdma_backend.h"
+#include "rivus/transfer_backend.h"
 
 namespace rivus::testing {
 
-// In-memory RdmaBackend that executes WRITE/READ via memcpy on process
+// In-memory TransferBackend that executes WRITE/READ via memcpy on process
 // virtual addresses, with deterministic batch lifecycle tracking and fault injection.
-class MockRdmaBackend final : public RdmaBackend {
+class MockTransferBackend final : public TransferBackend {
 public:
-    explicit MockRdmaBackend(std::string local_endpoint = "127.0.0.1:15000")
+    explicit MockTransferBackend(std::string local_endpoint = "127.0.0.1:15000")
         : local_endpoint_(std::move(local_endpoint)) {}
 
     std::string LocalEndpoint() const override { return local_endpoint_; }

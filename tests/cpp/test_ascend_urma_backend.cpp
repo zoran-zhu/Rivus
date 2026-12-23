@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-#include "rivus/backends/ascend.h"
+#include "rivus/backends/ascend_urma.h"
 #include "rivus/transport_runtime.h"
 
 namespace rivus {
@@ -37,7 +37,7 @@ private:
 ::testing::Environment* const kAscendEnv =
     ::testing::AddGlobalTestEnvironment(new AscendRuntimeEnv());
 
-class AscendBackendTest : public ::testing::Test {
+class AscendUrmaBackendTest : public ::testing::Test {
 protected:
     void SetUp() override {
         if (!AscendRuntimeEnv::initialized()) {
@@ -68,47 +68,47 @@ TransportRuntimeConfig MakeRuntimeConfig(Epoch epoch) {
     return cfg;
 }
 
-TEST(AscendBackendConfigTest, ValidationRejectsInvalidConfigs) {
-    AscendBackendConfig bad_dev;
+TEST(AscendUrmaBackendConfigTest, ValidationRejectsInvalidConfigs) {
+    AscendUrmaBackendConfig bad_dev;
     bad_dev.device_id = -1;
-    auto r1 = CreateAscendBackend(bad_dev);
+    auto r1 = CreateAscendUrmaBackend(bad_dev);
     EXPECT_FALSE(r1.has_value());
     EXPECT_EQ(r1.error(), ErrorCode::kInvalidArgument);
 
-    AscendBackendConfig bad_jfs;
+    AscendUrmaBackendConfig bad_jfs;
     bad_jfs.jfs_depth = 63;
-    auto r2 = CreateAscendBackend(bad_jfs);
+    auto r2 = CreateAscendUrmaBackend(bad_jfs);
     EXPECT_FALSE(r2.has_value());
     EXPECT_EQ(r2.error(), ErrorCode::kInvalidArgument);
 
-    AscendBackendConfig bad_jfr;
+    AscendUrmaBackendConfig bad_jfr;
     bad_jfr.jfr_depth = 0;
-    auto r3 = CreateAscendBackend(bad_jfr);
+    auto r3 = CreateAscendUrmaBackend(bad_jfr);
     EXPECT_FALSE(r3.has_value());
     EXPECT_EQ(r3.error(), ErrorCode::kInvalidArgument);
 
-    AscendBackendConfig bad_jfc;
+    AscendUrmaBackendConfig bad_jfc;
     bad_jfc.jfs_depth = 512;
     bad_jfc.jfc_depth = 128;
-    auto r4 = CreateAscendBackend(bad_jfc);
+    auto r4 = CreateAscendUrmaBackend(bad_jfc);
     EXPECT_FALSE(r4.has_value());
     EXPECT_EQ(r4.error(), ErrorCode::kInvalidArgument);
 
-    AscendBackendConfig bad_timeout;
+    AscendUrmaBackendConfig bad_timeout;
     bad_timeout.connect_timeout_ms = 0;
-    auto r5 = CreateAscendBackend(bad_timeout);
+    auto r5 = CreateAscendUrmaBackend(bad_timeout);
     EXPECT_FALSE(r5.has_value());
     EXPECT_EQ(r5.error(), ErrorCode::kInvalidArgument);
 }
 
-TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
-    AscendBackendConfig backend_cfg;
+TEST_F(AscendUrmaBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
+    AscendUrmaBackendConfig backend_cfg;
     backend_cfg.device_id = 0;
     backend_cfg.numa_node = -1;
     backend_cfg.rail_name = "npu0";
     backend_cfg.bind_host = "127.0.0.1";
     backend_cfg.advertise_host = "127.0.0.1";
-    auto backend_res = CreateAscendBackend(backend_cfg);
+    auto backend_res = CreateAscendUrmaBackend(backend_cfg);
     ASSERT_TRUE(backend_res.has_value()) << backend_res.status().message();
     auto backend = *backend_res;
 
@@ -238,14 +238,14 @@ TEST_F(AscendBackendTest, LocalGatherPushH2DAndDirectPushD2H) {
     ASSERT_EQ(aclrtFree(npu_ring), ACL_SUCCESS);
 }
 
-TEST_F(AscendBackendTest, SplitLargeWrAndValidationErrors) {
-    AscendBackendConfig backend_cfg;
+TEST_F(AscendUrmaBackendTest, SplitLargeWrAndValidationErrors) {
+    AscendUrmaBackendConfig backend_cfg;
     backend_cfg.device_id = 0;
     backend_cfg.numa_node = -1;
     backend_cfg.rail_name = "npu0";
     backend_cfg.bind_host = "127.0.0.1";
     backend_cfg.advertise_host = "127.0.0.1";
-    auto backend_res = CreateAscendBackend(backend_cfg);
+    auto backend_res = CreateAscendUrmaBackend(backend_cfg);
     ASSERT_TRUE(backend_res.has_value()) << backend_res.status().message();
     auto backend = *backend_res;
 
@@ -320,11 +320,11 @@ TEST_F(AscendBackendTest, SplitLargeWrAndValidationErrors) {
     ASSERT_EQ(aclrtFree(npu_buf), ACL_SUCCESS);
 }
 
-TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
-    // Two independent pure-URMA AscendBackends (simulating peer nodes over UB):
+TEST_F(AscendUrmaBackendTest, UnifiedLocalAndRemoteOverUB) {
+    // Two independent pure-URMA AscendUrmaBackends (simulating peer nodes over UB):
     // verifies remote Host GatherPush, remote Host DirectPush, AND remote direct write
     // straight into peer NPU HBM over a single unified URMA pipeline (zero LD_PRELOAD).
-    AscendBackendConfig sender_cfg;
+    AscendUrmaBackendConfig sender_cfg;
     sender_cfg.device_id = 0;
     sender_cfg.numa_node = -1;
     sender_cfg.rail_name = "npu0";
@@ -333,13 +333,13 @@ TEST_F(AscendBackendTest, UnifiedLocalAndRemoteOverUB) {
 
     uint32_t dev_count = 0;
     ASSERT_EQ(aclrtGetDeviceCount(&dev_count), ACL_SUCCESS);
-    AscendBackendConfig receiver_cfg = sender_cfg;
+    AscendUrmaBackendConfig receiver_cfg = sender_cfg;
     receiver_cfg.device_id = (dev_count > 1) ? 1 : 0;
     receiver_cfg.rail_name = "npu_peer";
 
-    auto sender_res = CreateAscendBackend(sender_cfg);
+    auto sender_res = CreateAscendUrmaBackend(sender_cfg);
     ASSERT_TRUE(sender_res.has_value()) << sender_res.status().message();
-    auto receiver_res = CreateAscendBackend(receiver_cfg);
+    auto receiver_res = CreateAscendUrmaBackend(receiver_cfg);
     ASSERT_TRUE(receiver_res.has_value()) << receiver_res.status().message();
 
     auto sender = *sender_res;

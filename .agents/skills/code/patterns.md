@@ -5,7 +5,7 @@ This file captures the architectural invariants and engineering patterns that ke
 ## 1. Strict Layering & Zero Upstream Forks
 
 - **Three clean layers**:
-  1. `RdmaBackend` (`include/rivus/rdma_backend.h`) isolates transport backends (`src/backends/mooncake/`, and future NIXL/UCX/Ascend backends).
+  1. `TransferBackend` (`include/rivus/transfer_backend.h`) isolates transport backends (`src/backends/mooncake/`, `src/backends/ascend_urma/`, and future NIXL/UCX backends).
   2. `TransportRuntime` + `src/kernels/cuda/kv_ops.cu` + `RivusTransport` form the control-plane-agnostic, single-rank KV data plane.
   3. `RivusCache` (`python/rivus/cache.py`) + `mooncake_control.py` + `offload.py` provide the default turnkey facade over unmodified official `MooncakeDistributedStore`.
 - **No inference engine imports in core**: `include/`, `src/`, and `python/rivus/` must never import `sglang`, `vllm`, or `tvm::ffi`. All engine-specific integration stays under `examples/`.
@@ -38,7 +38,7 @@ Rivus C++ follows Google C++ Style (`.clang-format`: 4-space indent, 100-column 
   - Actions, mutators, parameterized lookups, and free utilities: `PascalCase` (`StartGatherPushSession`, `SetCapacity`, `SetTargetBlocks`, `AvailableBytes`, `ChunkData`, `ErrorCodeToString`); no `get_`/`set_` prefixes.
   - Trivial read-only accessors: `snake_case` matching the field (`code()`, `capacity()`, `capacity_chunks()`, `owned_blocks()`, `free_blocks()`). Avoid giving a private container the same name as a count accessor (e.g. `free_block_ids_` vs `free_blocks()`).
   - Private members: `snake_case_`; public struct fields and locals: `snake_case`.
-  - Acronyms: 2-letter acronyms stay uppercase (`KVLayerLayout`, `CopyKVRows`, `GatherKV256`); 3+ letters use CamelCase (`RdmaBackend`, `RpcServer`); NUMA fields use `numa_node`.
+  - Acronyms: 2-letter acronyms stay uppercase (`KVLayerLayout`, `CopyKVRows`, `GatherKV256`); 3+ letters use CamelCase (`TransferBackend`, `AscendUrmaBackend`, `RpcServer`); NUMA fields use `numa_node`.
   - Booleans: adjective style in config structs (`enabled`, `avx512_enabled`) and `Is*` predicates (`IsGathered()`, `IsZero()`); action parameters stay verb phrases (`bool register_mr`, `bool overwrite`).
 - **Units & domain vocabulary**:
   - Data fields and parameters carry explicit physical units (`_bytes`, `_chunks`, `_blocks`, `_ns`, `_us`, `_ms`, `_bytes_per_sec`); concise method/constant names (`RemainingBandwidth()`, `capacity()`, `rate()`, `kUnlimitedRate`) are allowed when unambiguous.
@@ -51,5 +51,5 @@ Rivus C++ follows Google C++ Style (`.clang-format`: 4-space indent, 100-column 
   - Document thread ownership on multi-threaded state (`Shared between rail runner and gather workers (atomic)` vs `Accessed exclusively by the rail runner thread`). On private helpers requiring a caller-held lock, annotate the specific mutex (`// requires mutex_`, `// requires rail.control_mutex`) instead of using a generic `Locked` suffix.
   - Public C++ APIs return `Status` / `Expected<T>` without throwing; internal constructors (`GatherChunkLayout`) may throw only if caught and converted to `Status` at the public boundary; `assert` guards internal invariants only.
 - **Header organization**:
-  - `include/rivus/` contains only public core headers (`status.h`, `protocol.h`, `rdma_backend.h`, `transport_runtime.h`, `hardware_profile.h`, `rpc_server.h`), with optional backend factory headers under `include/rivus/backends/` (`mooncake.h`). Private core headers and sources live under `src/core/` as `PRIVATE` CMake includes, backend implementations live under `src/backends/<name>/`, pybind11 bindings live in `src/bindings/pybind.cpp`, and PyTorch/CUDA primitives live under `src/kernels/cuda/` (`src/kernels/cuda/kv_ops.cu`).
+  - `include/rivus/` contains only public core headers (`status.h`, `protocol.h`, `transfer_backend.h`, `transport_runtime.h`, `hardware_profile.h`, `rpc_server.h`), with optional backend factory headers under `include/rivus/backends/` (`mooncake.h`, `ascend_urma.h`). Private core headers and sources live under `src/core/` as `PRIVATE` CMake includes, backend implementations live under `src/backends/<name>/`, pybind11 bindings live in `src/bindings/pybind.cpp`, and PyTorch/CUDA primitives live under `src/kernels/cuda/` (`src/kernels/cuda/kv_ops.cu`).
   - Keep headers self-contained, prefer forward declarations where possible (`rpc_server.h`), isolate SIMD intrinsics (`<immintrin.h>`) inside `.cpp` files, and treat `ErrorCode` numeric values (`status.h`) and RPC serialization order (`protocol.h` / `rpc_server.cpp`) as wire-stable (append-only or bump protocol version).

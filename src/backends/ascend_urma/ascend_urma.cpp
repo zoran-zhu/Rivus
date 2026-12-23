@@ -1,4 +1,4 @@
-#include "rivus/backends/ascend.h"
+#include "rivus/backends/ascend_urma.h"
 
 #include <ub/umdk/urma/urma_api.h>
 #include <unistd.h>
@@ -24,11 +24,11 @@
 namespace rivus {
 namespace {
 
-using ascend::DeviceHbmInfo;
-using ascend::DriverHbmSeg;
-using ascend::MetadataServer;
-using ascend::PeerMetadata;
-using ascend::UrmaRuntimeGuard;
+using ascend_urma::DeviceHbmInfo;
+using ascend_urma::DriverHbmSeg;
+using ascend_urma::MetadataServer;
+using ascend_urma::PeerMetadata;
+using ascend_urma::UrmaRuntimeGuard;
 
 constexpr size_t kMaxWrBytes = 4ULL * 1024 * 1024;
 constexpr size_t kSignalInterval = 64;
@@ -121,11 +121,12 @@ void ExecuteLocalHostOp(const TransferOp& op) {
     std::memcpy(op.local_addr, reinterpret_cast<const void*>(op.remote_addr), op.length_bytes);
 }
 
-// Unified pure user-space URMA RdmaBackend for Huawei Ascend 950DT.
+// Unified pure user-space URMA TransferBackend for Huawei Ascend 950DT.
 // Handles local Host <-> NPU HBM and remote Host <-> Host/HBM over one RM JFS/JFC pipeline.
-class AscendBackend final : public RdmaBackend {
+class AscendUrmaBackend final : public TransferBackend {
 public:
-    static Expected<std::shared_ptr<RdmaBackend>> Create(const AscendBackendConfig& config) {
+    static Expected<std::shared_ptr<TransferBackend>> Create(
+        const AscendUrmaBackendConfig& config) {
         if (config.device_id < 0) {
             return Status::Error(ErrorCode::kInvalidArgument, "device_id must be non-negative");
         }
@@ -141,20 +142,20 @@ public:
         if (Status s = UrmaRuntimeGuard::Acquire(); !s.ok()) {
             return s;
         }
-        auto hbm_res = ascend::DiscoverDeviceHbm(config.device_id, config.set_device_retry_ms);
+        auto hbm_res = ascend_urma::DiscoverDeviceHbm(config.device_id, config.set_device_retry_ms);
         if (!hbm_res) {
             UrmaRuntimeGuard::Release();
             return hbm_res.status();
         }
 
-        auto backend = std::shared_ptr<AscendBackend>(new AscendBackend(config, *hbm_res));
+        auto backend = std::shared_ptr<AscendUrmaBackend>(new AscendUrmaBackend(config, *hbm_res));
         if (Status s = backend->Init(); !s.ok()) {
             return s;
         }
-        return std::static_pointer_cast<RdmaBackend>(backend);
+        return std::static_pointer_cast<TransferBackend>(backend);
     }
 
-    ~AscendBackend() override {
+    ~AscendUrmaBackend() override {
         Shutdown();
         UrmaRuntimeGuard::Release();
     }
@@ -163,11 +164,11 @@ public:
 
     void* AllocHostBuffer(size_t size_bytes, int numa_node) override {
         const int target_numa = numa_node >= 0 ? numa_node : rail_.numa_node;
-        return ascend::AllocSvmHostBuffer(config_.device_id, size_bytes, target_numa);
+        return ascend_urma::AllocSvmHostBuffer(config_.device_id, size_bytes, target_numa);
     }
 
     void FreeHostBuffer(void* ptr, size_t /*size_bytes*/) noexcept override {
-        ascend::FreeSvmHostBuffer(ptr);
+        ascend_urma::FreeSvmHostBuffer(ptr);
     }
 
     Status RegisterMemory(
@@ -184,7 +185,7 @@ public:
         const bool is_hbm = explicit_dev ||
             (!explicit_host &&
                 (FindDriverHbmSeg(addr, bytes) != nullptr ||
-                    ascend::IsAclDevicePointer(ptr, config_.device_id)));
+                    ascend_urma::IsAclDevicePointer(ptr, config_.device_id)));
 
         if (is_hbm) {
             auto seg_res = EnsureDriverHbmSeg(addr, bytes);
@@ -450,7 +451,7 @@ private:
         std::vector<std::shared_ptr<RemotePeer>> pinned_peers;
     };
 
-    AscendBackend(const AscendBackendConfig& config, const DeviceHbmInfo& hbm)
+    AscendUrmaBackend(const AscendUrmaBackendConfig& config, const DeviceHbmInfo& hbm)
         : config_(config),
           ctx_(hbm.ctx),
           npu_tjetty_(hbm.npu_tjetty),
@@ -813,7 +814,7 @@ private:
     }
 
     Expected<std::shared_ptr<RemotePeer>> ImportPeer(const std::string& endpoint) {
-        auto meta_res = ascend::FetchPeerMetadata(endpoint, config_.connect_timeout_ms);
+        auto meta_res = ascend_urma::FetchPeerMetadata(endpoint, config_.connect_timeout_ms);
         if (!meta_res) return meta_res.status();
 
         auto peer = std::make_shared<RemotePeer>();
@@ -902,7 +903,7 @@ private:
         }
 
         // Lazy one-shot refresh in case the peer registered new memory after OpenSegment().
-        auto meta_res = ascend::FetchPeerMetadata(endpoint, config_.connect_timeout_ms);
+        auto meta_res = ascend_urma::FetchPeerMetadata(endpoint, config_.connect_timeout_ms);
         if (!meta_res) return meta_res.status();
 
         std::lock_guard<std::mutex> lock(peer_mutex_);
@@ -952,7 +953,7 @@ private:
         if (const DriverHbmSeg* existing = FindDriverHbmSeg(addr, len)) {
             return existing;
         }
-        auto queried = ascend::QueryDriverHbmSeg(config_.device_id, ctx_, addr, len);
+        auto queried = ascend_urma::QueryDriverHbmSeg(config_.device_id, ctx_, addr, len);
         if (!queried) return queried.status();
 
         std::lock_guard<std::mutex> lock(region_mutex_);
@@ -1069,7 +1070,7 @@ private:
         }
     }
 
-    AscendBackendConfig config_;
+    AscendUrmaBackendConfig config_;
     NicDeviceInfo rail_;
 
     // Driver-owned URMA context, NPU target JFR, and append-only HBM segments (not freed here).
@@ -1113,8 +1114,9 @@ private:
 
 }  // namespace
 
-Expected<std::shared_ptr<RdmaBackend>> CreateAscendBackend(const AscendBackendConfig& config) {
-    return AscendBackend::Create(config);
+Expected<std::shared_ptr<TransferBackend>> CreateAscendUrmaBackend(
+    const AscendUrmaBackendConfig& config) {
+    return AscendUrmaBackend::Create(config);
 }
 
 }  // namespace rivus

@@ -7,8 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(RIVUS_WITH_MOONCAKE "Build MooncakeRdmaBackend against upstream mooncake-transfer-engine" OFF)
-option(RIVUS_WITH_ASCEND "Build pure user-space URMA AscendBackend (Ascend 950DT)" OFF)
+option(RIVUS_WITH_MOONCAKE "Build MooncakeBackend against upstream mooncake-transfer-engine" OFF)
+option(RIVUS_WITH_ASCEND_URMA "Build pure user-space URMA AscendUrmaBackend (Ascend 950DT)" OFF)
 option(RIVUS_BUILD_PYTHON "Build rivus._C pybind11 extension" OFF)
 option(RIVUS_BUILD_TESTS "Build C++ unit tests" ON)
 
@@ -46,7 +46,7 @@ target_compile_options(rivus_core PRIVATE
     -Wall -Wextra -Wpedantic -Wno-unused-parameter
 )
 
-# Public aggregate target: links enabled RDMA backends.
+# Public aggregate target: links enabled transfer backends.
 add_library(rivus INTERFACE)
 target_link_libraries(rivus INTERFACE rivus_core)
 
@@ -75,7 +75,7 @@ if(RIVUS_WITH_MOONCAKE)
     target_link_libraries(rivus INTERFACE rivus_mooncake)
 endif()
 
-if(RIVUS_WITH_ASCEND)
+if(RIVUS_WITH_ASCEND_URMA)
     set(_ascend_roots)
     if(ASCEND_TOOLKIT_ROOT)
         list(APPEND _ascend_roots "${ASCEND_TOOLKIT_ROOT}")
@@ -109,10 +109,10 @@ if(RIVUS_WITH_ASCEND)
     endif()
     if(NOT ASCEND_INCLUDE_DIR OR NOT ASCEND_ACL_LIBRARY)
         message(FATAL_ERROR
-            "RIVUS_WITH_ASCEND=ON requires acl/acl.h and libascendcl (set ASCEND_TOOLKIT_ROOT or source CANN set_env.sh)")
+            "RIVUS_WITH_ASCEND_URMA=ON requires acl/acl.h and libascendcl (set ASCEND_TOOLKIT_ROOT or source CANN set_env.sh)")
     endif()
 
-    # Pure user-space URMA is required for AscendBackend (zero ACL data-plane fallback).
+    # Pure user-space URMA is required for AscendUrmaBackend (zero ACL data-plane fallback).
     if(NOT URMA_INCLUDE_DIR)
         unset(URMA_INCLUDE_DIR CACHE)
         find_path(URMA_INCLUDE_DIR
@@ -129,19 +129,19 @@ if(RIVUS_WITH_ASCEND)
     endif()
     if(NOT URMA_INCLUDE_DIR OR NOT URMA_LIBRARY)
         message(FATAL_ERROR
-            "RIVUS_WITH_ASCEND=ON requires UMDK ub/umdk/urma/urma_api.h and liburma")
+            "RIVUS_WITH_ASCEND_URMA=ON requires UMDK ub/umdk/urma/urma_api.h and liburma")
     endif()
 
-    add_library(rivus_ascend STATIC
-        src/backends/ascend/ascend.cpp
-        src/backends/ascend/acl_driver.cpp
-        src/backends/ascend/peer_metadata.cpp
+    add_library(rivus_ascend_urma STATIC
+        src/backends/ascend_urma/ascend_urma.cpp
+        src/backends/ascend_urma/acl_driver.cpp
+        src/backends/ascend_urma/peer_metadata.cpp
     )
-    target_include_directories(rivus_ascend PRIVATE ${ASCEND_INCLUDE_DIR} ${URMA_INCLUDE_DIR})
-    target_link_libraries(rivus_ascend PUBLIC rivus_core ${ASCEND_ACL_LIBRARY} ${URMA_LIBRARY})
-    target_compile_definitions(rivus_ascend PUBLIC RIVUS_WITH_ASCEND=1)
-    target_compile_options(rivus_ascend PRIVATE -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(rivus INTERFACE rivus_ascend)
+    target_include_directories(rivus_ascend_urma PRIVATE ${ASCEND_INCLUDE_DIR} ${URMA_INCLUDE_DIR})
+    target_link_libraries(rivus_ascend_urma PUBLIC rivus_core ${ASCEND_ACL_LIBRARY} ${URMA_LIBRARY})
+    target_compile_definitions(rivus_ascend_urma PUBLIC RIVUS_WITH_ASCEND_URMA=1)
+    target_compile_options(rivus_ascend_urma PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(rivus INTERFACE rivus_ascend_urma)
 endif()
 
 if(RIVUS_BUILD_PYTHON)
@@ -189,11 +189,11 @@ if(RIVUS_BUILD_TESTS)
     rivus_add_test(test_transport_runtime tests/cpp/test_transport_runtime.cpp)
     rivus_add_test(test_rpc_server tests/cpp/test_rpc_server.cpp)
 
-    if(RIVUS_WITH_ASCEND)
-        add_executable(test_ascend_backend tests/cpp/test_ascend_backend.cpp)
-        target_include_directories(test_ascend_backend PRIVATE ${ASCEND_INCLUDE_DIR})
-        target_link_libraries(test_ascend_backend PRIVATE rivus_ascend ${RIVUS_TEST_LIBS})
-        target_compile_options(test_ascend_backend PRIVATE -Wall -Wextra -Wno-unused-parameter)
-        add_test(NAME test_ascend_backend COMMAND test_ascend_backend)
+    if(RIVUS_WITH_ASCEND_URMA)
+        add_executable(test_ascend_urma_backend tests/cpp/test_ascend_urma_backend.cpp)
+        target_include_directories(test_ascend_urma_backend PRIVATE ${ASCEND_INCLUDE_DIR})
+        target_link_libraries(test_ascend_urma_backend PRIVATE rivus_ascend_urma ${RIVUS_TEST_LIBS})
+        target_compile_options(test_ascend_urma_backend PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        add_test(NAME test_ascend_urma_backend COMMAND test_ascend_urma_backend)
     endif()
 endif()

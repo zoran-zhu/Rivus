@@ -7,7 +7,7 @@
 
 #include "rivus/status.h"
 
-namespace rivus::ascend {
+namespace rivus::ascend_urma {
 
 struct DriverHbmSeg {
     uint64_t base_addr = 0;
@@ -52,4 +52,4 @@ bool IsAclDevicePointer(void* ptr, int32_t device_id);
 void* AllocSvmHostBuffer(int32_t device_id, size_t size_bytes, int numa_node);
 void FreeSvmHostBuffer(void* ptr) noexcept;
 
-}  // namespace rivus::ascend
+}  // namespace rivus::ascend_urma

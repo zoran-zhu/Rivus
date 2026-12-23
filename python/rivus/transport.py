@@ -438,7 +438,7 @@ class RivusTransport:
             if not hasattr(_C, "create_mooncake_backend_from_ptr"):
                 raise RuntimeError(
                     "rivus._C was built without Mooncake support (RIVUS_WITH_MOONCAKE=OFF); "
-                    "rebuild with Mooncake or pass an explicit RdmaBackend/TransportRuntime"
+                    "rebuild with Mooncake or pass an explicit TransferBackend/TransportRuntime"
                 )
             backend = _C.create_mooncake_backend_from_ptr(int(transfer_engine.get_engine_ptr()))
 
@@ -523,7 +523,7 @@ def _make_backend_memory_hooks(
     *,
     keepalive: Any = None,
 ) -> tuple[RegisterFn, RegisterFn, UnregisterFn]:
-    """Wrap C++ ``RdmaBackend`` register/unregister APIs with separate device and host locations."""
+    """Wrap C++ ``TransferBackend`` register/unregister APIs with separate device and host locations."""
 
     def register_device(ptr: int, size_bytes: int) -> None:
         _ = keepalive

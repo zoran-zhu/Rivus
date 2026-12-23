@@ -18,7 +18,7 @@
 #include <limits>
 #include <utility>
 
-namespace rivus::ascend {
+namespace rivus::ascend_urma {
 namespace {
 
 constexpr uint32_t kMetaMagic = 0x5255524DU;  // "RURM"
@@ -449,4 +449,4 @@ void MetadataServer::ServeClient(int client_fd) {
     }
 }
 
-}  // namespace rivus::ascend
+}  // namespace rivus::ascend_urma

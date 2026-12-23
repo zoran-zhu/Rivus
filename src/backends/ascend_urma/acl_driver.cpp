@@ -18,9 +18,9 @@
 #include <thread>
 #include <unordered_map>
 
-#include "rivus/rdma_backend.h"
+#include "rivus/transfer_backend.h"
 
-namespace rivus::ascend {
+namespace rivus::ascend_urma {
 namespace {
 
 constexpr int kMpolDefault = 0;
@@ -468,4 +468,4 @@ void FreeSvmHostBuffer(void* ptr) noexcept {
     (void)aclrtFreeHost(ptr);
 }
 
-}  // namespace rivus::ascend
+}  // namespace rivus::ascend_urma

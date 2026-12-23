@@ -7,17 +7,17 @@
 
 #include "rivus/hardware_profile.h"
 #include "rivus/protocol.h"
-#include "rivus/rdma_backend.h"
 #include "rivus/rpc_server.h"
 #include "rivus/status.h"
+#include "rivus/transfer_backend.h"
 #include "rivus/transport_runtime.h"
 
 #ifdef RIVUS_WITH_MOONCAKE
 #include "rivus/backends/mooncake.h"
 #endif
 
-#ifdef RIVUS_WITH_ASCEND
-#include "rivus/backends/ascend.h"
+#ifdef RIVUS_WITH_ASCEND_URMA
+#include "rivus/backends/ascend_urma.h"
 #endif
 
 namespace py = pybind11;
@@ -249,12 +249,13 @@ PYBIND11_MODULE(_C, m) {
         .def_readwrite("device_index", &rivus::NicDeviceInfo::device_index)
         .def_readwrite("numa_node", &rivus::NicDeviceInfo::numa_node);
 
-    py::class_<rivus::RdmaBackend, std::shared_ptr<rivus::RdmaBackend>>(m, "RdmaBackend")
-        .def_property_readonly("local_endpoint", &rivus::RdmaBackend::LocalEndpoint)
-        .def("list_local_nics", &rivus::RdmaBackend::ListLocalNics)
+    py::class_<rivus::TransferBackend, std::shared_ptr<rivus::TransferBackend>>(
+        m, "TransferBackend")
+        .def_property_readonly("local_endpoint", &rivus::TransferBackend::LocalEndpoint)
+        .def("list_local_nics", &rivus::TransferBackend::ListLocalNics)
         .def(
             "register_memory",
-            [](rivus::RdmaBackend& self, uint64_t addr, uint64_t size_bytes,
+            [](rivus::TransferBackend& self, uint64_t addr, uint64_t size_bytes,
                 const std::string& location, bool remote_accessible) {
                 py::gil_scoped_release release;
                 ThrowIfError(self.RegisterMemory(
@@ -264,7 +265,7 @@ PYBIND11_MODULE(_C, m) {
             py::arg("remote_accessible") = true)
         .def(
             "unregister_memory",
-            [](rivus::RdmaBackend& self, uint64_t addr) {
+            [](rivus::TransferBackend& self, uint64_t addr) {
                 py::gil_scoped_release release;
                 ThrowIfError(self.UnregisterMemory(reinterpret_cast<void*>(addr)));
             },
@@ -283,33 +284,34 @@ PYBIND11_MODULE(_C, m) {
         py::arg("engine_ptr"));
 #endif
 
-#ifdef RIVUS_WITH_ASCEND
-    py::class_<rivus::AscendBackendConfig>(m, "AscendBackendConfig")
+#ifdef RIVUS_WITH_ASCEND_URMA
+    py::class_<rivus::AscendUrmaBackendConfig>(m, "AscendUrmaBackendConfig")
         .def(py::init<>())
-        .def_readwrite("device_id", &rivus::AscendBackendConfig::device_id)
-        .def_readwrite("numa_node", &rivus::AscendBackendConfig::numa_node)
-        .def_readwrite("rail_name", &rivus::AscendBackendConfig::rail_name)
-        .def_readwrite("set_device_retry_ms", &rivus::AscendBackendConfig::set_device_retry_ms)
-        .def_readwrite("bind_host", &rivus::AscendBackendConfig::bind_host)
-        .def_readwrite("listen_port", &rivus::AscendBackendConfig::listen_port)
-        .def_readwrite("advertise_host", &rivus::AscendBackendConfig::advertise_host)
-        .def_readwrite("connect_timeout_ms", &rivus::AscendBackendConfig::connect_timeout_ms)
-        .def_readwrite("jfs_depth", &rivus::AscendBackendConfig::jfs_depth)
-        .def_readwrite("jfr_depth", &rivus::AscendBackendConfig::jfr_depth)
-        .def_readwrite("jfc_depth", &rivus::AscendBackendConfig::jfc_depth);
+        .def_readwrite("device_id", &rivus::AscendUrmaBackendConfig::device_id)
+        .def_readwrite("numa_node", &rivus::AscendUrmaBackendConfig::numa_node)
+        .def_readwrite("rail_name", &rivus::AscendUrmaBackendConfig::rail_name)
+        .def_readwrite("set_device_retry_ms", &rivus::AscendUrmaBackendConfig::set_device_retry_ms)
+        .def_readwrite("bind_host", &rivus::AscendUrmaBackendConfig::bind_host)
+        .def_readwrite("listen_port", &rivus::AscendUrmaBackendConfig::listen_port)
+        .def_readwrite("advertise_host", &rivus::AscendUrmaBackendConfig::advertise_host)
+        .def_readwrite("connect_timeout_ms", &rivus::AscendUrmaBackendConfig::connect_timeout_ms)
+        .def_readwrite("jfs_depth", &rivus::AscendUrmaBackendConfig::jfs_depth)
+        .def_readwrite("jfr_depth", &rivus::AscendUrmaBackendConfig::jfr_depth)
+        .def_readwrite("jfc_depth", &rivus::AscendUrmaBackendConfig::jfc_depth);
 
     m.def(
-        "create_ascend_backend",
-        [](const rivus::AscendBackendConfig& config) {
+        "create_ascend_urma_backend",
+        [](const rivus::AscendUrmaBackendConfig& config) {
             py::gil_scoped_release release;
-            return UnwrapOrThrow(rivus::CreateAscendBackend(config));
+            return UnwrapOrThrow(rivus::CreateAscendUrmaBackend(config));
         },
-        py::arg("config") = rivus::AscendBackendConfig{});
+        py::arg("config") = rivus::AscendUrmaBackendConfig{});
 #endif
 
     py::class_<rivus::TransportRuntime, std::shared_ptr<rivus::TransportRuntime>>(
         m, "TransportRuntime")
-        .def(py::init<std::shared_ptr<rivus::RdmaBackend>, const rivus::TransportRuntimeConfig&>(),
+        .def(py::init<std::shared_ptr<rivus::TransferBackend>,
+                 const rivus::TransportRuntimeConfig&>(),
             py::arg("backend").none(false), py::arg("config") = rivus::TransportRuntimeConfig{})
         .def(
             "register_source_region",

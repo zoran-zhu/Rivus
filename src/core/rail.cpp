@@ -36,10 +36,10 @@ void FreeLibNumaBuffer(void* /*ctx*/, void* ptr, size_t size_bytes) noexcept {
 #endif
 
 void FreeBackendHostBuffer(void* ctx, void* ptr, size_t size_bytes) noexcept {
-    static_cast<RdmaBackend*>(ctx)->FreeHostBuffer(ptr, size_bytes);
+    static_cast<TransferBackend*>(ctx)->FreeHostBuffer(ptr, size_bytes);
 }
 
-RailArena AllocArena(RdmaBackend& backend, size_t size_bytes, int numa_node) {
+RailArena AllocArena(TransferBackend& backend, size_t size_bytes, int numa_node) {
     if (void* ptr = backend.AllocHostBuffer(size_bytes, numa_node)) {
         return RailArena(ptr, size_bytes, &FreeBackendHostBuffer, &backend);
     }

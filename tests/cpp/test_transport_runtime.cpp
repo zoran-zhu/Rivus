@@ -8,13 +8,13 @@
 #include <thread>
 #include <vector>
 
-#include "mock_rdma_backend.h"
+#include "mock_transfer_backend.h"
 #include "rivus/transport_runtime.h"
 
 namespace rivus {
 namespace {
 
-using testing::MockRdmaBackend;
+using testing::MockTransferBackend;
 
 TransportRuntimeConfig MakeTestConfig() {
     TransportRuntimeConfig cfg;
@@ -34,7 +34,7 @@ TransportRuntimeConfig MakeTestConfig() {
 }
 
 TEST(TransportRuntimeTest, GatherPushCredits) {
-    auto backend = std::make_shared<MockRdmaBackend>("127.0.0.1:15000");
+    auto backend = std::make_shared<MockTransferBackend>("127.0.0.1:15000");
     backend->AddNic(NicDeviceInfo{"mlx5_0", 0, 0});
 
     constexpr uint32_t kNumLayers = 10;
@@ -126,7 +126,7 @@ TEST(TransportRuntimeTest, GatherPushCredits) {
 }
 
 TEST(TransportRuntimeTest, RejectInvalidSource) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntime runtime(backend, MakeTestConfig());
 
     std::vector<uint8_t> allowed(4096, 0x42);
@@ -182,7 +182,7 @@ TEST(TransportRuntimeTest, RejectInvalidSource) {
 }
 
 TEST(TransportRuntimeTest, CancelMidFlight) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntime runtime(backend, MakeTestConfig());
 
     constexpr uint32_t kNumLayers = 8;
@@ -237,7 +237,7 @@ TEST(TransportRuntimeTest, CancelMidFlight) {
 }
 
 TEST(TransportRuntimeTest, DirectPushModes) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntime runtime(backend, MakeTestConfig());
 
     std::vector<uint8_t> src(8192);
@@ -334,7 +334,7 @@ TEST(TransportRuntimeTest, DirectPushModes) {
 }
 
 TEST(TransportRuntimeTest, ConcurrentRateSharing) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntime runtime(backend, MakeTestConfig());
 
     // Start a GatherPushSession that pauses on ring credits after 2 layers.
@@ -397,7 +397,7 @@ TEST(TransportRuntimeTest, ConcurrentRateSharing) {
 }
 
 TEST(TransportRuntimeTest, DmaFailureCleanup) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntime runtime(backend, MakeTestConfig());
 
     std::vector<uint8_t> src(4096, 0x33);
@@ -440,7 +440,7 @@ TEST(TransportRuntimeTest, DmaFailureCleanup) {
 }
 
 TEST(TransportRuntimeTest, BackgroundPushTimeout) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntime runtime(backend, MakeTestConfig());
 
     // Saturate the rail with an unlimited foreground session -> remaining_bandwidth == 0.
@@ -469,7 +469,7 @@ TEST(TransportRuntimeTest, BackgroundPushTimeout) {
 }
 
 TEST(TransportRuntimeTest, DirectPushLazyGather) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     {
         TransportRuntime runtime(backend, MakeTestConfig());
         std::vector<uint8_t> src(4096, 0x5A);
@@ -524,7 +524,7 @@ TEST(TransportRuntimeTest, DirectPushLazyGather) {
 }
 
 TEST(TransportRuntimeTest, BackendHostBufferLifecycle) {
-    auto backend = std::make_shared<MockRdmaBackend>("ascend:npu0");
+    auto backend = std::make_shared<MockTransferBackend>("ascend:npu0");
     backend->EnableCustomHostAlloc();
     backend->AddNic(NicDeviceInfo{"npu0", 0, 2});
 

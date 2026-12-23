@@ -12,17 +12,17 @@
 #include <thread>
 #include <vector>
 
-#include "mock_rdma_backend.h"
+#include "mock_transfer_backend.h"
 #include "rivus/rpc_server.h"
 #include "rivus/transport_runtime.h"
 
 namespace rivus {
 namespace {
 
-using testing::MockRdmaBackend;
+using testing::MockTransferBackend;
 
 TEST(RpcServerTest, LoopbackControlFlow) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     TransportRuntimeConfig cfg;
     cfg.source_epoch = Epoch{0xAAA, 0xBBB};
     cfg.gather.num_workers = 2;
@@ -93,7 +93,7 @@ TEST(RpcServerTest, LoopbackControlFlow) {
 }
 
 TEST(RpcServerTest, RejectMalformedFrame) {
-    auto backend = std::make_shared<MockRdmaBackend>();
+    auto backend = std::make_shared<MockTransferBackend>();
     auto runtime = std::make_shared<TransportRuntime>(backend);
     RpcServer server(runtime, "127.0.0.1", /*port=*/0);
     ASSERT_TRUE(server.Start().ok());

@@ -11,7 +11,7 @@
 
 #include "rivus/status.h"
 
-namespace rivus::ascend {
+namespace rivus::ascend_urma {
 
 struct PeerMetadata {
     struct SegEntry {
@@ -60,4 +60,4 @@ private:
     std::thread accept_thread_;
 };
 
-}  // namespace rivus::ascend
+}  // namespace rivus::ascend_urma
