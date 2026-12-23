@@ -9,6 +9,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(RIVUS_WITH_MOONCAKE "Build MooncakeBackend against upstream mooncake-transfer-engine" OFF)
 option(RIVUS_WITH_ASCEND_URMA "Build pure user-space URMA AscendUrmaBackend (Ascend 950DT)" OFF)
+option(RIVUS_BUILD_ASCEND_KERNELS "Build AscendC NPU device kernels (_kernels_npu.so) via bisheng" OFF)
+set(RIVUS_ASCEND_NPU_ARCH "dav-3510" CACHE STRING "Target --npu-arch for bisheng AscendC kernels")
 option(RIVUS_BUILD_PYTHON "Build rivus._C pybind11 extension" OFF)
 option(RIVUS_BUILD_TESTS "Build C++ unit tests" ON)
 
@@ -75,7 +77,7 @@ if(RIVUS_WITH_MOONCAKE)
     target_link_libraries(rivus INTERFACE rivus_mooncake)
 endif()
 
-if(RIVUS_WITH_ASCEND_URMA)
+if(RIVUS_WITH_ASCEND_URMA OR RIVUS_BUILD_ASCEND_KERNELS)
     set(_ascend_roots)
     if(ASCEND_TOOLKIT_ROOT)
         list(APPEND _ascend_roots "${ASCEND_TOOLKIT_ROOT}")
@@ -87,10 +89,14 @@ if(RIVUS_WITH_ASCEND_URMA)
         list(APPEND _ascend_roots "$ENV{ASCEND_HOME_PATH}")
     endif()
     list(APPEND _ascend_roots
+        /usr/local/Ascend/cann
         /usr/local/Ascend/ascend-toolkit/latest
         /home/Ascend/cann/latest
         /home/Ascend/cann
     )
+endif()
+
+if(RIVUS_WITH_ASCEND_URMA)
     if(NOT ASCEND_INCLUDE_DIR)
         unset(ASCEND_INCLUDE_DIR CACHE)
         find_path(ASCEND_INCLUDE_DIR
@@ -142,6 +148,30 @@ if(RIVUS_WITH_ASCEND_URMA)
     target_compile_definitions(rivus_ascend_urma PUBLIC RIVUS_WITH_ASCEND_URMA=1)
     target_compile_options(rivus_ascend_urma PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(rivus INTERFACE rivus_ascend_urma)
+endif()
+
+if(RIVUS_BUILD_ASCEND_KERNELS)
+    find_program(BISHENG_EXECUTABLE
+        NAMES bisheng
+        HINTS ${_ascend_roots}
+        PATH_SUFFIXES bin compiler/ccec_compiler/bin
+    )
+    if(NOT BISHENG_EXECUTABLE)
+        message(FATAL_ERROR "RIVUS_BUILD_ASCEND_KERNELS=ON requires the CANN bisheng compiler")
+    endif()
+    set(_ASCEND_KERNEL_SO "${CMAKE_BINARY_DIR}/python/rivus/_kernels_npu.so")
+    add_custom_command(
+        OUTPUT "${_ASCEND_KERNEL_SO}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/python/rivus"
+        COMMAND "${BISHENG_EXECUTABLE}" -x asc "--npu-arch=${RIVUS_ASCEND_NPU_ARCH}"
+                -O3 -shared -fPIC
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/ascend/kv_ops.cpp"
+                -o "${_ASCEND_KERNEL_SO}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/ascend/kv_ops.cpp"
+        COMMENT "Building AscendC NPU device kernels (${RIVUS_ASCEND_NPU_ARCH})"
+        VERBATIM
+    )
+    add_custom_target(rivus_ascend_kernels ALL DEPENDS "${_ASCEND_KERNEL_SO}")
 endif()
 
 if(RIVUS_BUILD_PYTHON)

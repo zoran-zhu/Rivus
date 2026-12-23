@@ -261,8 +261,11 @@ def test_transport_register_memory_is_host_conflicts_and_teardown():
     assert gpu_unregs == [0x1000]
 
 
-def test_kernels_dispatch_validation(monkeypatch):
+def test_kernels_dispatch_validation(monkeypatch, tmp_path):
+    monkeypatch.delenv("RIVUS_NPU_KERNELS_SO", raising=False)
     monkeypatch.setattr(kernels, "_KERNELS", {})
+    monkeypatch.setattr(kernels, "_aot_npu_so_path", lambda: tmp_path / "missing_kernels_npu.so")
+    monkeypatch.setattr(kernels, "_find_bisheng", lambda: None)
     monkeypatch.setattr(
         importlib,
         "import_module",
@@ -270,7 +273,7 @@ def test_kernels_dispatch_validation(monkeypatch):
     )
     with pytest.raises(ValueError, match="unsupported kernel device_type"):
         kernels.load_kernels("cpu")
-    with pytest.raises(ImportError, match="rivus._kernels_npu"):
+    with pytest.raises(ImportError, match="_kernels_npu.so"):
         kernels.load_kernels("npu")
 
 

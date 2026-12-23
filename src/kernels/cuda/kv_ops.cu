@@ -335,21 +335,20 @@ void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_
 }
 
 void SignalLayerPDTransferReady(
-    torch::Tensor host_progress, int64_t layer_id, std::optional<int64_t> cuda_stream) {
+    torch::Tensor host_progress, int64_t layer_id, std::optional<int64_t> stream) {
     TORCH_CHECK(host_progress.is_cpu() && host_progress.is_contiguous() &&
             host_progress.scalar_type() == torch::kInt32 && host_progress.numel() == 1,
         "host_progress must be a 1-element contiguous pinned CPU int32 tensor");
     TORCH_CHECK(layer_id > 0 && layer_id <= std::numeric_limits<int32_t>::max(),
         "layer_id must fit in a positive int32");
 
-    // When an explicit cuda_stream is passed, the caller must already have selected its device
-    // (guaranteed by PDLayerSignal.publish via torch.cuda.device(stream.device)).
-    const cudaStream_t stream = cuda_stream.has_value()
-        ? reinterpret_cast<cudaStream_t>(*cuda_stream)
-        : at::cuda::getCurrentCUDAStream().stream();
+    // When an explicit stream is passed, the caller must already have selected its device
+    // (guaranteed by PDLayerSignal.publish via device_module(stream.device).device(stream.device)).
+    const cudaStream_t cuda_stream = stream.has_value() ? reinterpret_cast<cudaStream_t>(*stream)
+                                                        : at::cuda::getCurrentCUDAStream().stream();
     void* dev_ptr = nullptr;
     C10_CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, host_progress.data_ptr(), 0));
-    SignalLayerPDTransferReadyKernel<<<1, 1, 0, stream>>>(
+    SignalLayerPDTransferReadyKernel<<<1, 1, 0, cuda_stream>>>(
         static_cast<uint32_t*>(dev_ptr), static_cast<uint32_t>(layer_id));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -378,5 +377,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("signal_layer_pd_transfer_ready", &rivus::SignalLayerPDTransferReady,
         "Publish a 1-based stream-ordered completed-layer count to pinned mapped host memory",
-        py::arg("host_progress"), py::arg("layer_id"), py::arg("cuda_stream") = std::nullopt);
+        py::arg("host_progress"), py::arg("layer_id"), py::arg("stream") = std::nullopt);
 }

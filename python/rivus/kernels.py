@@ -2,18 +2,50 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import fcntl
+import hashlib
 import importlib
+import os
+import shutil
+import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
-from rivus.device import ACCELERATOR_TYPES, infer_active_device
+import torch
+
+from rivus.device import ACCELERATOR_TYPES, device_module, infer_active_device, stream_handle
+
+_DEFAULT_NPU_ARCH = "dav-3510"
+_DEFAULT_NPU_BLOCK_QUOTA = 32
+_VEC16_ALIGN_BYTES = 16
+_VEC8_ALIGN_BYTES = 8
+_DOORBELL_ALIGN_BYTES = 32
+_INT32_MAX = (1 << 31) - 1
+_UINT64_MAX = (1 << 64) - 1
+_ACL_MEMCPY_DEVICE_TO_HOST = 2
+_ACL_RT_THREAD_LEVEL = 0
+_SIGNAL_TABLE_SIZE = 4096
+_SIGNAL_ELEM_BYTES = 4
+_SIGNAL_SCRATCH_SLOTS = 64
+_SIGNAL_SCRATCH_STRIDE_ELEMS = 8  # 32 bytes per slot (aligned for AscendC DMA/UB)
+
+_ASCEND_SEARCH_ROOTS = (
+    "/usr/local/Ascend/cann",
+    "/usr/local/Ascend/ascend-toolkit/latest",
+    "/home/Ascend/cann/latest",
+    "/home/Ascend/cann",
+)
 
 _LOCK = threading.Lock()
-_KERNELS: dict[str, ModuleType] = {}
+_KERNELS: dict[str, Any] = {}
 
 
-def load_kernels(device_type: str | None = None) -> ModuleType:
+def load_kernels(device_type: str | None = None) -> Any:
     """Import or JIT-compile layer-agnostic KV kernels for ``device_type`` (``cuda`` or ``npu``)."""
     resolved = _resolve_device_type(device_type)
     cached = _KERNELS.get(resolved)
@@ -42,7 +74,7 @@ def _load_cuda_kernels() -> ModuleType:
     try:
         return importlib.import_module("rivus._kernels")
     except ImportError as exc:
-        src = _source_path()
+        src = _cuda_source_path()
         if src is None:
             raise ImportError(
                 "rivus._kernels extension is not installed and src/kernels/cuda/kv_ops.cu "
@@ -60,16 +92,601 @@ def _load_cuda_kernels() -> ModuleType:
     )
 
 
-def _load_npu_kernels() -> ModuleType:
-    try:
-        return importlib.import_module("rivus._kernels_npu")
-    except ImportError as exc:
+def _load_npu_kernels() -> _NpuKernelModule:
+    so_path = _find_or_build_npu_so()
+    return _NpuKernelModule(so_path)
+
+
+def _ascend_roots() -> list[str]:
+    roots: list[str] = []
+    for env_key in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            roots.append(val)
+    roots.extend(_ASCEND_SEARCH_ROOTS)
+    return roots
+
+
+def _aot_npu_so_path() -> Path:
+    return Path(__file__).resolve().parent / "_kernels_npu.so"
+
+
+def _find_or_build_npu_so() -> Path:
+    env_override = os.environ.get("RIVUS_NPU_KERNELS_SO", "").strip()
+    if env_override:
+        p = Path(env_override)
+        if not p.is_file():
+            raise ImportError(f"RIVUS_NPU_KERNELS_SO does not exist: {p}")
+        return p
+
+    aot_so = _aot_npu_so_path()
+    if aot_so.is_file():
+        return aot_so
+
+    src = _ascend_source_path()
+    bisheng = _find_bisheng()
+    if src is None or bisheng is None:
         raise ImportError(
-            "Ascend NPU device kernels (rivus._kernels_npu) are not installed; "
-            "build/install the Ascend kernel extension under src/kernels/ascend/"
-        ) from exc
+            "Ascend NPU device kernels (_kernels_npu.so) are not installed and "
+            "src/kernels/ascend/kv_ops.cpp + bisheng compiler were not found for JIT compilation"
+        )
+    return _jit_compile_npu_so(src, bisheng)
 
 
-def _source_path() -> Path | None:
+def _find_bisheng() -> str | None:
+    found = shutil.which("bisheng")
+    if found:
+        return found
+    for root in _ascend_roots():
+        for rel in ("bin/bisheng", "compiler/ccec_compiler/bin/bisheng"):
+            cand = Path(root) / rel
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+def _jit_compile_npu_so(src: Path, bisheng: str) -> Path:
+    arch = os.environ.get("RIVUS_ASCEND_NPU_ARCH", _DEFAULT_NPU_ARCH).strip() or _DEFAULT_NPU_ARCH
+    compile_flags = ["-x", "asc", f"--npu-arch={arch}", "-O3", "-shared", "-fPIC"]
+
+    bisheng_real = Path(bisheng).resolve()
+    try:
+        bisheng_stat = bisheng_real.stat()
+        compiler_sig = f"{bisheng_real}:{bisheng_stat.st_size}:{bisheng_stat.st_mtime_ns}"
+    except OSError:
+        compiler_sig = str(bisheng_real)
+
+    hasher = hashlib.sha256()
+    hasher.update(src.read_bytes())
+    hasher.update(b"\0")
+    hasher.update(compiler_sig.encode())
+    hasher.update(b"\0")
+    hasher.update(" ".join(compile_flags).encode())
+    cache_key = hasher.hexdigest()[:16]
+
+    cache_env = os.environ.get("RIVUS_KERNEL_CACHE_DIR", "").strip()
+    cache_dir = Path(cache_env) if cache_env else (Path.home() / ".cache" / "rivus")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target_so = cache_dir / f"_kernels_npu_{arch}_{cache_key}.so"
+    if target_so.is_file():
+        return target_so
+
+    # Serialize concurrent TP-rank JIT builds via flock and publish atomically via os.replace.
+    lock_path = cache_dir / f".lock_kernels_npu_{arch}_{cache_key}"
+    with open(lock_path, "wb") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if target_so.is_file():
+            return target_so
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_kernels_npu_", suffix=".so", dir=cache_dir)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            cmd = [bisheng, *compile_flags, str(src), "-o", str(tmp_path)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"bisheng failed compiling {src} (rc={proc.returncode}):\n"
+                    f"{proc.stdout}{proc.stderr}"
+                )
+            os.replace(tmp_path, target_so)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    return target_so
+
+
+def _cuda_source_path() -> Path | None:
     candidate = Path(__file__).resolve().parents[2] / "src" / "kernels" / "cuda" / "kv_ops.cu"
     return candidate if candidate.is_file() else None
+
+
+def _ascend_source_path() -> Path | None:
+    candidate = Path(__file__).resolve().parents[2] / "src" / "kernels" / "ascend" / "kv_ops.cpp"
+    return candidate if candidate.is_file() else None
+
+
+def _is_pointer_dtype(dtype: torch.dtype) -> bool:
+    return dtype in (torch.int64, torch.uint64)
+
+
+def _check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+class _NpuKernelModule:
+    """Thin ctypes adapter exposing AscendC KV primitives with the exact rivus._kernels API."""
+
+    def __init__(self, so_path: Path) -> None:
+        self._so_path = so_path
+        self._lib = ctypes.CDLL(str(so_path))
+        self._bind_symbols()
+        self._npu: Any = None
+        self._state_lock = threading.Lock()
+        self._acl: ctypes.CDLL | None = None
+        self._acl_get_last_error: Any = None
+        self._signal_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._signal_stream_slots: dict[tuple[int, int], int] = {}
+        self._signal_next_slot: dict[int, int] = {}
+
+    def gather_paged_to_contiguous(
+        self,
+        src_buf_ptrs: torch.Tensor,
+        src_page_ids: torch.Tensor,
+        dst_contiguous: torch.Tensor,
+        full_page_bytes: int,
+        shard_index: int = 0,
+    ) -> None:
+        _check(
+            dst_contiguous.device.type == "npu" and dst_contiguous.is_contiguous(),
+            "dst_contiguous must be a contiguous NPU tensor",
+        )
+        _check(
+            dst_contiguous.dtype == torch.uint8 and dst_contiguous.dim() == 3,
+            "dst_contiguous must be a 3D uint8 tensor [num_pages, num_layers, shard_bytes]",
+        )
+        _check(
+            dst_contiguous.data_ptr() % _VEC16_ALIGN_BYTES == 0,
+            "dst_contiguous data pointer must be 16-byte aligned",
+        )
+        num_pages, num_layers, shard_bytes = dst_contiguous.shape
+        device = dst_contiguous.device
+
+        _check(
+            src_buf_ptrs.device == device
+            and src_buf_ptrs.is_contiguous()
+            and src_buf_ptrs.dim() == 1
+            and _is_pointer_dtype(src_buf_ptrs.dtype)
+            and src_buf_ptrs.size(0) == num_layers,
+            "src_buf_ptrs must be a 1D int64/uint64 NPU tensor of length num_layers on the same "
+            "device",
+        )
+        _check(
+            src_page_ids.device == device
+            and src_page_ids.is_contiguous()
+            and src_page_ids.dim() == 1
+            and src_page_ids.dtype == torch.int64
+            and src_page_ids.size(0) == num_pages,
+            "src_page_ids must be a 1D int64 NPU tensor of length num_pages on the same device",
+        )
+        _check(
+            full_page_bytes > 0 and full_page_bytes % _VEC16_ALIGN_BYTES == 0,
+            "full_page_bytes must be a positive multiple of 16",
+        )
+        _check(
+            shard_bytes > 0 and shard_bytes % _VEC16_ALIGN_BYTES == 0,
+            "shard_bytes must be a positive multiple of 16",
+        )
+        _check(
+            num_layers > 0 and 0 <= shard_index <= _UINT64_MAX,
+            "num_layers must be positive and shard_index must fit in uint64",
+        )
+        if num_pages == 0:
+            return
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, None)
+            block_dim = min(_DEFAULT_NPU_BLOCK_QUOTA, num_pages * num_layers)
+            self._lib.rivus_ascend_gather_paged_to_contiguous(
+                stream_ptr,
+                block_dim,
+                src_buf_ptrs.data_ptr(),
+                src_page_ids.data_ptr(),
+                dst_contiguous.data_ptr(),
+                num_pages,
+                num_layers,
+                full_page_bytes,
+                shard_bytes,
+                shard_index,
+            )
+            self._check_launch_error("gather_paged_to_contiguous")
+
+    def scatter_contiguous_to_paged(
+        self,
+        dst_buf_ptrs: torch.Tensor,
+        dst_page_ids: torch.Tensor,
+        src_contiguous: torch.Tensor,
+        full_page_bytes: int,
+    ) -> None:
+        _check(src_contiguous.device.type == "npu", "src_contiguous must be an NPU tensor")
+        _check(
+            src_contiguous.dtype == torch.uint8 and src_contiguous.dim() == 4,
+            "src_contiguous must be a 4D uint8 tensor [num_shards, num_pages, num_layers, "
+            "shard_bytes]",
+        )
+        _check(
+            src_contiguous.data_ptr() % _VEC16_ALIGN_BYTES == 0,
+            "src_contiguous data pointer must be 16-byte aligned",
+        )
+        num_shards, num_pages, num_layers, shard_bytes = src_contiguous.shape
+        rank_stride_bytes = src_contiguous.stride(0)
+        device = src_contiguous.device
+
+        _check(
+            dst_buf_ptrs.device == device
+            and dst_buf_ptrs.is_contiguous()
+            and dst_buf_ptrs.dim() == 1
+            and _is_pointer_dtype(dst_buf_ptrs.dtype)
+            and dst_buf_ptrs.size(0) == num_layers,
+            "dst_buf_ptrs must be a 1D int64/uint64 NPU tensor of length num_layers on the same "
+            "device",
+        )
+        _check(
+            dst_page_ids.device == device
+            and dst_page_ids.is_contiguous()
+            and dst_page_ids.dim() == 1
+            and dst_page_ids.dtype == torch.int64
+            and dst_page_ids.size(0) == num_pages,
+            "dst_page_ids must be a 1D int64 NPU tensor of length num_pages on the same device",
+        )
+        _check(
+            full_page_bytes > 0 and full_page_bytes % _VEC16_ALIGN_BYTES == 0,
+            "full_page_bytes must be a positive multiple of 16",
+        )
+        _check(
+            shard_bytes > 0 and shard_bytes % _VEC16_ALIGN_BYTES == 0,
+            "shard_bytes must be a positive multiple of 16",
+        )
+        _check(
+            num_layers > 0 and num_shards > 0 and num_shards * shard_bytes >= full_page_bytes,
+            "num_shards * shard_bytes must cover full_page_bytes",
+        )
+        _check(
+            src_contiguous.stride(3) == 1
+            and src_contiguous.stride(2) == shard_bytes
+            and src_contiguous.stride(1) == num_layers * shard_bytes
+            and rank_stride_bytes >= num_pages * num_layers * shard_bytes
+            and rank_stride_bytes % _VEC16_ALIGN_BYTES == 0,
+            "src_contiguous must be contiguous within each shard with a 16-byte aligned rank "
+            "stride",
+        )
+        if num_pages == 0:
+            return
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, None)
+            block_dim = min(_DEFAULT_NPU_BLOCK_QUOTA, num_pages * num_layers * num_shards)
+            self._lib.rivus_ascend_scatter_contiguous_to_paged(
+                stream_ptr,
+                block_dim,
+                dst_buf_ptrs.data_ptr(),
+                dst_page_ids.data_ptr(),
+                src_contiguous.data_ptr(),
+                num_shards,
+                num_pages,
+                num_layers,
+                full_page_bytes,
+                shard_bytes,
+                rank_stride_bytes,
+            )
+            self._check_launch_error("scatter_contiguous_to_paged")
+
+    def scatter_strided_to_paged(
+        self,
+        src_page_ptrs: torch.Tensor,
+        dst_index_tables: torch.Tensor,
+        region_meta: torch.Tensor,
+        page_tokens: int,
+        block_quota: int = 32,
+        num_shards: int = 1,
+        rank_stride_bytes: int = 0,
+    ) -> None:
+        _check(
+            src_page_ptrs.device.type == "npu"
+            and src_page_ptrs.is_contiguous()
+            and src_page_ptrs.dim() == 2
+            and _is_pointer_dtype(src_page_ptrs.dtype),
+            "src_page_ptrs must be a 2D contiguous int64/uint64 NPU tensor [num_pages, "
+            "num_regions]",
+        )
+        num_pages, num_regions = src_page_ptrs.shape
+        device = src_page_ptrs.device
+
+        _check(
+            dst_index_tables.device == device
+            and dst_index_tables.is_contiguous()
+            and dst_index_tables.dim() == 2
+            and dst_index_tables.dtype == torch.int64
+            and dst_index_tables.size(0) == num_regions
+            and dst_index_tables.size(1) == 2,
+            "dst_index_tables must be a 2D contiguous int64 NPU tensor [num_regions, 2]",
+        )
+        _check(
+            region_meta.device == device
+            and region_meta.is_contiguous()
+            and region_meta.dim() == 2
+            and region_meta.dtype == torch.int64
+            and region_meta.size(0) == num_regions
+            and region_meta.size(1) == 5,
+            "region_meta must be a 2D contiguous int64 NPU tensor [num_regions, 5]",
+        )
+        _check(
+            num_regions > 0
+            and page_tokens > 0
+            and block_quota > 0
+            and num_shards > 0
+            and (
+                num_shards == 1
+                or (rank_stride_bytes > 0 and rank_stride_bytes % _VEC8_ALIGN_BYTES == 0)
+            ),
+            "invalid scatter_strided_to_paged dimensions or shard configuration",
+        )
+        if num_pages == 0:
+            return
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, None)
+            block_dim = min(block_quota, num_pages * num_regions)
+            self._lib.rivus_ascend_scatter_strided_to_paged(
+                stream_ptr,
+                block_dim,
+                src_page_ptrs.data_ptr(),
+                dst_index_tables.data_ptr(),
+                region_meta.data_ptr(),
+                num_pages,
+                num_regions,
+                page_tokens,
+                num_shards,
+                rank_stride_bytes,
+            )
+            self._check_launch_error("scatter_strided_to_paged")
+
+    def signal_layer_pd_transfer_ready(
+        self,
+        host_progress: torch.Tensor,
+        layer_id: int,
+        stream: int | None = None,
+    ) -> None:
+        _check(
+            host_progress.device.type == "cpu"
+            and host_progress.is_contiguous()
+            and host_progress.dtype == torch.int32
+            and host_progress.numel() == 1
+            and host_progress.is_pinned(),
+            "host_progress must be a 1-element contiguous pinned CPU int32 tensor",
+        )
+        _check(0 < layer_id <= _INT32_MAX, "layer_id must fit in a positive int32")
+
+        active = infer_active_device()
+        device = active if active is not None and active.type == "npu" else torch.device("npu", 0)
+        tbl, scratch = self._get_signal_buffers(device)
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, stream)
+            if layer_id < _SIGNAL_TABLE_SIZE:
+                src_ptr = tbl.data_ptr() + layer_id * _SIGNAL_ELEM_BYTES
+            else:
+                src_ptr = self._get_signal_scratch_ptr(device, stream_ptr, scratch)
+                self._lib.rivus_ascend_write_u32(stream_ptr, src_ptr, layer_id)
+                self._check_launch_error("signal_layer_pd_transfer_ready(write_u32)")
+
+            rc = self._get_acl().aclrtMemcpyAsync(
+                host_progress.data_ptr(),
+                _SIGNAL_ELEM_BYTES,
+                src_ptr,
+                _SIGNAL_ELEM_BYTES,
+                _ACL_MEMCPY_DEVICE_TO_HOST,
+                stream_ptr,
+            )
+            _check(rc == 0, f"aclrtMemcpyAsync(D2H signal) failed with code {rc}")
+
+    def wait_doorbell(
+        self,
+        doorbell_hbm: torch.Tensor | int,
+        slot_idx: int,
+        target: int,
+        stream: int | None = None,
+    ) -> None:
+        if isinstance(doorbell_hbm, torch.Tensor):
+            _check(
+                doorbell_hbm.device.type == "npu"
+                and doorbell_hbm.is_contiguous()
+                and _is_pointer_dtype(doorbell_hbm.dtype),
+                "doorbell_hbm must be a contiguous int64/uint64 NPU tensor",
+            )
+            # Kernel reads a 32-byte aligned 4-slot uint64 block at (slot_idx & ~3).
+            _check(
+                0 <= slot_idx < doorbell_hbm.numel()
+                and ((slot_idx & ~3) + 4) <= doorbell_hbm.numel(),
+                f"slot_idx {slot_idx} requires 32B-aligned block ending at "
+                f"{(slot_idx & ~3) + 4} <= doorbell_hbm.numel() ({doorbell_hbm.numel()})",
+            )
+            gm_base = doorbell_hbm.data_ptr()
+            device = doorbell_hbm.device
+        else:
+            gm_base = int(doorbell_hbm)
+            _check(0 <= slot_idx <= _UINT64_MAX, "slot_idx must fit in uint64")
+            active = infer_active_device()
+            device = (
+                active if active is not None and active.type == "npu" else torch.device("npu", 0)
+            )
+        _check(
+            gm_base != 0 and gm_base % _DOORBELL_ALIGN_BYTES == 0,
+            "doorbell_hbm base pointer must be non-zero and 32-byte aligned",
+        )
+        _check(0 <= target <= _UINT64_MAX, "target must fit in uint64")
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, stream)
+            self._lib.rivus_ascend_wait_doorbell(stream_ptr, gm_base, slot_idx, target)
+            self._check_launch_error("wait_doorbell")
+
+    def _bind_symbols(self) -> None:
+        self._lib.rivus_ascend_gather_paged_to_contiguous.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        self._lib.rivus_ascend_scatter_contiguous_to_paged.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        self._lib.rivus_ascend_scatter_strided_to_paged.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        self._lib.rivus_ascend_wait_doorbell.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        self._lib.rivus_ascend_write_u32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+
+    def _npu_module(self, device: torch.device) -> Any:
+        if self._npu is None:
+            self._npu = device_module(device)
+        return self._npu
+
+    def _device_context(self, device: torch.device) -> Any:
+        mod = self._npu_module(device)
+        idx = int(device.index) if device.index is not None else 0
+        if mod.current_device() == idx:
+            return contextlib.nullcontext()
+        return mod.device(device)
+
+    def _resolve_stream(self, device: torch.device, stream: int | None) -> int:
+        if stream is not None:
+            return int(stream)
+        return stream_handle(self._npu_module(device).current_stream(device))
+
+    def _get_acl(self) -> ctypes.CDLL:
+        acl = self._acl
+        if acl is not None:
+            return acl
+        with self._state_lock:
+            acl = self._acl
+            if acl is not None:
+                return acl
+            acl = self._load_acl_cdll()
+            acl.aclrtMemcpyAsync.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            acl.aclrtMemcpyAsync.restype = ctypes.c_int
+            get_last_err = getattr(acl, "aclrtGetLastError", None)
+            if get_last_err is not None:
+                get_last_err.argtypes = [ctypes.c_int]
+                get_last_err.restype = ctypes.c_int
+                self._acl_get_last_error = get_last_err
+            self._acl = acl
+            return acl
+
+    @staticmethod
+    def _load_acl_cdll() -> ctypes.CDLL:
+        try:
+            return ctypes.CDLL("libascendcl.so")
+        except OSError:
+            for root in _ascend_roots():
+                for rel in (
+                    "lib64/libascendcl.so",
+                    "aarch64-linux/lib64/libascendcl.so",
+                    "x86_64-linux/lib64/libascendcl.so",
+                    "runtime/lib64/libascendcl.so",
+                ):
+                    cand = Path(root) / rel
+                    if cand.is_file():
+                        return ctypes.CDLL(str(cand))
+            raise
+
+    def _check_launch_error(self, op_name: str) -> None:
+        if self._acl is None:
+            self._get_acl()
+        fn = self._acl_get_last_error
+        if fn is None:
+            return
+        rc = fn(_ACL_RT_THREAD_LEVEL)
+        _check(rc == 0, f"{op_name} launch failed with ACL error {rc}")
+
+    def _get_signal_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        idx = int(device.index) if device.index is not None else 0
+        pair = self._signal_buffers.get(idx)
+        if pair is not None:
+            return pair
+        with self._state_lock:
+            pair = self._signal_buffers.get(idx)
+            if pair is not None:
+                return pair
+            mod = self._npu_module(device)
+            with self._device_context(device):
+                tbl = torch.arange(_SIGNAL_TABLE_SIZE, dtype=torch.int32, device=device)
+                scratch = torch.zeros(
+                    (_SIGNAL_SCRATCH_SLOTS, _SIGNAL_SCRATCH_STRIDE_ELEMS),
+                    dtype=torch.int32,
+                    device=device,
+                )
+                # Synchronize only the initialization stream so another stream blocked in
+                # wait_doorbell cannot deadlock on a device-wide synchronize().
+                mod.current_stream(device).synchronize()
+            pair = (tbl, scratch)
+            self._signal_buffers[idx] = pair
+            return pair
+
+    def _get_signal_scratch_ptr(
+        self, device: torch.device, stream_ptr: int, scratch: torch.Tensor
+    ) -> int:
+        idx = int(device.index) if device.index is not None else 0
+        key = (idx, stream_ptr)
+        slot = self._signal_stream_slots.get(key)
+        if slot is None:
+            with self._state_lock:
+                slot = self._signal_stream_slots.get(key)
+                if slot is None:
+                    nxt = self._signal_next_slot.get(idx, 0)
+                    slot = nxt % _SIGNAL_SCRATCH_SLOTS
+                    self._signal_next_slot[idx] = nxt + 1
+                    self._signal_stream_slots[key] = slot
+        return scratch.data_ptr() + slot * _SIGNAL_SCRATCH_STRIDE_ELEMS * _SIGNAL_ELEM_BYTES
