@@ -8,7 +8,7 @@ Drop-in external Prefix cache linker for SGLang's `UnifiedCacheLinker` interface
 
 ## Prerequisites
 
-- Build and install Rivus with Mooncake Transfer (NVIDIA) or Ascend URMA + Mooncake Transfer (Ascend 950DT); see [Build & Install](../../README.md#build--install).
+- Build and install Rivus with Mooncake Transfer (NVIDIA, `mooncake-transfer-engine`) or Ascend URMA + Mooncake Transfer (Ascend 950DT, `mooncake-transfer-engine-non-cuda`); see [Build & Install](../../README.md#build--install).
 - An SGLang installation providing the `UnifiedCacheLinker` external linker interface and a reachable `mooncake_master` service.
 
 ## Integration & Launch

@@ -23,7 +23,7 @@ Rivus exposes two Python entry points—use the transport directly with your own
 ### Requirements
 
 - Python >= 3.10, PyTorch with CUDA (NVIDIA) or `torch_npu` + CANN/UMDK (Huawei Ascend 950DT), `pybind11`, CMake >= 3.20, and a C++20 compiler.
-- **Optional (multi-node transfers & Store)**: unmodified upstream [Mooncake](https://github.com/kvcache-ai/Mooncake) (`mooncake-transfer-engine` and `mooncake-store`), and/or UMDK `liburma` on Ascend 950DT.
+- **Optional (multi-node transfers & Store)**: unmodified upstream [Mooncake](https://github.com/kvcache-ai/Mooncake) (`mooncake-transfer-engine` on CUDA, or `mooncake-transfer-engine-non-cuda` on Ascend / non-CUDA hosts), and/or UMDK `liburma` on Ascend 950DT.
 
 ### Install with a Coding Agent
 
