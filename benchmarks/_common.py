@@ -7,13 +7,19 @@ import os
 import socket
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
+
 from rivus import KVBuffer, KVPoolSpec, LoadSource, _C, create_ascend_urma_backend
-from rivus.device import device_module, dist_backend, infer_active_device
+from rivus.device import device_module, dist_backend, infer_active_device, probe_device_numa_node
 
 TILE_BYTES: int = 256
 
@@ -72,17 +78,30 @@ def resolve_nics(raw: str, world_size: int) -> list[str]:
     return parts[:world_size]
 
 
-def set_numa_affinity(rank: int, world_size: int) -> None:
-    """Best-effort bind a rank worker to its local NUMA half on dual-socket hosts."""
+def set_numa_affinity(
+    rank: int, world_size: int, device: torch.device | None = None
+) -> None:
+    """Bind a rank worker to its accelerator's local NUMA node CPUs (fallback: socket halves)."""
     try:
-        cpus = sorted(os.sched_getaffinity(0))
-        if len(cpus) < 2 or world_size <= 1:
+        allowed = sorted(os.sched_getaffinity(0))
+        if len(allowed) < 2:
             return
-        half = len(cpus) // 2
-        target = cpus[:half] if rank < (world_size + 1) // 2 else cpus[half:]
+        numa_node = probe_device_numa_node(device, device_index=rank)
+        if numa_node >= 0:
+            cpulist_path = Path(f"/sys/devices/system/node/node{numa_node}/cpulist")
+            if cpulist_path.is_file():
+                allowed_set = set(allowed)
+                node_cpus = [c for c in _parse_cpulist(cpulist_path.read_text()) if c in allowed_set]
+                if node_cpus:
+                    os.sched_setaffinity(0, node_cpus)
+                    return
+        if world_size <= 1:
+            return
+        half = len(allowed) // 2
+        target = allowed[:half] if rank < (world_size + 1) // 2 else allowed[half:]
         if target:
             os.sched_setaffinity(0, target)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -123,12 +142,15 @@ def init_dist_group(
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(dist_port)
     backend = dist_backend(device)
-    try:
-        dist.init_process_group(
-            backend=backend, rank=rank, world_size=world_size, device_id=device
-        )
-    except TypeError:
-        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    if device.type == "cuda":
+        try:
+            dist.init_process_group(
+                backend=backend, rank=rank, world_size=world_size, device_id=device
+            )
+            return dist.group.WORLD
+        except (TypeError, ValueError):
+            pass
+    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
     return dist.group.WORLD
 
 
@@ -337,3 +359,17 @@ def format_bytes(nbytes: int) -> str:
     if nbytes >= 1024**2:
         return f"{nbytes / (1024**2):.1f} MB"
     return f"{nbytes} B"
+
+
+def _parse_cpulist(raw: str) -> list[int]:
+    cpus: list[int] = []
+    for part in raw.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            cpus.extend(range(int(lo_s), int(hi_s) + 1))
+        else:
+            cpus.append(int(part))
+    return cpus
