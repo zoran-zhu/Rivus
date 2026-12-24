@@ -1,13 +1,13 @@
 ---
 name: code
-description: "Rivus C++, device kernels, Python package, examples, tools, and build files (include/, src/, python/, tests/, examples/, tools/, CMakeLists.txt, setup.py, pyproject.toml, .github/): read before writing or changing code, then check the change."
+description: "Rivus C++, device kernels, Python package, examples, benchmarks, and build files (include/, src/, python/, tests/, examples/, benchmarks/, CMakeLists.txt, setup.py, pyproject.toml, .github/): read before writing or changing code, then check the change."
 paths:
   - include/**
   - src/**
   - python/**
   - tests/**
   - examples/**
-  - tools/**
+  - benchmarks/**
   - .github/**
   - CMakeLists.txt
   - setup.py

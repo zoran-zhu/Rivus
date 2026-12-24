@@ -78,6 +78,6 @@ Wire these three hooks on `RivusDirectLinker` in SGLang's scheduler/model runner
 When combining Prefix caching with disaggregated Prefill/Decode serving, pass `linker.transport` into your PD transfer backend so Prefix loads, background offloads, and PD transfers share one transport and rate-controlled rail:
 
 - **Prefill**: register KV/aux memory with `transport.register_memory(...)`, publish per-layer readiness via `PDLayerSignal.publish(layer)`, and push layers over a request-scoped `transport.open_pd_session(...)`.
-- **Decode**: allocate a `PDReceivePool` via `transport.create_pd_receive_pool(...)`, reserve and bind pages before transfer, and restore (with automatic TP `AllGather` when `tp_sharded`) on completion.
+- **Decode**: allocate a `PDReceivePool` via `transport.create_pd_receive_pool(...)`, reserve and bind pages before transfer, and restore (with automatic collective `AllGather` in `sharded` mode) on completion.
 
 See [../standalone/local_demo.py](../standalone/local_demo.py) and [../standalone/distributed_demo.py](../standalone/distributed_demo.py) for complete runnable examples of this shared-transport Prefix + layer-wise PD flow.

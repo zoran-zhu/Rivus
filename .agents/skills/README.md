@@ -8,7 +8,7 @@ An area skill owns part of the repository. It tells an agent what to read before
 
 | Skill | Owns |
 |---|---|
-| [code](code/SKILL.md) | `include/`, `src/`, `python/`, `tests/`, `examples/`, `tools/`, `.github/`, `CMakeLists.txt`, `setup.py`, `pyproject.toml` |
+| [code](code/SKILL.md) | `include/`, `src/`, `python/`, `tests/`, `examples/`, `benchmarks/`, `.github/`, `CMakeLists.txt`, `setup.py`, `pyproject.toml` |
 | [docs](docs/SKILL.md) | `docs/`, `README.md` |
 
 A workflow skill acts on a pull request and uses the area skills.
@@ -18,6 +18,7 @@ A workflow skill acts on a pull request and uses the area skills.
 | [create-pr](create-pr/SKILL.md) | writes and lints a PR title and description after the area checks pass |
 | [review-pr](review-pr/SKILL.md) | reviews a PR, runs the check of every area it touches, and optionally posts a GitHub review |
 | [code-aesthetic-review](code-aesthetic-review/SKILL.md) | audits code style, naming consistency, redundant logic, and module boundaries against classic standards and Rivus patterns |
+| [bench-dataplane](bench-dataplane/SKILL.md) | runs Rivus's lightweight, platform-agnostic 1-node/2-node core data-plane benchmark comparing Pure L1 vs Rivus across standard shapes and sharding modes |
 
 ## The area skill contract
 

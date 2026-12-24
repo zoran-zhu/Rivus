@@ -50,7 +50,7 @@ REMOVED_DEF_RE = re.compile(
     r"^-\s*(?:async\s+)?(?:def|class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 SCRIPT_REF_RE = re.compile(
-    r"\b(?:tools/[A-Za-z0-9_/-]+\.(?:py|sh)|examples/[A-Za-z0-9_/-]+\.(?:py|sh))\b"
+    r"\b(?:benchmarks/[A-Za-z0-9_/-]+\.(?:py|sh)|examples/[A-Za-z0-9_/-]+\.(?:py|sh))\b"
 )
 ENV_VAR_RE = re.compile(r"\b((?:RIVUS|MC|MOONCAKE)_[A-Z0-9_]{2,})\b")
 IGNORE_SYMBOLS = frozenset(
@@ -190,7 +190,7 @@ def _scan_tooling_signals(
     tooling_files = sorted(
         f
         for f in changed_files
-        if f.startswith((".github/", "tools/"))
+        if f.startswith((".github/", "benchmarks/"))
         or f in ("CMakeLists.txt", "setup.py", "pyproject.toml")
         or f.endswith(".sh")
     )
@@ -314,7 +314,7 @@ def _classify_file(path: str) -> str:
         return "shared_infra"
     if path.startswith(".github/"):
         return "workflows_install"
-    if path.startswith(("include/", "src/", "python/", "examples/", "tools/")):
+    if path.startswith(("include/", "src/", "python/", "examples/", "benchmarks/")):
         return "feature_code"
     return "other"
 

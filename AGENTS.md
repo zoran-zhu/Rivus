@@ -25,7 +25,7 @@ python3 .agents/skills/route.py check
 
 1. **Zero upstream Mooncake modifications**: depend only on unmodified official `mooncake-transfer-engine` and `mooncake-store` APIs.
 2. **Zero inference-engine coupling in core**: `include/`, `src/`, and `python/rivus/` never import `sglang`, `vllm`, or `tvm::ffi`. Engine integrations live under `examples/`.
-3. **Single-rank core**: `TransportRuntime` and `RivusTransport` are single-rank; `tp_group` is optional and used only for data-plane NCCL `AllGather` in `tp_sharded` / PD restore paths.
+3. **Single-rank core**: `TransportRuntime` and `RivusTransport` are single-rank; `tp_group` is optional and used only for data-plane collective `AllGather` in `sharded` prefix / PD restore paths.
 4. **Layer-agnostic device kernels**: `src/kernels/cuda/kv_ops.cu` (and future device kernels under `src/kernels/`) contains pure memory/address primitives (`gather_paged_to_contiguous`, `scatter_contiguous_to_paged`, `scatter_strided_to_paged`, `signal_layer_pd_transfer_ready`); non-kernel `include/` and `src/` sources stay pure C++20 without PyTorch or CUDA dependencies.
 
 ## Engineering & Review Principles

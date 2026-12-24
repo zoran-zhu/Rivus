@@ -14,7 +14,7 @@ This file captures the architectural invariants and engineering patterns that ke
 ## 2. Single-Rank Core & Optional TP Group
 
 - **Control-plane TP sync belongs to the inference engine**: `RivusCache` and `RivusTransport` do not create gloo process groups to synchronize lookup hit lengths or offload completions across TP ranks.
-- **Data-plane `tp_group` is opt-in**: only passed when `tp_sharded` (or TP-sharded PD) needs NCCL/HCCL `AllGather` reconstruction.
+- **Data-plane `tp_group` is opt-in**: only passed when `sharded` transfer mode (prefix or PD) needs NCCL/HCCL `AllGather` reconstruction.
 
 ## 3. Resource Ownership & DMA Drain Safety
 

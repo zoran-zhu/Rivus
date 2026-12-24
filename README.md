@@ -82,6 +82,18 @@ Explore the included examples:
 - [Standalone Demos](examples/standalone/README.md): single-GPU quickstart (`local_demo.py`) and multi-node RDMA/TCP transfer demo (`distributed_demo.py`).
 - [SGLang Integration](examples/sglang/README.md): drop-in `RivusDirectLinker` implementing SGLang's external cache linker interface.
 
+## Benchmarks
+
+Run lightweight, model-free benchmarks on 1 node (local CPU DRAM -> all local GPUs/NPUs) or 2 nodes (remote CPU DRAM via `--serve <SOURCE_IP>` and `--source <SOURCE_IP>`):
+
+```bash
+# Pure CPU->device transport bandwidth across payload sizes and fragment granularities
+python3 benchmarks/kvload_throughput.py
+
+# Layer-wise forward compute + KV load overlap (Pure GPU vs Rivus)
+python3 benchmarks/layerwise_forward.py
+```
+
 ## Testing
 
 ```bash
