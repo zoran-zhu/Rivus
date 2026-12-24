@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from rivus.store_client import PeerEndpoint, ReplicaLocation
+
 if TYPE_CHECKING:
     import torch
 
@@ -90,30 +92,6 @@ class MooncakeStoreConfig:
         }
         kwargs = {k: fn(data[k]) for k, fn in converters.items() if k in data}
         return cls(**kwargs)
-
-
-@dataclass(frozen=True)
-class PeerEndpoint:
-    """Resolved Rivus RPC endpoint, process epoch, and data-plane endpoint for one Mooncake peer."""
-
-    transport_endpoint: str
-    rpc_addr: str
-    epoch_hi: int
-    epoch_lo: int
-    data_endpoint: str = ""
-
-    def __post_init__(self) -> None:
-        if not self.data_endpoint:
-            object.__setattr__(self, "data_endpoint", self.transport_endpoint)
-
-
-@dataclass(frozen=True)
-class ReplicaLocation:
-    """One complete in-memory Mooncake replica (transport endpoint + host virtual address)."""
-
-    transport_endpoint: str
-    buffer_address: int
-    size_bytes: int
 
 
 class MooncakeStoreClient:

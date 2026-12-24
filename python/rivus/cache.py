@@ -1,4 +1,4 @@
-"""Turnkey single-rank KV cache facade over RivusTransport and official Mooncake Store."""
+"""Turnkey single-rank KV cache facade over RivusTransport and a pluggable StoreClient."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import threading
 import weakref
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import torch
@@ -19,41 +19,67 @@ from rivus.kv_spec import KVPoolSpec, compute_shard_bytes, normalize_pool_map
 from rivus.mooncake_store import (
     MooncakeStoreClient,
     MooncakeStoreConfig,
-    ReplicaLocation,
     format_host_port,
     split_host_port,
 )
 from rivus.offload import OffloadHandle, PageOffloader
-from rivus.page_packer import PackedPageLayout, PagePacker, compute_packed_page_layout
+from rivus.page_packer import (
+    PackedPageLayout,
+    PagePacker,
+    compute_packed_page_layout,
+    resolve_pool_pack_pages,
+)
 from rivus.prefix_load import LoadHandle, LoadSource, RingConfig
 from rivus.rate_policy import ForwardBatchMeta, RatePolicy
+from rivus.store_client import ReplicaLease, ReplicaLocation, StoreClient
 from rivus.transport import RivusTransport
 
 logger = logging.getLogger(__name__)
 
+HitPolicy = Literal["all_pages", "trailing_pages"]
+_VALID_HIT_POLICIES: frozenset[str] = frozenset({"all_pages", "trailing_pages"})
+
 
 @dataclass(frozen=True)
 class LoadRequest:
-    """One prefix-load request with TP-agreed hit length and destination token indices."""
+    """One prefix-load request specifying either contiguous ``hit_pages`` or exact per-pool ``keys``."""
 
     request_id: str
-    hit_pages: int
-    dst_token_indices: torch.Tensor | dict[str, torch.Tensor]
+    hit_pages: int | None = None
+    dst_token_indices: torch.Tensor | dict[str, torch.Tensor] = field(default_factory=dict)
+    keys: Sequence[str] | dict[str, Sequence[str]] | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id:
             raise ValueError("LoadRequest.request_id must not be empty")
-        if self.hit_pages < 0:
+        if (self.hit_pages is None) == (self.keys is None):
+            raise ValueError("LoadRequest requires exactly one of hit_pages or keys")
+        if self.hit_pages is not None and self.hit_pages < 0:
             raise ValueError(f"LoadRequest.hit_pages must be non-negative, got {self.hit_pages}")
+
+    @classmethod
+    def from_keys(
+        cls,
+        request_id: str,
+        keys: Sequence[str] | dict[str, Sequence[str]],
+        dst_token_indices: torch.Tensor | dict[str, torch.Tensor],
+    ) -> LoadRequest:
+        """Build a ``LoadRequest`` from explicit per-pool keys (hybrid or sparse loads)."""
+        return cls(
+            request_id=request_id,
+            hit_pages=None,
+            dst_token_indices=dst_token_indices,
+            keys=keys,
+        )
 
 
 class RivusCache:
-    """Single-rank Prefix KV cache facade backed by official Mooncake Store and RivusTransport."""
+    """Single-rank Prefix KV cache facade over ``RivusTransport`` and a pluggable ``StoreClient``."""
 
     def __init__(
         self,
         pools: list[KVPoolSpec],
-        store_config: MooncakeStoreConfig,
+        store_config: MooncakeStoreConfig | None = None,
         nic: str = "",
         *,
         namespace: str = "",
@@ -67,11 +93,13 @@ class RivusCache:
         rpc_port: int = 0,
         packer_max_pages: int = 64,
         max_queued_offloads: int = 64,
-        store_client: MooncakeStoreClient | None = None,
+        store_client: StoreClient | None = None,
         transport: RivusTransport | None = None,
     ) -> None:
         if not pools:
             raise ValueError("RivusCache requires at least one KVPoolSpec")
+        if store_client is None and store_config is None:
+            raise ValueError("RivusCache requires store_config when store_client is not provided")
         if packer_max_pages <= 0 or max_queued_offloads <= 0:
             raise ValueError("packer_max_pages and max_queued_offloads must be positive")
         if backend is not None and transport is not None:
@@ -119,7 +147,11 @@ class RivusCache:
         self._namespace = _compute_layout_namespace(self._pools, self._tp_size, namespace)
 
         self._store_config = getattr(store_client, "config", None) or store_config
-        prefer_local_setting = self._store_config.prefer_local
+        prefer_local_setting: bool | Literal["auto"] = (
+            getattr(self._store_config, "prefer_local", "auto")
+            if self._store_config is not None
+            else "auto"
+        )
         self._pool_meta: dict[str, _PoolLayoutMeta] = {}
         for idx, pool in enumerate(self._pools):
             if pool.name in self._pool_meta:
@@ -134,7 +166,7 @@ class RivusCache:
         self._published_peer = False
         self._closed = False
         self._close_lock = threading.Lock()
-        self._store_client: MooncakeStoreClient | None = None
+        self._store_client: StoreClient | None = None
         self._transport: RivusTransport | None = None
         self._offload_packer: PagePacker | None = None
         self._offloader: PageOffloader | None = None
@@ -146,6 +178,9 @@ class RivusCache:
         self._handle_endpoints: weakref.WeakKeyDictionary[
             LoadHandle, list[tuple[str, str, str]]
         ] = weakref.WeakKeyDictionary()
+        # Strong refs keep in-flight handles/leases reachable by close() even if LoadHandle is dropped.
+        self._active_handles: set[LoadHandle] = set()
+        self._handle_leases: dict[LoadHandle, list[ReplicaLease]] = {}
 
         try:
             self._lookup_executor = ThreadPoolExecutor(
@@ -162,11 +197,11 @@ class RivusCache:
                 runtime_config = profile.runtime
 
             pool_device = pools[0].device if is_accelerator(pools[0].device) else None
-            self._store_client = (
-                store_client
-                if store_client is not None
-                else MooncakeStoreClient(store_config, device=pool_device)
-            )
+            if store_client is not None:
+                self._store_client = store_client
+            else:
+                assert store_config is not None
+                self._store_client = MooncakeStoreClient(store_config, device=pool_device)
             self._transport = (
                 transport
                 if transport is not None
@@ -175,7 +210,9 @@ class RivusCache:
                     nic=nic,
                     backend=backend,
                     transfer_engine=(
-                        None if backend is not None else self._store_client.transfer_engine
+                        None
+                        if backend is not None
+                        else getattr(self._store_client, "transfer_engine", None)
                     ),
                     rpc_host=rpc_host,
                     rpc_port=rpc_port,
@@ -211,7 +248,11 @@ class RivusCache:
                 advertised_host = (
                     data_host
                     or split_host_port(self._store_client.transport_endpoint)[0]
-                    or self._store_config.local_hostname
+                    or (
+                        getattr(self._store_config, "local_hostname", "")
+                        if self._store_config is not None
+                        else ""
+                    )
                 )
                 rewrite_loopback = self._transport.rpc_bind_host in ("", "0.0.0.0", "::")
                 advertised_addr = self._advertised_rpc_addr(
@@ -228,25 +269,39 @@ class RivusCache:
                 self._published_peer = True
 
             if self._decoupled_backend:
+                reg_host = getattr(self._store_client, "register_host_buffer", None)
+                unreg_host = getattr(self._store_client, "unregister_host_buffer", None)
                 self._offload_packer = PagePacker(
                     self._pools,
                     tp_size=self._tp_size,
                     tp_rank=self._tp_rank,
                     max_pages=self._packer_max_pages,
                     host_staging=True,
-                    register_memory=self._store_client.register_host_buffer,
-                    unregister_memory=self._store_client.unregister_host_buffer,
+                    register_memory=reg_host if callable(reg_host) else None,
+                    unregister_memory=unreg_host if callable(unreg_host) else None,
                 )
                 pack_pages_fn = self._offload_packer.pack_pages
+                max_pages_per_pool = {
+                    pool.name: self._offload_packer.pool_max_pages(pool.name)
+                    for pool in self._pools
+                }
             else:
                 pack_pages_fn = self._transport.pack_pages
-
+                tx_pool_cap = getattr(self._transport, "packer_pool_max_pages", None)
+                max_pages_per_pool = {
+                    pool.name: (
+                        min(self._packer_max_pages, tx_pool_cap(pool.name))
+                        if callable(tx_pool_cap)
+                        else resolve_pool_pack_pages(pool, self._tp_size, self._packer_max_pages)
+                    )
+                    for pool in self._pools
+                }
             self._offloader = PageOffloader(
                 {pool.name: pool.device for pool in self._pools},
                 pack_pages=pack_pages_fn,
                 put_pages=self._put_pages,
                 available_bytes_per_sec=self._transport.remaining_bandwidth,
-                max_pages_per_chunk=self._packer_max_pages,
+                max_pages_per_chunk=max_pages_per_pool,
                 max_queued_offloads=max_queued_offloads,
             )
         except Exception:
@@ -259,7 +314,7 @@ class RivusCache:
         return self._transport
 
     @property
-    def store_client(self) -> MooncakeStoreClient:
+    def store_client(self) -> StoreClient:
         assert self._store_client is not None
         return self._store_client
 
@@ -268,7 +323,7 @@ class RivusCache:
         return self._namespace
 
     def format_key(self, pool_name: str, page_key: str) -> str:
-        """Build the scoped Mooncake object key for one page."""
+        """Build the scoped store object key for one page."""
         meta = self._pool_meta.get(pool_name)
         if meta is None:
             raise KeyError(f"unknown pool {pool_name!r}")
@@ -278,68 +333,102 @@ class RivusCache:
         self,
         request_id: str,
         keys: Sequence[str] | dict[str, Sequence[str]],
-    ) -> int:
-        """Check contiguous prefix existence and prefetch hit replica descriptors asynchronously."""
+        *,
+        hit_policies: dict[str, HitPolicy] | None = None,
+        trailing_windows: dict[str, int] | None = None,
+    ) -> list[int]:
+        """Return sorted 1-indexed restorable prefix boundaries and prefetch hit replicas.
+
+        Pools default to ``"all_pages"`` (contiguous ``[0, L)`` must exist). Setting a pool to
+        ``"trailing_pages"`` requires only its trailing window at boundary ``L`` (or all supplied
+        keys at the full prefix end when fewer keys than the prefix length are provided); requests
+        looked up with ``"trailing_pages"`` must pass explicit ``LoadRequest.keys`` to ``start_load``.
+        """
         self._ensure_open()
         if not request_id:
             raise ValueError("request_id must not be empty")
         keys_by_pool = normalize_pool_map(self._pool_names, keys, context="lookup keys")
 
+        valid_pools = set(self._pool_names)
+        if hit_policies is not None:
+            unknown = sorted(set(hit_policies) - valid_pools)
+            if unknown:
+                raise KeyError(f"unknown pool(s) in hit_policies: {unknown}")
+        if trailing_windows is not None:
+            unknown = sorted(set(trailing_windows) - valid_pools)
+            if unknown:
+                raise KeyError(f"unknown pool(s) in trailing_windows: {unknown}")
+
+        policies: dict[str, HitPolicy] = {}
+        windows: dict[str, int] = {}
+        for pool_name in self._pool_names:
+            pol = (hit_policies or {}).get(pool_name, "all_pages")
+            if pol not in _VALID_HIT_POLICIES:
+                raise ValueError(
+                    f"invalid hit_policy {pol!r} for pool {pool_name!r}; "
+                    f"expected one of {sorted(_VALID_HIT_POLICIES)}"
+                )
+            win = int((trailing_windows or {}).get(pool_name, 1))
+            if win <= 0:
+                raise ValueError(
+                    f"trailing window for pool {pool_name!r} must be positive, got {win}"
+                )
+            policies[pool_name] = pol
+            windows[pool_name] = win
+
         scoped_by_pool: dict[str, list[str]] = {}
         all_scoped: list[str] = []
-        for pool_name, raw_keys in keys_by_pool.items():
-            scoped = [self.format_key(pool_name, k) for k in raw_keys]
+        for pool_name in self._pool_names:
+            scoped = [self.format_key(pool_name, k) for k in keys_by_pool[pool_name]]
             scoped_by_pool[pool_name] = scoped
             all_scoped.extend(scoped)
 
         assert self._store_client is not None
         exists_flags = self._store_client.batch_exists(all_scoped)
 
-        hit_pages: int | None = None
+        flags_by_pool: dict[str, list[bool]] = {}
         offset = 0
-        for scoped in scoped_by_pool.values():
-            pool_flags = exists_flags[offset : offset + len(scoped)]
-            offset += len(scoped)
-            pool_hits = 0
-            for present in pool_flags:
-                if not present:
-                    break
-                pool_hits += 1
-            hit_pages = pool_hits if hit_pages is None else min(hit_pages, pool_hits)
-        hit_pages = hit_pages or 0
+        for pool_name in self._pool_names:
+            n = len(scoped_by_pool[pool_name])
+            flags_by_pool[pool_name] = exists_flags[offset : offset + n]
+            offset += n
+
+        boundaries, hit_keys_by_pool = _compute_restorable_boundaries(
+            self._pool_names,
+            scoped_by_pool,
+            flags_by_pool,
+            policies,
+            windows,
+        )
+        max_hit = boundaries[-1] if boundaries else 0
+        requires_explicit_keys = any(p == "trailing_pages" for p in policies.values())
 
         with self._lookup_lock:
             if self._closed or self._lookup_executor is None:
                 raise RuntimeError("RivusCache is closed")
             old_pending = self._pending_lookups.pop(request_id, None)
             if old_pending is not None:
-                # Cancel any superseded lookup before enqueuing the replacement on the
-                # single-worker executor so the worker does not start stale work first.
-                old_pending.replicas_future.cancel()
-            if hit_pages > 0:
-                hit_keys_by_pool = {
-                    pool_name: scoped_by_pool[pool_name][:hit_pages]
-                    for pool_name in self._pool_names
-                }
+                # Cancel stale work before enqueuing so the single lookup worker skips it.
+                _discard_pending_lookup(old_pending)
+            if max_hit > 0:
                 hit_scoped = [
-                    key for pool_keys in hit_keys_by_pool.values() for key in pool_keys
+                    key for pool_name in self._pool_names for key in hit_keys_by_pool[pool_name]
                 ]
-                # Fetch replica descriptors for hit pages in the background so this RPC
-                # overlaps with engine request setup and avoids querying missed tail keys.
-                fut = self._lookup_executor.submit(self._store_client.lookup_replicas, hit_scoped)
+                fut = self._lookup_executor.submit(self._acquire_replicas, hit_scoped)
                 self._pending_lookups[request_id] = _PendingLookup(
-                    hit_pages=hit_pages,
+                    max_boundary=max_hit,
+                    requires_explicit_keys=requires_explicit_keys,
                     hit_keys_by_pool=hit_keys_by_pool,
                     replicas_future=fut,
                 )
-        return hit_pages
+        return boundaries
 
     def cancel_lookup(self, request_id: str) -> None:
-        """Discard stashed lookup state for a request that will not be loaded."""
+        """Discard stashed lookup state (and release any acquired lease) for an aborted request."""
         with self._lookup_lock:
             pending = self._pending_lookups.pop(request_id, None)
         if pending is not None:
-            pending.replicas_future.cancel()
+            _discard_pending_lookup(pending)
 
     def start_load(
         self,
@@ -353,16 +442,36 @@ class RivusCache:
 
         assert self._store_client is not None and self._transport is not None
 
-        # Validate request IDs and destination indices before mutating stashed lookups.
+        # Validate request IDs, optional exact keys, and destination indices before popping state.
         seen_ids: set[str] = set()
-        active_reqs: list[tuple[LoadRequest, dict[str, torch.Tensor]]] = []
+        active_reqs: list[
+            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[str]] | None]
+        ] = []
+        zero_req_ids: set[str] = set()
         pool_devices: dict[str, torch.device] = {}
         for req in requests:
             if req.request_id in seen_ids:
                 raise ValueError(f"duplicate request_id {req.request_id!r} in start_load")
             seen_ids.add(req.request_id)
-            if req.hit_pages == 0:
+
+            scoped_req_keys: dict[str, list[str]] | None = None
+            if req.keys is not None:
+                raw_keys_map = normalize_pool_map(
+                    self._pool_names,
+                    req.keys,
+                    context=f"request {req.request_id!r} keys",
+                )
+                scoped_req_keys = {
+                    pool_name: [self.format_key(pool_name, k) for k in raw_keys_map[pool_name]]
+                    for pool_name in self._pool_names
+                }
+                if not any(scoped_req_keys.values()):
+                    zero_req_ids.add(req.request_id)
+                    continue
+            elif req.hit_pages == 0:
+                zero_req_ids.add(req.request_id)
                 continue
+
             norm_indices = normalize_pool_map(
                 self._pool_names,
                 req.dst_token_indices,
@@ -384,55 +493,90 @@ class RivusCache:
                         f"request {req.request_id!r} pool {pool.name!r} dst_token_indices device "
                         f"({idx_tensor.device}) does not match earlier request device ({prev_dev})"
                     )
-                expected_tokens = req.hit_pages * pool.page_tokens
+                expected_pages = (
+                    len(scoped_req_keys[pool.name])
+                    if scoped_req_keys is not None
+                    else int(req.hit_pages)  # type: ignore[arg-type]
+                )
+                expected_tokens = expected_pages * pool.page_tokens
                 if int(idx_tensor.numel()) != expected_tokens:
                     raise ValueError(
                         f"request {req.request_id!r} pool {pool.name!r} dst_token_indices length "
-                        f"({idx_tensor.numel()}) != hit_pages * page_tokens ({expected_tokens})"
+                        f"({idx_tensor.numel()}) != expected_pages * page_tokens "
+                        f"({expected_tokens})"
                     )
-            active_reqs.append((req, norm_indices))
+            active_reqs.append((req, norm_indices, scoped_req_keys))
 
-        # Validate lookup availability and atomically pop all requests (including hit_pages == 0).
-        popped_active: list[tuple[LoadRequest, dict[str, torch.Tensor], _PendingLookup]] = []
+        # Validate lookup availability and atomically pop all requests (including 0-hit ones).
+        popped_active: list[
+            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[str]] | None, _PendingLookup]
+        ] = []
         discarded_pending: list[_PendingLookup] = []
         with self._lookup_lock:
-            for req, norm_indices in active_reqs:
+            if self._closed:
+                raise RuntimeError("RivusCache is closed")
+            for req, norm_indices, scoped_req_keys in active_reqs:
                 pending = self._pending_lookups.get(req.request_id)
                 if pending is None:
                     raise KeyError(f"no stashed lookup for request_id {req.request_id!r}")
-                if pending.hit_pages < req.hit_pages:
-                    raise ValueError(
-                        f"request {req.request_id!r} hit_pages ({req.hit_pages}) exceeds "
-                        f"looked-up pages ({pending.hit_pages})"
-                    )
-                popped_active.append((req, norm_indices, pending))
+                if scoped_req_keys is None:
+                    if pending.requires_explicit_keys:
+                        raise ValueError(
+                            f"request {req.request_id!r} used trailing_pages lookup and "
+                            "requires explicit LoadRequest.keys"
+                        )
+                    assert req.hit_pages is not None
+                    if pending.max_boundary < req.hit_pages:
+                        raise ValueError(
+                            f"request {req.request_id!r} hit_pages ({req.hit_pages}) exceeds "
+                            f"looked-up pages ({pending.max_boundary})"
+                        )
+                popped_active.append((req, norm_indices, scoped_req_keys, pending))
             for req in requests:
                 removed = self._pending_lookups.pop(req.request_id, None)
-                if removed is not None and req.hit_pages == 0:
+                if removed is not None and req.request_id in zero_req_ids:
                     discarded_pending.append(removed)
 
         for pending in discarded_pending:
-            pending.replicas_future.cancel()
+            _discard_pending_lookup(pending)
 
         if not popped_active:
-            raise ValueError("all LoadRequests have hit_pages == 0")
+            raise ValueError("all LoadRequests have zero pages to load")
 
-        stashed = self._resolve_pending_replicas(popped_active)
+        stashed, acquired_leases = self._resolve_pending_replicas(popped_active)
 
-        dst_indices_lists: dict[str, list[torch.Tensor]] = {p.name: [] for p in self._pools}
-        for _, norm_indices, _ in stashed:
-            for pool in self._pools:
-                dst_indices_lists[pool.name].append(norm_indices[pool.name])
-        merged_dst_indices = {
-            name: (tensors[0] if len(tensors) == 1 else torch.cat(tensors))
-            for name, tensors in dst_indices_lists.items()
-        }
+        try:
+            dst_indices_lists: dict[str, list[torch.Tensor]] = {p.name: [] for p in self._pools}
+            for _, norm_indices, _ in stashed:
+                for pool in self._pools:
+                    dst_indices_lists[pool.name].append(norm_indices[pool.name])
+            merged_dst_indices = {
+                name: (tensors[0] if len(tensors) == 1 else torch.cat(tensors))
+                for name, tensors in dst_indices_lists.items()
+            }
 
-        load_sources, remote_peers = self._build_load_sources(stashed)
-        handle = self._transport.start_load(load_sources, merged_dst_indices, batch_meta)
-        if remote_peers:
-            with self._lookup_lock:
-                self._handle_endpoints[handle] = remote_peers
+            load_sources, remote_peers = self._build_load_sources(stashed)
+            handle = self._transport.start_load(load_sources, merged_dst_indices, batch_meta)
+        except BaseException:
+            for lease in acquired_leases:
+                _release_lease_best_effort(lease)
+            raise
+
+        closed_during_start = False
+        with self._lookup_lock:
+            if self._closed:
+                closed_during_start = True
+            else:
+                self._active_handles.add(handle)
+                if remote_peers:
+                    self._handle_endpoints[handle] = remote_peers
+                if acquired_leases:
+                    self._handle_leases[handle] = acquired_leases
+        if closed_during_start:
+            _drain_handle_best_effort(self._transport, handle)
+            for lease in acquired_leases:
+                _release_lease_best_effort(lease)
+            raise RuntimeError("RivusCache is closed")
         return handle
 
     def wait_layer(self, handle: LoadHandle, layer: int) -> None:
@@ -455,7 +599,7 @@ class RivusCache:
             self._transport.cancel_load(handle)
 
     def finish_load(self, handle: LoadHandle) -> None:
-        """Drain an in-flight load and recover stale peers when open (safe after ``close()``)."""
+        """Drain an in-flight load, release leases, and recover stale peers (safe after close)."""
         if self._transport is None:
             return
         try:
@@ -465,7 +609,11 @@ class RivusCache:
             raise
         finally:
             with self._lookup_lock:
+                self._active_handles.discard(handle)
                 self._handle_endpoints.pop(handle, None)
+                leases = self._handle_leases.pop(handle, ())
+            for lease in leases:
+                _release_lease_best_effort(lease)
 
     def on_first_layer_begin(
         self, handle: LoadHandle, batch_meta: ForwardBatchMeta | None = None
@@ -486,7 +634,7 @@ class RivusCache:
         src_page_ids: torch.Tensor,
         ready_event: DeviceEvent | None = None,
     ) -> OffloadHandle:
-        """Enqueue an asynchronous staged offload (device or pinned host) into Mooncake Store."""
+        """Enqueue an asynchronous staged offload (device or pinned host) into the store."""
         self._ensure_open()
         offloader = self._offloader
         if offloader is None:
@@ -495,7 +643,7 @@ class RivusCache:
         return offloader.submit(pool_name, scoped_keys, src_page_ids, ready_event)
 
     def close(self) -> None:
-        """Drain queued offloads, then close owned packer, transport, and Mooncake store client."""
+        """Drain queued offloads, release active leases, and close owned transport/store client."""
         with self._close_lock:
             if self._closed:
                 return
@@ -515,9 +663,15 @@ class RivusCache:
             pending_lookups = list(self._pending_lookups.values())
             self._pending_lookups.clear()
             self._handle_endpoints.clear()
+            active_handles = list(self._active_handles)
+            self._active_handles.clear()
+            active_leases = [
+                lease for lease_list in self._handle_leases.values() for lease in lease_list
+            ]
+            self._handle_leases.clear()
 
         for pending in pending_lookups:
-            pending.replicas_future.cancel()
+            _discard_pending_lookup(pending)
 
         first_error: Exception | None = None
         steps = []
@@ -527,6 +681,14 @@ class RivusCache:
             steps.append(offloader.close)
         if offload_packer is not None:
             steps.append(offload_packer.close)
+        needs_borrowed_drain = bool(
+            active_leases or registered_regions or self._owns_store_client
+        )
+        if not self._owns_transport and self._transport is not None and needs_borrowed_drain:
+            for handle in active_handles:
+                steps.append(
+                    lambda h=handle, tx=self._transport: _drain_handle_best_effort(tx, h)
+                )
         if published_peer and not self._owns_store_client and self._store_client is not None:
             unpub_fn = getattr(self._store_client, "unpublish_peer", None)
             if callable(unpub_fn):
@@ -538,6 +700,8 @@ class RivusCache:
                     steps.append(lambda b=base, fn=unreg_fn: fn(b))
         if self._owns_transport and self._transport is not None:
             steps.append(self._transport.close)
+        for lease in active_leases:
+            steps.append(lambda ls=lease: _release_lease_best_effort(ls))
         if self._owns_store_client and self._store_client is not None:
             steps.append(self._store_client.close)
         for step in steps:
@@ -589,7 +753,11 @@ class RivusCache:
             if callable(list_fn):
                 candidates.extend(list_fn())
         if not candidates:
-            if discover_from_store and self._store_config.global_segment_size > 0:
+            if (
+                discover_from_store
+                and self._store_config is not None
+                and getattr(self._store_config, "global_segment_size", 0) > 0
+            ):
                 logger.warning(
                     "RivusCache: decoupled backend discovered no local Mooncake Store CPU "
                     "segments; build with RIVUS_WITH_MOONCAKE_TRANSFER=ON or pass "
@@ -650,23 +818,46 @@ class RivusCache:
         self._cached_layer_layouts = layer_layouts
         return layer_layouts
 
+    def _acquire_replicas(
+        self, scoped_keys: list[str]
+    ) -> tuple[dict[str, ReplicaLocation], ReplicaLease | None]:
+        assert self._store_client is not None
+        acquire_fn = getattr(self._store_client, "acquire_replicas", None)
+        if callable(acquire_fn):
+            replicas, lease = acquire_fn(scoped_keys)
+            return replicas, lease
+        return self._store_client.lookup_replicas(scoped_keys), None
+
     def _resolve_pending_replicas(
         self,
-        popped_active: list[tuple[LoadRequest, dict[str, torch.Tensor], _PendingLookup]],
-    ) -> list[tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]]:
+        popped_active: list[
+            tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[str]] | None, _PendingLookup]
+        ],
+    ) -> tuple[
+        list[tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]],
+        list[ReplicaLease],
+    ]:
         stashed: list[
             tuple[LoadRequest, dict[str, torch.Tensor], dict[str, list[ReplicaLocation]]]
         ] = []
+        acquired_leases: list[ReplicaLease] = []
+        resolved_count = 0
         try:
-            for req, norm_indices, pending in popped_active:
-                replicas = pending.replicas_future.result()
+            for req, norm_indices, scoped_req_keys, pending in popped_active:
+                replicas, lease = pending.replicas_future.result()
+                resolved_count += 1
+                if lease is not None:
+                    acquired_leases.append(lease)
                 locs_by_pool: dict[str, list[ReplicaLocation]] = {}
                 for pool in self._pools:
                     expected_bytes = self._pool_meta[pool.name].page_object_bytes
+                    pool_keys = (
+                        scoped_req_keys[pool.name]
+                        if scoped_req_keys is not None
+                        else pending.hit_keys_by_pool[pool.name][: req.hit_pages]
+                    )
                     pool_locs: list[ReplicaLocation] = []
-                    for page_idx, skey in enumerate(
-                        pending.hit_keys_by_pool[pool.name][: req.hit_pages]
-                    ):
+                    for page_idx, skey in enumerate(pool_keys):
                         loc = replicas.get(skey)
                         if loc is None or loc.size_bytes != expected_bytes:
                             actual = None if loc is None else loc.size_bytes
@@ -679,10 +870,12 @@ class RivusCache:
                     locs_by_pool[pool.name] = pool_locs
                 stashed.append((req, norm_indices, locs_by_pool))
         except BaseException:
-            for _, _, pending in popped_active:
-                pending.replicas_future.cancel()
+            for lease in acquired_leases:
+                _release_lease_best_effort(lease)
+            for _, _, _, pending in popped_active[resolved_count:]:
+                _discard_pending_lookup(pending)
             raise
-        return stashed
+        return stashed, acquired_leases
 
     def _build_load_sources(
         self,
@@ -695,18 +888,20 @@ class RivusCache:
         assert self._store_client is not None and self._transport is not None
         num_pools = len(self._pools)
         per_endpoint: dict[str, tuple[list[list[int]], dict[int, list[int]]]] = {}
-        page_cursor = 0
-        for req, _, locs in stashed:
+        page_cursors = [0] * num_pools
+        for _, _, locs in stashed:
             for comp_idx, pool in enumerate(self._pools):
-                for local_page, loc in enumerate(locs[pool.name][: req.hit_pages]):
+                pool_locs = locs[pool.name]
+                base_pos = page_cursors[comp_idx]
+                for local_page, loc in enumerate(pool_locs):
                     ep = loc.transport_endpoint
                     entry = per_endpoint.get(ep)
                     if entry is None:
                         entry = ([[] for _ in range(num_pools)], {i: [] for i in range(num_pools)})
                         per_endpoint[ep] = entry
                     entry[0][comp_idx].append(loc.buffer_address)
-                    entry[1][comp_idx].append(page_cursor + local_page)
-            page_cursor += req.hit_pages
+                    entry[1][comp_idx].append(base_pos + local_page)
+                page_cursors[comp_idx] = base_pos + len(pool_locs)
 
         layer_layouts = self._get_layer_layouts()
         load_sources: list[LoadSource] = []
@@ -778,9 +973,114 @@ class RivusCache:
 
 @dataclass
 class _PendingLookup:
-    hit_pages: int
+    max_boundary: int
+    requires_explicit_keys: bool
     hit_keys_by_pool: dict[str, list[str]]
-    replicas_future: Future[dict[str, ReplicaLocation]]
+    replicas_future: Future[tuple[dict[str, ReplicaLocation], ReplicaLease | None]]
+
+
+def _release_lease_best_effort(lease: ReplicaLease | None) -> None:
+    if lease is None:
+        return
+    try:
+        lease.release()
+    except Exception as exc:
+        logger.warning("RivusCache: lease.release() failed: %s", exc)
+
+
+def _drain_handle_best_effort(transport: Any, handle: LoadHandle) -> None:
+    """Cancel and drain an in-flight handle before releasing leases or source regions."""
+    cancel_fn = getattr(transport, "cancel_load", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn(handle)
+        except Exception as exc:
+            logger.warning("RivusCache: cancel_load during close failed: %s", exc)
+    finish_fn = getattr(transport, "finish_load", None)
+    if callable(finish_fn):
+        try:
+            finish_fn(handle)
+        except Exception as exc:
+            logger.debug("RivusCache: finish_load during close ended with %s", exc)
+
+
+def _discard_pending_lookup(pending: _PendingLookup) -> None:
+    if pending.replicas_future.cancel():
+        return
+
+    def _release_on_done(
+        fut: Future[tuple[dict[str, ReplicaLocation], ReplicaLease | None]],
+    ) -> None:
+        if fut.cancelled() or fut.exception() is not None:
+            return
+        _, lease = fut.result()
+        _release_lease_best_effort(lease)
+
+    pending.replicas_future.add_done_callback(_release_on_done)
+
+
+def _compute_restorable_boundaries(
+    pool_names: Sequence[str],
+    scoped_by_pool: dict[str, list[str]],
+    flags_by_pool: dict[str, list[bool]],
+    policies: dict[str, HitPolicy],
+    windows: dict[str, int],
+) -> tuple[list[int], dict[str, list[str]]]:
+    """Compute sorted 1-indexed restorable prefix boundaries and minimal prefetch keys per pool."""
+    all_pages_pools = [p for p in pool_names if policies[p] == "all_pages"]
+    trailing_pools = [p for p in pool_names if policies[p] == "trailing_pages"]
+
+    if all_pages_pools:
+        max_prefix: int | None = None
+        max_full_len = max(len(scoped_by_pool[p]) for p in all_pages_pools)
+        for p in all_pages_pools:
+            pool_hits = 0
+            for present in flags_by_pool[p]:
+                if not present:
+                    break
+                pool_hits += 1
+            max_prefix = pool_hits if max_prefix is None else min(max_prefix, pool_hits)
+        max_prefix = max_prefix or 0
+    else:
+        max_full_len = max((len(scoped_by_pool[p]) for p in pool_names), default=0)
+        max_prefix = max_full_len
+
+    if max_prefix <= 0:
+        return [], {p: [] for p in pool_names}
+
+    candidates = list(range(1, max_prefix + 1))
+    endpoint_only: set[str] = set()
+    for p in trailing_pools:
+        flags = flags_by_pool[p]
+        win = windows[p]
+        if len(flags) < max_full_len:
+            # Endpoint-only lookup supplies only the trailing window keys for the full prefix end
+            # (e.g. 1 key for Mamba or N trailing keys for SWA).
+            endpoint_only.add(p)
+            all_hit = bool(flags) and all(flags)
+            candidates = [L for L in candidates if L == max_full_len and all_hit]
+        else:
+            candidates = [
+                L for L in candidates if all(flags[max(0, L - win) : L])
+            ]
+        if not candidates:
+            return [], {name: [] for name in pool_names}
+
+    max_hit = candidates[-1]
+    hit_keys_by_pool: dict[str, list[str]] = {}
+    for p in pool_names:
+        scoped = scoped_by_pool[p]
+        if policies[p] == "all_pages":
+            hit_keys_by_pool[p] = scoped[:max_hit]
+        elif p in endpoint_only:
+            hit_keys_by_pool[p] = list(scoped)
+        else:
+            win = windows[p]
+            needed_indices: set[int] = set()
+            for L in candidates:
+                needed_indices.update(range(max(0, L - win), L))
+            hit_keys_by_pool[p] = [scoped[i] for i in sorted(needed_indices)]
+    return candidates, hit_keys_by_pool
 
 
 @dataclass(frozen=True)

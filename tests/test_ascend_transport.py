@@ -944,7 +944,7 @@ def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
         assert len(fake_te.registered_host_mrs) == 1
 
         # 3. Load: Host CPU slab -> URMA GatherPush -> NPU HBM Ring (device doorbell) -> K+V pool.
-        assert cache.lookup("req-ascend", keys) == len(keys)
+        assert cache.lookup("req-ascend", keys) == list(range(1, len(keys) + 1))
         dst_tokens = torch.tensor(
             [p * page_tokens + t for p in dst_pages for t in range(page_tokens)],
             dtype=torch.int64,
@@ -994,7 +994,7 @@ def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
         assert cache2._decoupled_backend is True
         off2 = cache2.offload("kv", ["shared-k0"], torch.tensor([src_pages[0]], dtype=torch.int64, device=dev))
         assert off2.wait(timeout_s=10.0), f"injected transport offload failed: {off2.error}"
-        assert cache2.lookup("req-shared", ["shared-k0"]) == 1
+        assert cache2.lookup("req-shared", ["shared-k0"]) == [1]
         dst_tok2 = torch.arange(
             dst_pages[0] * page_tokens, (dst_pages[0] + 1) * page_tokens, dtype=torch.int64, device=dev
         )

@@ -173,7 +173,8 @@ def run_decode(args: argparse.Namespace) -> None:
             prefix_keys: list[str] = _recv_json(conn)["prefix_keys"]
 
             # 1. Cross-node Prefix load directly into Decode GPU Ring -> scatter into pool.
-            hits = cache.lookup("dist-prefix-req", prefix_keys)
+            bounds = cache.lookup("dist-prefix-req", prefix_keys)
+            hits = bounds[-1] if bounds else 0
             assert hits == len(prefix_keys), f"expected {len(prefix_keys)} prefix hits, got {hits}"
             dst_tokens = torch.cat(
                 [

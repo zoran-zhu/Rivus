@@ -74,7 +74,11 @@ class RivusDirectLinker(UnifiedCacheLinker):
             )
         )
         base_rank_replicated = (
-            bool(pool_group.rank_replicated)
+            bool(
+                pool_group.rank_replicated
+                if hasattr(pool_group, "rank_replicated")
+                else all(getattr(e, "tp_replicated", False) for e in pool_group.entries)
+            )
             if pool_group is not None
             else all(spec.rank_replicated for spec in (raw_specs or ()))
         )
@@ -93,6 +97,8 @@ class RivusDirectLinker(UnifiedCacheLinker):
             shard_topo=shard_topo,
             sharding_mode=sharding_mode,
         )
+        if not self._bindings:
+            raise ValueError("RivusDirectLinker found no non-empty pool bindings")
 
         self._rate_policy = _extract_rate_policy(cfg)
         self._num_layers = self._bindings[0].spec.num_layers
@@ -188,6 +194,14 @@ class RivusDirectLinker(UnifiedCacheLinker):
             self._owns_cache = True
 
         self.layer_done_counter = _RivusLayerCounter(self._cache)
+        if any(
+            b.spec.name == "mamba" or (self.page_size > 1 and b.spec.page_tokens == 1)
+            for b in self._bindings
+        ):
+            req_to_token_pool = getattr(params, "req_to_token_pool", None)
+            register_counter = getattr(req_to_token_pool, "register_layer_transfer_counter", None)
+            if callable(register_counter):
+                register_counter(self.layer_done_counter)
         self._pending_loads: dict[str, LoadRequest] = {}
         self._pending_offloads: deque[tuple[Any, ...] | None] = deque()
         self._next_batch_meta: ForwardBatchMeta | None = None
@@ -296,15 +310,48 @@ class RivusDirectLinker(UnifiedCacheLinker):
 
     def lookup(self, rid: str, transfers: Sequence[Any]) -> list[int]:
         by_pool = {_pool_key(t.name): t for t in transfers}
+        kv_src = by_pool.get("kv")
+        kv_keys = list(kv_src.keys) if kv_src is not None and kv_src.keys else []
         keys_by_pool: dict[str, list[str]] = {}
+        hit_policies: dict[str, Any] = {}
+        trailing_windows: dict[str, int] = {}
         for binding in self._bindings:
             src = by_pool.get(binding.source_pool)
             if src is None or not src.keys:
                 return []
-            keys_by_pool[binding.spec.name] = list(src.keys)
+            src_keys = list(src.keys)
+            raw_pol = getattr(src, "hit_policy", None)
+            pol_name = _pool_key(raw_pol).lower() if raw_pol is not None else ""
+            is_state_pool = binding.spec.name == "mamba" or (
+                self.page_size > 1 and binding.spec.page_tokens == 1
+            )
+            if not pol_name:
+                pol_name = "trailing_pages" if is_state_pool else "all_pages"
+            hit_policies[binding.spec.name] = pol_name
+            if pol_name == "trailing_pages":
+                raw_win = getattr(src, "trailing_window", None)
+                if raw_win is not None and int(raw_win) > 0:
+                    trailing_windows[binding.spec.name] = int(raw_win)
+                else:
+                    # SGLang SWA PoolTransfer conveys its trailing window via len(keys) rather
+                    # than a separate field; Mamba checkpoints always use a 1-slot window.
+                    trailing_windows[binding.spec.name] = 1 if is_state_pool else len(src_keys)
+                    if (
+                        kv_keys
+                        and len(src_keys) < len(kv_keys)
+                        and src_keys == kv_keys[-len(src_keys) :]
+                    ):
+                        src_keys = list(kv_keys)
+            keys_by_pool[binding.spec.name] = src_keys
 
-        hit_pages = self._cache.lookup(rid, keys_by_pool)
-        return list(range(1, hit_pages + 1))
+        return list(
+            self._cache.lookup(
+                rid,
+                keys_by_pool,
+                hit_policies=hit_policies,
+                trailing_windows=trailing_windows or None,
+            )
+        )
 
     def cancel_lookup(self, rid: str) -> None:
         self._cache.cancel_lookup(rid)
@@ -314,29 +361,19 @@ class RivusDirectLinker(UnifiedCacheLinker):
             raise RuntimeError(f"Rivus load for rid={rid} is already queued.")
         by_pool = {_pool_key(t.name): t for t in transfers}
         dst_by_pool: dict[str, torch.Tensor] = {}
-        hit_pages: int | None = None
+        keys_by_pool: dict[str, list[str]] = {}
         for binding in self._bindings:
             src = by_pool.get(binding.source_pool)
             if src is None or not src.keys or src.device_indices is None:
                 return False
-            pages = len(src.keys)
-            if hit_pages is None:
-                hit_pages = pages
-            elif pages != hit_pages:
-                return False
+            keys_by_pool[binding.spec.name] = list(src.keys)
             indices = src.device_indices
             if binding.index_mapper is not None:
                 indices = binding.index_mapper(indices)
             dst_by_pool[binding.spec.name] = indices.to(
                 device=binding.spec.device, dtype=torch.int64
             )
-        if not hit_pages:
-            return False
-        self._pending_loads[rid] = LoadRequest(
-            request_id=rid,
-            hit_pages=hit_pages,
-            dst_token_indices=dst_by_pool,
-        )
+        self._pending_loads[rid] = LoadRequest.from_keys(rid, keys_by_pool, dst_by_pool)
         return True
 
     def cancel_queued_load(self, rid: str) -> bool:
@@ -404,7 +441,9 @@ class RivusDirectLinker(UnifiedCacheLinker):
             indices = src.device_indices
             if binding.index_mapper is not None:
                 indices = binding.index_mapper(indices)
-            page_ids = self._extract_page_ids(indices, binding.spec.device)
+            page_ids = self._extract_page_ids(
+                indices, binding.spec.device, page_tokens=binding.spec.page_tokens
+            )
             tasks.append((binding.spec.name, list(src.keys), page_ids))
 
         if not tasks:
@@ -530,20 +569,27 @@ class RivusDirectLinker(UnifiedCacheLinker):
             except Exception as exc:
                 logger.warning("Rivus ComputeRatePolicy.observe failed: %s", exc)
 
-    def _extract_page_ids(self, indices: torch.Tensor, device: torch.device) -> torch.Tensor:
+    def _extract_page_ids(
+        self,
+        indices: torch.Tensor,
+        device: torch.device,
+        *,
+        page_tokens: int | None = None,
+    ) -> torch.Tensor:
+        pt = self.page_size if page_tokens is None else int(page_tokens)
         slots = indices.detach().to(device="cpu", dtype=torch.int64).flatten()
-        if slots.numel() % self.page_size != 0:
+        if pt == 1:
+            return slots.to(device=device)
+        if slots.numel() % pt != 0:
             raise ValueError(
-                f"Expected token indices multiple of page_size={self.page_size}, "
-                f"got {slots.numel()}."
+                f"Expected token indices multiple of page_size={pt}, got {slots.numel()}."
             )
-        pages = slots.reshape(-1, self.page_size)
+        pages = slots.reshape(-1, pt)
         starts = pages[:, 0]
-        if torch.any(starts.remainder(self.page_size)) or not torch.equal(
-            pages, starts[:, None] + self._page_offsets
-        ):
+        offsets = self._page_offsets if pt == self.page_size else torch.arange(pt)
+        if torch.any(starts.remainder(pt)) or not torch.equal(pages, starts[:, None] + offsets):
             raise ValueError("Rivus offload requires page-aligned contiguous token slots.")
-        return starts.div(self.page_size, rounding_mode="floor").to(device=device)
+        return starts.div(pt, rounding_mode="floor").to(device=device)
 
 
 def build_kv_pool_specs(
@@ -573,9 +619,13 @@ def build_kv_pool_specs(
         ]
 
     if hasattr(kvcache, "kv_buffer"):
-        kv_tensors = list(kvcache.kv_buffer)
-        num_layers = len(kv_tensors)
-        mapping = {layer: layer for layer in range(num_layers)}
+        raw_kv_tensors = list(kvcache.kv_buffer)
+        num_layers = len(raw_kv_tensors)
+        active_kv = [layer for layer, tensor in enumerate(raw_kv_tensors) if tensor.shape[0] > 0]
+        if not active_kv:
+            raise ValueError("RivusDirectLinker found no non-empty kv_buffer layers")
+        kv_tensors = [raw_kv_tensors[layer] for layer in active_kv]
+        mapping = {layer: phys for phys, layer in enumerate(active_kv)}
         buffers = [KVBuffer(kv_tensors, mapping, rows_per_page=page_tokens)]
         index_buf = getattr(kvcache, "index_k_with_scale_buffer", None)
         if index_buf:
@@ -652,6 +702,7 @@ class _ShardTopology:
     namespace_suffix: str
     offload_owner_eligible: bool = True
     cpu_group: Any = None
+    promoted_by_cp: bool = False
 
 
 @dataclass(frozen=True)
@@ -1007,6 +1058,7 @@ def _select_shard_topology(
                 rank_replicated=True,
                 namespace_suffix=suffix,
                 cpu_group=topo.attn_cp_cpu_group,
+                promoted_by_cp=True,
             )
         if topo.attn_tp_size == 1:
             return _ShardTopology(
@@ -1139,12 +1191,21 @@ def _bindings_from_pool_group(
 ) -> list[_PoolBinding]:
     bindings: list[_PoolBinding] = []
     for entry in pool_group.entries:
+        buffers = _buffers_from_device_entry(entry)
+        if not buffers:
+            continue
+        entry_rep = getattr(entry, "tp_replicated", None)
+        rank_replicated = (
+            shard_topo.rank_replicated
+            if (entry_rep is None or shard_topo.promoted_by_cp)
+            else bool(entry_rep)
+        )
         spec = KVPoolSpec(
             name=_pool_key(entry.name),
-            buffers=_buffers_from_device_entry(entry),
+            buffers=buffers,
             page_tokens=entry.page_size,
             num_layers=pool_group.num_layers,
-            rank_replicated=shard_topo.rank_replicated,
+            rank_replicated=rank_replicated,
             sharding_mode=sharding_mode,  # type: ignore[arg-type]
         )
         is_sharded, _ = spec.resolve_sharding(shard_topo.size)
@@ -1166,6 +1227,15 @@ def _buffers_from_device_entry(entry: Any) -> list[KVBuffer]:
     rows_per_page = entry._row_span
     buffers: list[KVBuffer] = []
     for component in entry.components:
+        raw_tensors = list(component)
+        active_tensors: list[torch.Tensor] = []
+        old_to_new: dict[int, int] = {}
+        for old_idx, tensor in enumerate(raw_tensors):
+            if tensor.shape[0] > 0:
+                old_to_new[old_idx] = len(active_tensors)
+                active_tensors.append(tensor)
+        if not active_tensors:
+            continue
         max_slots = max(
             (len(v) if isinstance(v, Sequence) else 1 for v in entry.layer_mapping.values()),
             default=1,
@@ -1174,12 +1244,12 @@ def _buffers_from_device_entry(entry: Any) -> list[KVBuffer]:
             mapping: dict[int, int] = {}
             for layer, mapped in entry.layer_mapping.items():
                 if isinstance(mapped, Sequence):
-                    if slot < len(mapped):
-                        mapping[layer] = int(mapped[slot])
-                elif slot == 0:
-                    mapping[layer] = int(mapped)
+                    if slot < len(mapped) and int(mapped[slot]) in old_to_new:
+                        mapping[layer] = old_to_new[int(mapped[slot])]
+                elif slot == 0 and int(mapped) in old_to_new:
+                    mapping[layer] = old_to_new[int(mapped)]
             if mapping:
-                buffers.append(KVBuffer(list(component), mapping, rows_per_page))
+                buffers.append(KVBuffer(active_tensors, mapping, rows_per_page))
     return buffers
 
 

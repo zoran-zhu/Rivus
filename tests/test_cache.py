@@ -464,19 +464,19 @@ def test_rivus_cache_offload_lookup_and_load_roundtrip():
 
         # 2) Lookup contiguous prefix and stash an extra request whose TP-min truncates to 0.
         fake_mc.last_lookup_keys.clear()
-        assert store.lookup("req-cold", {"kv": ["p_miss"], "swa": ["p_miss"]}) == 0
+        assert store.lookup("req-cold", {"kv": ["p_miss"], "swa": ["p_miss"]}) == []
         assert fake_mc.last_lookup_keys == []
 
         req1_keys = ["p0", "p1", "p2", "p_miss", "p3"]
-        assert store.lookup("req-1", {"kv": req1_keys, "swa": req1_keys}) == 3
+        assert store.lookup("req-1", {"kv": req1_keys, "swa": req1_keys}) == [1, 2, 3]
         # Background batch_get_replica_desc must only query hit prefix keys (never p_miss/p3).
         store._pending_lookups["req-1"].replicas_future.result(timeout=5.0)
         assert store.format_key("kv", "p_miss") not in fake_mc.last_lookup_keys
         assert store.format_key("kv", "p3") not in fake_mc.last_lookup_keys
         assert store.format_key("kv", "p2") in fake_mc.last_lookup_keys
-        assert store.lookup("req-2", {"kv": ["p3", "p4"], "swa": ["p3", "p4"]}) == 2
-        assert store.lookup("req-zero", {"kv": ["p0"], "swa": ["p0"]}) == 1
-        assert store.lookup("req-cancel", {"kv": ["p0"], "swa": ["p0"]}) == 1
+        assert store.lookup("req-2", {"kv": ["p3", "p4"], "swa": ["p3", "p4"]}) == [1, 2]
+        assert store.lookup("req-zero", {"kv": ["p0"], "swa": ["p0"]}) == [1]
+        assert store.lookup("req-cancel", {"kv": ["p0"], "swa": ["p0"]}) == [1]
         store.cancel_lookup("req-cancel")
 
         # Evicted or size-mismatched replica surfaces as RuntimeError at start_load().
@@ -489,7 +489,7 @@ def test_rivus_cache_offload_lookup_and_load_roundtrip():
             torch.zeros(4, dtype=torch.uint8),
             "127.0.0.1:16639",
         )
-        assert store.lookup("req-bad-size", {"kv": ["p_bad_size"], "swa": ["p_bad_size"]}) == 1
+        assert store.lookup("req-bad-size", {"kv": ["p_bad_size"], "swa": ["p_bad_size"]}) == [1]
         bad_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
         with pytest.raises(RuntimeError, match="replica unavailable or size mismatch"):
             store.start_load(
@@ -650,7 +650,7 @@ def test_rivus_cache_multi_source_interleaved_hybrid_load():
                 store.format_key("swa", f"p{idx}"), swa_pages_host[idx], "10.0.0.3:16639"
             )
 
-        assert store.lookup("r-hybrid", {"kv": ["p0", "p1"], "swa": ["p0", "p1"]}) == 2
+        assert store.lookup("r-hybrid", {"kv": ["p0", "p1"], "swa": ["p0", "p1"]}) == [1, 2]
         dst_pages = [5, 2]
         dst_tokens = torch.tensor(
             [p * page_tokens + t for p in dst_pages for t in range(page_tokens)],
@@ -813,7 +813,7 @@ def test_rivus_cache_peer_error_invalidates_and_resets_once(error_name: str):
     ) as store:
         host_obj = torch.zeros(num_layers * page_bytes, dtype=torch.uint8, pin_memory=True)
         fake_mc.inject_host_object(store.format_key("kv", "k0"), host_obj, remote_ep)
-        assert store.lookup("r0", ["k0"]) == 1
+        assert store.lookup("r0", ["k0"]) == [1]
 
         dst_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
         # Single-pool LoadRequest accepts a bare tensor shorthand (matching lookup).
@@ -833,7 +833,7 @@ def test_rivus_cache_peer_error_invalidates_and_resets_once(error_name: str):
         assert remote_ep not in control._peer_cache
 
         # Start another failing load, close store before finish_load -> must NOT call reset_peer.
-        assert store.lookup("r1", ["k0"]) == 1
+        assert store.lookup("r1", ["k0"]) == [1]
         handle2 = store.start_load([LoadRequest("r1", 1, dst_tokens)])
         store.close()
         with pytest.raises(_C.RivusError) as exc_post_close:
@@ -1207,15 +1207,26 @@ def test_sglang_rivus_linker_pool_specs_and_lifecycle():
     class _FakeCache:
         transport = object()
 
-        def lookup(self, rid, keys):
+        def lookup(self, rid, keys, *, hit_policies=None, trailing_windows=None):
             events.append(("lookup", rid, keys))
-            return len(keys["kv"])
+            return list(range(1, len(keys["kv"]) + 1))
 
         def cancel_lookup(self, rid):
             events.append(("cancel_lookup", rid))
 
         def start_load(self, requests):
-            events.append(("start_load", [(r.request_id, r.hit_pages) for r in requests]))
+            events.append(
+                (
+                    "start_load",
+                    [
+                        (
+                            r.request_id,
+                            len(r.keys["kv"]) if isinstance(r.keys, dict) else r.hit_pages,
+                        )
+                        for r in requests
+                    ],
+                )
+            )
             return "load-handle-0"
 
         def wait_layer(self, handle, layer):
@@ -1595,3 +1606,1062 @@ def test_rivus_cache_decoupled_validation_and_data_endpoint_recovery():
         assert invalidated_eps == [remote_mc_ep]
         assert evicted_rpcs == ["10.0.0.2:23000"]
         assert reset_calls == [remote_data_ep]
+
+
+def test_page_packer_per_pool_staging_cap_and_offloader_chunking():
+    """Large state pools auto-cap staging slots by byte budget and chunk independently."""
+    from rivus.offload import PageOffloader
+    from rivus.page_packer import resolve_pool_pack_pages
+
+    kv_tensors = [torch.zeros((8, 128), dtype=torch.uint8) for _ in range(2)]
+    state_tensors = [torch.zeros((4, 1024), dtype=torch.uint8) for _ in range(4)]
+    kv_pool = KVPoolSpec("kv", [KVBuffer(kv_tensors, {0: 0, 2: 1}, 4)], page_tokens=4, num_layers=4)
+    # 4 physical layers * 1024 B = 4096 B per state object.
+    mamba_pool = KVPoolSpec(
+        "mamba", [KVBuffer(state_tensors, {0: 0, 1: 1, 2: 2, 3: 3}, 1)], page_tokens=1, num_layers=4
+    )
+
+    assert resolve_pool_pack_pages(kv_pool, 1, 64, max_staging_bytes=8192) == 8
+    assert resolve_pool_pack_pages(mamba_pool, 1, 64, max_staging_bytes=8192) == 2
+    assert resolve_pool_pack_pages(mamba_pool, 1, 64, max_staging_bytes=1024) == 1
+    assert resolve_pool_pack_pages(mamba_pool, 1, {"kv": 16, "mamba": 3}) == 3
+
+    batches: list[tuple[str, list[str]]] = []
+
+    def _pack(pool_name, ids, _ev):
+        n = int(ids.numel())
+        return [1000 + i for i in range(n)], [64] * n
+
+    def _put(pool_name, keys, _ptrs, _sizes):
+        batches.append((pool_name, list(keys)))
+        return [0] * len(keys)
+
+    with PageOffloader(
+        {"kv": torch.device("cpu"), "mamba": torch.device("cpu")},
+        pack_pages=_pack,
+        put_pages=_put,
+        available_bytes_per_sec=lambda: 1 << 40,
+        max_pages_per_chunk={"kv": 3, "mamba": 1},
+    ) as offloader:
+        h_kv = offloader.submit("kv", ["k0", "k1", "k2", "k3"], torch.tensor([0, 1, 2, 3]))
+        h_m = offloader.submit("mamba", ["m0", "m1"], torch.tensor([7, 9]))
+        assert h_kv.wait(timeout_s=5.0) and h_m.wait(timeout_s=5.0)
+        assert batches == [
+            ("kv", ["k0", "k1", "k2"]),
+            ("kv", ["k3"]),
+            ("mamba", ["m0"]),
+            ("mamba", ["m1"]),
+        ]
+
+    with pytest.raises(KeyError, match="unknown"):
+        PageOffloader(
+            {"kv": torch.device("cpu")},
+            pack_pages=_pack,
+            put_pages=_put,
+            available_bytes_per_sec=lambda: 1 << 40,
+            max_pages_per_chunk={"kv": 2, "typo": 1},
+        )
+
+
+def test_sglang_linker_layer_split_dsa_and_mamba_pool_support():
+    """Verify LayerSplitDSA empty-layer filtering, per-entry tp_replicated, and Mamba offload."""
+    from types import SimpleNamespace
+
+    from examples.sglang.rivus_linker import (
+        RivusDirectLinker,
+        _bindings_from_pool_group,
+        _ShardTopology,
+        build_kv_pool_specs,
+    )
+
+    # 1) LayerSplitDSATokenToKVPool: layers 0..1 are 0-row placeholders, layers 2..3 are owned.
+    split_dsa = SimpleNamespace(
+        kv_buffer=[
+            torch.zeros((0, 64), dtype=torch.uint8),
+            torch.zeros((0, 64), dtype=torch.uint8),
+            torch.zeros((16, 64), dtype=torch.uint8),
+            torch.zeros((16, 64), dtype=torch.uint8),
+        ],
+        index_k_with_scale_buffer=[
+            torch.zeros((0, 16), dtype=torch.uint8),
+            torch.zeros((0, 16), dtype=torch.uint8),
+            torch.zeros((4, 16), dtype=torch.uint8),
+            torch.zeros((4, 16), dtype=torch.uint8),
+        ],
+    )
+    specs = build_kv_pool_specs(split_dsa, page_tokens=4)
+    assert len(specs) == 1
+    assert specs[0].num_layers == 4
+    assert specs[0].buffers[0].layer_mapping == {2: 0, 3: 1}
+    assert specs[0].buffers[0].num_physical_layers == 2
+    assert specs[0].buffers[1].layer_mapping == {2: 0, 3: 1}
+    assert specs[0].buffers[1].rows_per_page == 1
+
+    # 2) HybridPoolGroup with per-entry tp_replicated (MLA sharded + KDA/Mamba direct) & empty rows.
+    kv_comp = [
+        torch.zeros((0, 64), dtype=torch.uint8),
+        torch.zeros((16, 64), dtype=torch.uint8),
+    ]
+    mamba_comp = [torch.zeros((8, 128), dtype=torch.uint8)]
+    pool_group = SimpleNamespace(
+        num_layers=2,
+        entries=[
+            SimpleNamespace(
+                name="kv",
+                components=[kv_comp],
+                layer_mapping={0: 0, 1: 1},
+                page_size=4,
+                _row_span=4,
+                indices_from_pool="kv",
+                _index_mapper=None,
+                tp_replicated=True,
+            ),
+            SimpleNamespace(
+                name="mamba",
+                components=[mamba_comp],
+                layer_mapping={0: 0},
+                page_size=1,
+                _row_span=1,
+                indices_from_pool="mamba",
+                _index_mapper=None,
+                tp_replicated=False,
+            ),
+        ],
+    )
+    topo = _ShardTopology(group=None, rank=0, size=4, rank_replicated=True, namespace_suffix="pp0")
+    bindings = _bindings_from_pool_group(pool_group, shard_topo=topo, sharding_mode="auto")
+    assert [b.spec.name for b in bindings] == ["kv", "mamba"]
+    assert bindings[0].spec.buffers[0].layer_mapping == {1: 0}
+    assert bindings[0].spec.rank_replicated is True
+    assert bindings[1].spec.rank_replicated is False
+    assert bindings[1].spec.page_tokens == 1
+
+    # 3) RivusDirectLinker registers layer_done_counter on req_to_token_pool and offloads page_tokens=1.
+    registered_counters: list[Any] = []
+    offload_calls: list[tuple[str, list[str], list[int]]] = []
+
+    class _FakeOffloadHandle:
+        done = True
+        ok = True
+
+        def wait(self, timeout_s=None):
+            return True
+
+    class _FakeCache:
+        def offload(self, pool_name, keys, page_ids, ready_event=None):
+            offload_calls.append((pool_name, list(keys), page_ids.tolist()))
+            return _FakeOffloadHandle()
+
+        def close(self):
+            pass
+
+    params = SimpleNamespace(
+        page_size=4,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: split_dsa),
+        req_to_token_pool=SimpleNamespace(
+            register_layer_transfer_counter=lambda c: registered_counters.append(c)
+        ),
+    )
+    from unittest.mock import patch as _patch
+
+    with _patch(
+        "examples.sglang.rivus_linker._try_resolve_hybrid_pool_group", return_value=pool_group
+    ):
+        linker = RivusDirectLinker(
+            SimpleNamespace(tp_size=1, model_path="demo"),
+            params,
+            components={"kv", "mamba"},
+            cache=_FakeCache(),
+            extra_config={},
+        )
+    assert registered_counters == [linker.layer_done_counter]
+    mamba_transfer = SimpleNamespace(
+        name="mamba", keys=["m_ck0"], device_indices=torch.tensor([5], dtype=torch.int64)
+    )
+    assert linker.offload([mamba_transfer]) is True
+    assert offload_calls == [("mamba", ["m_ck0"], [5])]
+    linker.close()
+
+
+def test_compute_restorable_boundaries_and_trailing_pages_policies():
+    """Verify trailing_pages windows, endpoint-only lookup, and minimal key prefetching."""
+    from types import SimpleNamespace
+
+    from rivus.cache import _compute_restorable_boundaries
+    from rivus.store_client import ReplicaLocation, StoreClient
+
+    # 1) Hybrid kv (all_pages) + mamba (trailing_pages, w=1): non-contiguous checkpoints [2, 4].
+    scoped = {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m0", "m1", "m2", "m3"]}
+    flags = {"kv": [True, True, True, True], "mamba": [False, True, False, True]}
+    bounds, hit_keys = _compute_restorable_boundaries(
+        ("kv", "mamba"),
+        scoped,
+        flags,
+        {"kv": "all_pages", "mamba": "trailing_pages"},
+        {"kv": 1, "mamba": 1},
+    )
+    assert bounds == [2, 4]
+    assert hit_keys == {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m1", "m3"]}
+
+    # 2) Sliding-window attention (trailing_pages, w=2): boundary 3 requires indices 1 & 2.
+    swa_bounds, swa_hits = _compute_restorable_boundaries(
+        ("kv", "swa"),
+        {"kv": ["k0", "k1", "k2", "k3"], "swa": ["s0", "s1", "s2", "s3"]},
+        {"kv": [True, True, True, True], "swa": [False, True, True, False]},
+        {"kv": "all_pages", "swa": "trailing_pages"},
+        {"kv": 1, "swa": 2},
+    )
+    assert swa_bounds == [3]
+    assert swa_hits == {"kv": ["k0", "k1", "k2"], "swa": ["s1", "s2"]}
+
+    # 3) Endpoint-only trailing_pages lookup (1 key for Mamba, N keys for SWA, and all-trailing).
+    ep_bounds, ep_hits = _compute_restorable_boundaries(
+        ("kv", "mamba"),
+        {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m_end"]},
+        {"kv": [True, True, True, True], "mamba": [True]},
+        {"kv": "all_pages", "mamba": "trailing_pages"},
+        {"kv": 1, "mamba": 1},
+    )
+    assert ep_bounds == [4]
+    assert ep_hits == {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m_end"]}
+
+    ep_swa_bounds, ep_swa_hits = _compute_restorable_boundaries(
+        ("kv", "swa"),
+        {"kv": ["k0", "k1", "k2", "k3"], "swa": ["s2", "s3"]},
+        {"kv": [True, True, True, True], "swa": [True, True]},
+        {"kv": "all_pages", "swa": "trailing_pages"},
+        {"kv": 1, "swa": 2},
+    )
+    assert ep_swa_bounds == [4]
+    assert ep_swa_hits == {"kv": ["k0", "k1", "k2", "k3"], "swa": ["s2", "s3"]}
+
+    # All-trailing pools (SWA full + Mamba endpoint-only) must still match boundary 4.
+    all_tr_bounds, all_tr_hits = _compute_restorable_boundaries(
+        ("swa", "mamba"),
+        {"swa": ["s0", "s1", "s2", "s3"], "mamba": ["m_end"]},
+        {"swa": [False, False, True, True], "mamba": [True]},
+        {"swa": "trailing_pages", "mamba": "trailing_pages"},
+        {"swa": 2, "mamba": 1},
+    )
+    assert all_tr_bounds == [4]
+    assert all_tr_hits == {"swa": ["s2", "s3"], "mamba": ["m_end"]}
+
+    # Partial KV hit with endpoint-only Mamba key cannot restore because endpoint != partial prefix.
+    partial_bounds, partial_hits = _compute_restorable_boundaries(
+        ("kv", "mamba"),
+        {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m_end"]},
+        {"kv": [True, True, True, False], "mamba": [True]},
+        {"kv": "all_pages", "mamba": "trailing_pages"},
+        {"kv": 1, "mamba": 1},
+    )
+    assert partial_bounds == []
+    assert partial_hits == {"kv": [], "mamba": []}
+
+    # 4) RivusCache.lookup accepts a custom StoreClient without MooncakeStoreConfig
+    #    and only prefetches hit candidate keys (never missed m0/m2).
+    kv_pool = KVPoolSpec(
+        "kv",
+        [KVBuffer([torch.zeros((8, 16), dtype=torch.uint8)], {0: 0}, rows_per_page=4)],
+        page_tokens=4,
+        num_layers=1,
+    )
+    mamba_pool = KVPoolSpec(
+        "mamba",
+        [KVBuffer([torch.zeros((4, 32), dtype=torch.uint8)], {0: 0}, rows_per_page=1)],
+        page_tokens=1,
+        num_layers=1,
+    )
+
+    class _CustomStoreClient:
+        transport_endpoint = "127.0.0.1:16639"
+
+        def __init__(self) -> None:
+            self.existing: set[str] = set()
+            self.queried_replicas: list[list[str]] = []
+
+        def batch_exists(self, keys):
+            return [k in self.existing for k in keys]
+
+        def lookup_replicas(self, keys):
+            self.queried_replicas.append(list(keys))
+            return {k: ReplicaLocation(self.transport_endpoint, 0x1000, 64) for k in keys}
+
+        def batch_put_from(self, keys, buffer_ptrs, sizes, *, prefer_local=None):
+            return [0] * len(keys)
+
+        def publish_peer(self, rpc_addr, epoch_hi, epoch_lo, *, data_endpoint=""):
+            pass
+
+        def resolve_peer(self, transport_endpoint, *, refresh=False):
+            return None
+
+        def invalidate_peer(self, transport_endpoint):
+            pass
+
+        def close(self):
+            pass
+
+    client = _CustomStoreClient()
+    assert isinstance(client, StoreClient)
+    fake_transport = SimpleNamespace(
+        packer_max_pages=8,
+        tp_size=1,
+        tp_rank=0,
+        receiver_endpoint=client.transport_endpoint,
+        source_epoch=SimpleNamespace(hi=1, lo=2),
+        rpc_addr="",
+        rpc_bind_host="0.0.0.0",
+        pack_pages=lambda *_args, **_kw: ([], []),
+        remaining_bandwidth=lambda: 1 << 40,
+        runtime=SimpleNamespace(),
+    )
+
+    with RivusCache(
+        [kv_pool, mamba_pool],
+        store_client=client,
+        transport=fake_transport,  # type: ignore[arg-type]
+    ) as cache:
+        for k in ("k0", "k1", "k2", "k3"):
+            client.existing.add(cache.format_key("kv", k))
+        for m in ("m1", "m3"):
+            client.existing.add(cache.format_key("mamba", m))
+
+        res = cache.lookup(
+            "r-hybrid",
+            {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m0", "m1", "m2", "m3"]},
+            hit_policies={"kv": "all_pages", "mamba": "trailing_pages"},
+            trailing_windows={"mamba": 1},
+        )
+        assert res == [2, 4]
+        cache._pending_lookups["r-hybrid"].replicas_future.result(timeout=5.0)
+        assert client.queried_replicas == [
+            [
+                cache.format_key("kv", "k0"),
+                cache.format_key("kv", "k1"),
+                cache.format_key("kv", "k2"),
+                cache.format_key("kv", "k3"),
+                cache.format_key("mamba", "m1"),
+                cache.format_key("mamba", "m3"),
+            ]
+        ]
+
+        with pytest.raises(KeyError, match="unknown pool"):
+            cache.lookup(
+                "r-bad",
+                {"kv": ["k0"], "mamba": ["m0"]},
+                hit_policies={"typo": "trailing_pages"},
+            )
+        with pytest.raises(KeyError, match="unknown pool"):
+            cache.lookup(
+                "r-bad",
+                {"kv": ["k0"], "mamba": ["m0"]},
+                trailing_windows={"typo": 2},
+            )
+        with pytest.raises(ValueError, match="invalid hit_policy"):
+            cache.lookup(
+                "r-bad",
+                {"kv": ["k0"], "mamba": ["m0"]},
+                hit_policies={"mamba": "bogus"},  # type: ignore[dict-item]
+            )
+        with pytest.raises(ValueError, match="trailing window"):
+            cache.lookup(
+                "r-bad",
+                {"kv": ["k0"], "mamba": ["m0"]},
+                hit_policies={"mamba": "trailing_pages"},
+                trailing_windows={"mamba": 0},
+            )
+
+
+def test_custom_store_client_replica_leases_and_per_pool_load_keys():
+    """Verify ReplicaLease release across all lifecycle/error paths and per-pool LoadRequest.keys."""
+    import gc
+    from types import SimpleNamespace
+
+    from rivus.store_client import ReplicaLease, ReplicaLocation, StoreClient
+
+    # LoadRequest enforces mutual exclusion between hit_pages and keys.
+    with pytest.raises(ValueError, match="exactly one"):
+        LoadRequest("r-none")
+    with pytest.raises(ValueError, match="exactly one"):
+        LoadRequest("r-both", hit_pages=1, dst_token_indices={}, keys={"kv": ["k0"]})
+
+    kv_pool = KVPoolSpec(
+        "kv",
+        [KVBuffer([torch.zeros((16, 16), dtype=torch.uint8)], {0: 0}, rows_per_page=4)],
+        page_tokens=4,
+        num_layers=1,
+    )
+    mamba_pool = KVPoolSpec(
+        "mamba",
+        [KVBuffer([torch.zeros((8, 32), dtype=torch.uint8)], {0: 0}, rows_per_page=1)],
+        page_tokens=1,
+        num_layers=1,
+    )
+    kv_obj_bytes = 4 * 16
+    mamba_obj_bytes = 1 * 32
+
+    class _TrackingLease:
+        def __init__(self, tag: int) -> None:
+            self.tag = tag
+            self.release_count = 0
+
+        def release(self) -> None:
+            self.release_count += 1
+
+    class _LeasedStoreClient:
+        transport_endpoint = "127.0.0.1:16639"
+
+        def __init__(self) -> None:
+            self.replicas: dict[str, ReplicaLocation] = {}
+            self.leases: list[_TrackingLease] = []
+            self.acquire_gate: threading.Event | None = None
+            self.acquire_entered: threading.Event | None = None
+
+        def batch_exists(self, keys):
+            return [k in self.replicas for k in keys]
+
+        def lookup_replicas(self, keys):
+            return {k: self.replicas[k] for k in keys if k in self.replicas}
+
+        def acquire_replicas(self, keys):
+            if self.acquire_entered is not None:
+                self.acquire_entered.set()
+            if self.acquire_gate is not None:
+                self.acquire_gate.wait(timeout=5.0)
+            lease = _TrackingLease(len(self.leases))
+            self.leases.append(lease)
+            return self.lookup_replicas(keys), lease
+
+        def batch_put_from(self, keys, buffer_ptrs, sizes, *, prefer_local=None):
+            return [0] * len(keys)
+
+        def publish_peer(self, rpc_addr, epoch_hi, epoch_lo, *, data_endpoint=""):
+            pass
+
+        def resolve_peer(self, transport_endpoint, *, refresh=False):
+            return None
+
+        def invalidate_peer(self, transport_endpoint):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeLoadHandle:
+        pass
+
+    started_calls: list[tuple[Any, dict[str, torch.Tensor]]] = []
+    fail_next_start = False
+
+    class _FakeTransport:
+        packer_max_pages = 8
+        tp_size = 1
+        tp_rank = 0
+        receiver_endpoint = "127.0.0.1:16639"
+        source_epoch = SimpleNamespace(hi=1, lo=2)
+        rpc_addr = ""
+        rpc_bind_host = "0.0.0.0"
+        runtime = SimpleNamespace()
+
+        def pack_pages(self, *_args, **_kw):
+            return [], []
+
+        def remaining_bandwidth(self):
+            return 1 << 40
+
+        def start_load(self, sources, dst_indices, batch_meta=None):
+            if fail_next_start:
+                raise RuntimeError("injected start_load failure")
+            started_calls.append((sources, dst_indices))
+            return _FakeLoadHandle()
+
+        def finish_load(self, handle):
+            pass
+
+    client = _LeasedStoreClient()
+    assert isinstance(client, StoreClient)
+    assert isinstance(_TrackingLease(0), ReplicaLease)
+    fake_transport = _FakeTransport()
+
+    cache = RivusCache(
+        [kv_pool, mamba_pool],
+        store_client=client,
+        transport=fake_transport,  # type: ignore[arg-type]
+    )
+    # Stub _build_load_sources so lease lifecycle tests run even without rivus._C compiled.
+    built_stashed: list[Any] = []
+
+    def _stub_build_sources(stashed):
+        built_stashed.append(stashed)
+        return [], []
+
+    cache._build_load_sources = _stub_build_sources  # type: ignore[method-assign]
+
+    for idx, k in enumerate(("k0", "k1", "k2", "k3")):
+        client.replicas[cache.format_key("kv", k)] = ReplicaLocation(
+            client.transport_endpoint, 0x1000 + idx * 0x100, kv_obj_bytes
+        )
+    for idx, m in enumerate(("m1", "m3")):
+        client.replicas[cache.format_key("mamba", m)] = ReplicaLocation(
+            client.transport_endpoint, 0x9000 + idx * 0x100, mamba_obj_bytes
+        )
+
+    policies = {"kv": "all_pages", "mamba": "trailing_pages"}
+
+    # 1) Normal lookup -> batched per-pool LoadRequest.from_keys -> finish_load releases leases.
+    assert (
+        cache.lookup(
+            "r-a",
+            {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m0", "m1", "m2", "m3"]},
+            hit_policies=policies,
+        )
+        == [2, 4]
+    )
+    # Using hit_pages without explicit keys after a trailing_pages lookup must fail without popping.
+    with pytest.raises(ValueError, match="requires explicit LoadRequest.keys"):
+        cache.start_load(
+            [
+                LoadRequest(
+                    "r-a",
+                    hit_pages=2,
+                    dst_token_indices={
+                        "kv": torch.arange(8, dtype=torch.int64),
+                        "mamba": torch.arange(2, dtype=torch.int64),
+                    },
+                )
+            ]
+        )
+    assert "r-a" in cache._pending_lookups
+
+    assert (
+        cache.lookup(
+            "r-b",
+            {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m0", "m1", "m2", "m3"]},
+            hit_policies=policies,
+        )
+        == [2, 4]
+    )
+    assert (
+        cache.lookup(
+            "r-zero",
+            {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]},
+            hit_policies=policies,
+        )
+        == [2]
+    )
+    # Wait for r-zero's lease to acquire so we prove empty keys releases it.
+    cache._pending_lookups["r-zero"].replicas_future.result(timeout=5.0)
+
+    h = cache.start_load(
+        [
+            LoadRequest.from_keys(
+                "r-a",
+                {"kv": ["k0", "k1"], "mamba": ["m1"]},
+                {
+                    "kv": torch.arange(8, dtype=torch.int64),
+                    "mamba": torch.tensor([3], dtype=torch.int64),
+                },
+            ),
+            LoadRequest.from_keys("r-zero", {"kv": [], "mamba": []}, {}),
+            LoadRequest.from_keys(
+                "r-b",
+                # Sparse non-contiguous kv keys (k0, k3) + mamba checkpoint m3.
+                {"kv": ["k0", "k3"], "mamba": ["m3"]},
+                {
+                    "kv": torch.arange(8, 16, dtype=torch.int64),
+                    "mamba": torch.tensor([7], dtype=torch.int64),
+                },
+            ),
+        ]
+    )
+    # r-zero's lease was released immediately; r-a and r-b leases remain pinned during load.
+    assert [ls.release_count for ls in client.leases] == [0, 0, 1]
+    assert started_calls[-1][1]["kv"].numel() == 16
+    assert started_calls[-1][1]["mamba"].tolist() == [3, 7]
+
+    # When rivus._C is available, verify real _build_load_sources builds independent page_cursors.
+    try:
+        from rivus import _C as _rivus_c
+    except ImportError:
+        _rivus_c = None
+    if _rivus_c is not None:
+        sources, _ = RivusCache._build_load_sources(cache, built_stashed[-1])
+        assert len(sources) == 1
+        assert sources[0].dst_page_positions == {0: [0, 1, 2, 3], 1: [0, 1]}
+        assert sources[0].pages.layout.components[0].addrs == [0x1000, 0x1100, 0x1000, 0x1300]
+        assert sources[0].pages.layout.components[1].addrs == [0x9000, 0x9100]
+
+    cache.finish_load(h)
+    assert [ls.release_count for ls in client.leases] == [1, 1, 1]
+
+    # 2) cancel_lookup releases lease both after completion and while in-flight.
+    assert (
+        cache.lookup("r-done", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies)
+        == [2]
+    )
+    cache._pending_lookups["r-done"].replicas_future.result(timeout=5.0)
+    cache.cancel_lookup("r-done")
+    assert client.leases[-1].release_count == 1
+
+    entered = threading.Event()
+    gate = threading.Event()
+    client.acquire_entered = entered
+    client.acquire_gate = gate
+    assert (
+        cache.lookup(
+            "r-inflight", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies
+        )
+        == [2]
+    )
+    assert entered.wait(timeout=5.0)
+    cache.cancel_lookup("r-inflight")
+    gate.set()
+    client.acquire_entered = None
+    client.acquire_gate = None
+    # Wait for the single-worker executor to finish the cancelled callback by submitting a barrier.
+    assert (
+        cache.lookup("r-sup", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies)
+        == [2]
+    )
+    cache._pending_lookups["r-sup"].replicas_future.result(timeout=5.0)
+    assert client.leases[-2].release_count == 1  # r-inflight lease released via done-callback
+
+    # 3) Superseded lookup for same request_id releases prior lease.
+    prev_sup_lease = client.leases[-1]
+    assert (
+        cache.lookup("r-sup", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies)
+        == [2]
+    )
+    assert prev_sup_lease.release_count == 1
+    cache._pending_lookups["r-sup"].replicas_future.result(timeout=5.0)
+
+    # 4) Transport start_load failure releases acquired lease immediately.
+    fail_next_start = True
+    with pytest.raises(RuntimeError, match="injected start_load failure"):
+        cache.start_load(
+            [
+                LoadRequest.from_keys(
+                    "r-sup",
+                    {"kv": ["k0", "k1"], "mamba": ["m1"]},
+                    {
+                        "kv": torch.arange(8, dtype=torch.int64),
+                        "mamba": torch.tensor([1], dtype=torch.int64),
+                    },
+                )
+            ]
+        )
+    fail_next_start = False
+    assert client.leases[-1].release_count == 1
+
+    # 5) close() releases dropped-handle leases (strong ref), active handles, and pending lookups.
+    assert (
+        cache.lookup("r-dropped", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies)
+        == [2]
+    )
+    cache.start_load(
+        [
+            LoadRequest.from_keys(
+                "r-dropped",
+                {"kv": ["k0", "k1"], "mamba": ["m1"]},
+                {
+                    "kv": torch.arange(8, dtype=torch.int64),
+                    "mamba": torch.tensor([2], dtype=torch.int64),
+                },
+            )
+        ]
+    )
+    gc.collect()
+    assert (
+        cache.lookup("r-active", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies)
+        == [2]
+    )
+    active_h = cache.start_load(
+        [
+            LoadRequest.from_keys(
+                "r-active",
+                {"kv": ["k0", "k1"], "mamba": ["m1"]},
+                {
+                    "kv": torch.arange(8, dtype=torch.int64),
+                    "mamba": torch.tensor([2], dtype=torch.int64),
+                },
+            )
+        ]
+    )
+    assert (
+        cache.lookup("r-pending", {"kv": ["k0", "k1"], "mamba": ["m0", "m1"]}, hit_policies=policies)
+        == [2]
+    )
+    cache._pending_lookups["r-pending"].replicas_future.result(timeout=5.0)
+
+    cache.close()
+    assert all(ls.release_count == 1 for ls in client.leases)
+    # Post-close finish_load must not double-release.
+    cache.finish_load(active_h)
+    assert all(ls.release_count == 1 for ls in client.leases)
+
+
+def test_sglang_linker_trailing_pages_lookup_and_heterogeneous_load():
+    """Verify RivusDirectLinker forwards hit_policy/trailing_window and heterogeneous per-pool keys."""
+    from types import SimpleNamespace
+    from unittest.mock import patch as _patch
+
+    from examples.sglang.rivus_linker import RivusDirectLinker
+
+    kv_comp = [torch.zeros((16, 64), dtype=torch.uint8)]
+    mamba_comp = [torch.zeros((8, 128), dtype=torch.uint8)]
+    pool_group = SimpleNamespace(
+        num_layers=1,
+        entries=[
+            SimpleNamespace(
+                name="kv",
+                components=[kv_comp],
+                layer_mapping={0: 0},
+                page_size=4,
+                _row_span=4,
+                indices_from_pool="kv",
+                _index_mapper=None,
+                tp_replicated=False,
+            ),
+            SimpleNamespace(
+                name="mamba",
+                components=[mamba_comp],
+                layer_mapping={0: 0},
+                page_size=1,
+                _row_span=1,
+                indices_from_pool="mamba",
+                _index_mapper=None,
+                tp_replicated=False,
+            ),
+        ],
+    )
+
+    recorded_lookups: list[tuple[str, dict[str, list[str]], dict[str, str], Any]] = []
+    recorded_loads: list[list[LoadRequest]] = []
+
+    class _FakeHybridCache:
+        def lookup(self, rid, keys, *, hit_policies=None, trailing_windows=None):
+            recorded_lookups.append((rid, keys, hit_policies or {}, trailing_windows))
+            return [2, 4]
+
+        def start_load(self, requests):
+            recorded_loads.append(list(requests))
+            return "hybrid-handle"
+
+        def wait_layer(self, handle, layer):
+            pass
+
+        def finish_load(self, handle):
+            pass
+
+        def cancel_lookup(self, rid):
+            pass
+
+        def close(self):
+            pass
+
+    params = SimpleNamespace(
+        page_size=4,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: SimpleNamespace()),
+        req_to_token_pool=SimpleNamespace(register_layer_transfer_counter=lambda _c: None),
+    )
+
+    with _patch(
+        "examples.sglang.rivus_linker._try_resolve_hybrid_pool_group", return_value=pool_group
+    ):
+        linker = RivusDirectLinker(
+            SimpleNamespace(tp_size=1, model_path="qwen3.5"),
+            params,
+            components={"kv", "mamba"},
+            cache=_FakeHybridCache(),
+            extra_config={},
+        )
+
+    # 1) lookup forwards explicit trailing_pages + trailing_window to cache.lookup.
+    bounds = linker.lookup(
+        "req-mamba",
+        [
+            SimpleNamespace(name="kv", keys=["k0", "k1", "k2", "k3"], hit_policy="all_pages"),
+            SimpleNamespace(
+                name="mamba",
+                keys=["m_end"],
+                hit_policy="trailing_pages",
+                trailing_window=1,
+            ),
+        ],
+    )
+    assert bounds == [2, 4]
+    assert recorded_lookups == [
+        (
+            "req-mamba",
+            {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m_end"]},
+            {"kv": "all_pages", "mamba": "trailing_pages"},
+            {"mamba": 1},
+        )
+    ]
+
+    # 2) load accepts heterogeneous key counts (4 KV pages + 1 Mamba slot) via LoadRequest.from_keys.
+    assert linker.load(
+        "req-mamba",
+        [
+            SimpleNamespace(
+                name="kv",
+                keys=["k0", "k1", "k2", "k3"],
+                device_indices=torch.arange(16, dtype=torch.int64),
+            ),
+            SimpleNamespace(
+                name="mamba",
+                keys=["m_end"],
+                device_indices=torch.tensor([5], dtype=torch.int64),
+            ),
+        ],
+    )
+    cidx = linker.start_layer_wise_loading()
+    assert cidx == 0
+    assert len(recorded_loads) == 1 and len(recorded_loads[0]) == 1
+    req = recorded_loads[0][0]
+    assert req.request_id == "req-mamba"
+    assert req.hit_pages is None
+    assert req.keys == {"kv": ["k0", "k1", "k2", "k3"], "mamba": ["m_end"]}
+    assert req.dst_token_indices["kv"].numel() == 16
+    assert req.dst_token_indices["mamba"].tolist() == [5]
+    assert linker.finish_layer_wise_loading(cidx) is True
+    linker.close()
+
+    # 3) --page-size 1 KV-only model without explicit hit_policy stays "all_pages" (not trailing).
+    kv_only = SimpleNamespace(
+        k_buffer=[torch.zeros((8, 16), dtype=torch.uint8)],
+        v_buffer=[torch.zeros((8, 16), dtype=torch.uint8)],
+    )
+    ps1_lookups: list[dict[str, str]] = []
+
+    class _PS1Cache:
+        def lookup(self, rid, keys, *, hit_policies=None, trailing_windows=None):
+            ps1_lookups.append(dict(hit_policies or {}))
+            return [1, 2]
+
+        def close(self):
+            pass
+
+    ps1_params = SimpleNamespace(
+        page_size=1,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kv_only),
+    )
+    ps1_linker = RivusDirectLinker(
+        SimpleNamespace(tp_size=1, model_path="demo"),
+        ps1_params,
+        cache=_PS1Cache(),
+        extra_config={},
+    )
+    assert ps1_linker.lookup("r-ps1", [SimpleNamespace(name="kv", keys=["k0", "k1"])]) == [1, 2]
+    assert ps1_lookups == [{"kv": "all_pages"}]
+    ps1_linker.close()
+
+    # 4) SGLang SWA TRAILING_PAGES without trailing_window infers window from len(keys) and
+    #    expands suffix keys to full kv keys so partial hits are discovered; Mamba keeps window=1.
+    swa_pool_group = SimpleNamespace(
+        num_layers=1,
+        entries=[
+            SimpleNamespace(
+                name="kv",
+                components=[kv_comp],
+                layer_mapping={0: 0},
+                page_size=4,
+                _row_span=4,
+                indices_from_pool="kv",
+                _index_mapper=None,
+                tp_replicated=False,
+            ),
+            SimpleNamespace(
+                name="swa",
+                components=[kv_comp],
+                layer_mapping={0: 0},
+                page_size=4,
+                _row_span=4,
+                indices_from_pool="swa",
+                _index_mapper=None,
+                tp_replicated=False,
+            ),
+        ],
+    )
+    swa_lookups: list[tuple[dict[str, list[str]], dict[str, int] | None]] = []
+
+    class _SWACache:
+        def lookup(self, rid, keys, *, hit_policies=None, trailing_windows=None):
+            swa_lookups.append((keys, trailing_windows))
+            return [2]
+
+        def close(self):
+            pass
+
+    with _patch(
+        "examples.sglang.rivus_linker._try_resolve_hybrid_pool_group", return_value=swa_pool_group
+    ):
+        swa_linker = RivusDirectLinker(
+            SimpleNamespace(tp_size=1, model_path="swa-demo"),
+            params,
+            components={"kv", "swa"},
+            cache=_SWACache(),
+            extra_config={},
+        )
+    # Long prompt: SWA sends last 2 keys of 4-page KV tail -> expands to full 4 keys with window=2.
+    swa_linker.lookup(
+        "r-swa-long",
+        [
+            SimpleNamespace(name="kv", keys=["k0", "k1", "k2", "k3"], hit_policy="all_pages"),
+            SimpleNamespace(name="swa", keys=["k2", "k3"], hit_policy="trailing_pages"),
+        ],
+    )
+    # Short prompt: len(kv) == len(swa) == 2 <= window -> window stays 2 (not 1).
+    swa_linker.lookup(
+        "r-swa-short",
+        [
+            SimpleNamespace(name="kv", keys=["k0", "k1"], hit_policy="all_pages"),
+            SimpleNamespace(name="swa", keys=["k0", "k1"], hit_policy="trailing_pages"),
+        ],
+    )
+    assert swa_lookups == [
+        ({"kv": ["k0", "k1", "k2", "k3"], "swa": ["k0", "k1", "k2", "k3"]}, {"swa": 2}),
+        ({"kv": ["k0", "k1"], "swa": ["k0", "k1"]}, {"swa": 2}),
+    ]
+    swa_linker.close()
+
+    # 5) Plain Prefill CP promotion (promoted_by_cp=True) promotes hybrid entry tp_replicated=False.
+    from examples.sglang.rivus_linker import _bindings_from_pool_group, _ShardTopology
+
+    cp_topo = _ShardTopology(
+        group=None, rank=0, size=4, rank_replicated=True, namespace_suffix="pp0", promoted_by_cp=True
+    )
+    cp_bindings = _bindings_from_pool_group(swa_pool_group, shard_topo=cp_topo, sharding_mode="auto")
+    assert all(b.spec.rank_replicated is True for b in cp_bindings)
+
+
+def test_rivus_cache_injected_transport_close_drains_before_lease_and_clamps_packer_cap():
+    """Verify drain-before-release on injected transport close, start_load/close race, and cap clamp."""
+    from types import SimpleNamespace
+
+    from rivus.store_client import ReplicaLocation
+
+    pool = KVPoolSpec(
+        "kv",
+        [KVBuffer([torch.zeros((16, 16), dtype=torch.uint8)], {0: 0}, rows_per_page=4)],
+        page_tokens=4,
+        num_layers=1,
+    )
+    events: list[str] = []
+
+    class _Lease:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def release(self) -> None:
+            events.append(f"release:{self.tag}")
+
+    class _Store:
+        transport_endpoint = "127.0.0.1:16639"
+
+        def __init__(self) -> None:
+            self.counter = 0
+
+        def batch_exists(self, keys):
+            return [True] * len(keys)
+
+        def lookup_replicas(self, keys):
+            return {k: ReplicaLocation(self.transport_endpoint, 0x1000, 64) for k in keys}
+
+        def acquire_replicas(self, keys):
+            self.counter += 1
+            return self.lookup_replicas(keys), _Lease(f"L{self.counter}")
+
+        def batch_put_from(self, keys, buffer_ptrs, sizes, *, prefer_local=None):
+            return [0] * len(keys)
+
+        def publish_peer(self, rpc_addr, epoch_hi, epoch_lo, *, data_endpoint=""):
+            pass
+
+        def resolve_peer(self, transport_endpoint, *, refresh=False):
+            return None
+
+        def invalidate_peer(self, transport_endpoint):
+            pass
+
+        def close(self):
+            pass
+
+    close_during_start = False
+
+    class _Tx:
+        packer_max_pages = 16
+        tp_size = 1
+        tp_rank = 0
+        receiver_endpoint = "127.0.0.1:16639"
+        source_epoch = SimpleNamespace(hi=1, lo=2)
+        rpc_addr = ""
+        rpc_bind_host = "0.0.0.0"
+        runtime = SimpleNamespace()
+        cache_ref: Any = None
+
+        def packer_pool_max_pages(self, _pool_name: str) -> int:
+            return 16
+
+        def pack_pages(self, *_args, **_kw):
+            return [], []
+
+        def remaining_bandwidth(self):
+            return 1 << 40
+
+        def start_load(self, _sources, _dst, _meta=None):
+            h = object()
+            if close_during_start and self.cache_ref is not None:
+                self.cache_ref.close()
+            return h
+
+        def cancel_load(self, _handle):
+            events.append("cancel_load")
+
+        def finish_load(self, _handle):
+            events.append("finish_load")
+
+    # 1) Smaller RivusCache packer_max_pages clamps injected transport's packer_pool_max_pages,
+    #    and close() cancels + drains active handles BEFORE releasing active leases.
+    tx = _Tx()
+    cache = RivusCache([pool], packer_max_pages=4, store_client=_Store(), transport=tx)  # type: ignore[arg-type]
+    assert cache._offloader is not None
+    assert cache._offloader._max_pages_per_pool == {"kv": 4}
+    cache._build_load_sources = lambda _stashed: ([], [])  # type: ignore[method-assign]
+
+    assert cache.lookup("r1", ["k0"]) == [1]
+    cache.start_load([LoadRequest("r1", 1, torch.arange(4, dtype=torch.int64))])
+    cache.close()
+    assert events == ["cancel_load", "finish_load", "release:L1"]
+
+    # 2) Concurrent close() during start_load drains handle, releases lease, and raises closed error.
+    events.clear()
+    tx2 = _Tx()
+    cache2 = RivusCache([pool], store_client=_Store(), transport=tx2)  # type: ignore[arg-type]
+    tx2.cache_ref = cache2
+    cache2._build_load_sources = lambda _stashed: ([], [])  # type: ignore[method-assign]
+    assert cache2.lookup("r2", ["k0"]) == [1]
+    close_during_start = True
+    with pytest.raises(RuntimeError, match="closed"):
+        cache2.start_load([LoadRequest("r2", 1, torch.arange(4, dtype=torch.int64))])
+    assert events == ["cancel_load", "finish_load", "release:L1"]
+
+    # 3) Lease-less local hit with borrowed transport + owned store drains before store.close().
+    events.clear()
+    close_during_start = False
+
+    class _NoLeaseOwnedStore(_Store):
+        def acquire_replicas(self, keys):
+            return self.lookup_replicas(keys), None
+
+        def close(self):
+            events.append("store_close")
+
+    tx3 = _Tx()
+    cache3 = RivusCache([pool], store_client=_NoLeaseOwnedStore(), transport=tx3)  # type: ignore[arg-type]
+    cache3._owns_store_client = True
+    cache3._build_load_sources = lambda _stashed: ([], [])  # type: ignore[method-assign]
+    assert cache3.lookup("r3", ["k0"]) == [1]
+    cache3.start_load([LoadRequest("r3", 1, torch.arange(4, dtype=torch.int64))])
+    cache3.close()
+    assert events == ["cancel_load", "finish_load", "store_close"]

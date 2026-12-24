@@ -145,7 +145,8 @@ def run_demo(
         offload_h = cache.offload("kv", keys, src_ids)
         if not offload_h.wait(timeout_s=10.0):
             raise RuntimeError(f"offload failed: {offload_h.error}")
-        assert cache.lookup("demo-req", keys) == len(src_pages)
+        bounds = cache.lookup("demo-req", keys)
+        assert bounds and bounds[-1] == len(src_pages)
 
         dst_tokens = torch.cat(
             [
