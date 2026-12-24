@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from rivus.device import DeviceEvent
+from rivus.device import DeviceEvent, detect_rails_per_numa
 from rivus.kv_spec import KVPoolSpec, RegisterFn, UnregisterFn
 from rivus.page_packer import PagePacker
 from rivus.pd_transfer import PDReceivePool, PDSender, PDSession
@@ -88,6 +88,7 @@ class RivusTransport:
             transfer_engine=transfer_engine,
             runtime_config=runtime_config,
             hardware_profile_path=hardware_profile_path,
+            pool_device=self._pools[0].device,
         )
         if not self._nic and self._backend is not None:
             self._nic = _infer_local_nic(self._backend)
@@ -431,6 +432,7 @@ class RivusTransport:
         transfer_engine: Any,
         runtime_config: Any,
         hardware_profile_path: str | None,
+        pool_device: torch.device | None = None,
     ) -> tuple[Any, Any]:
         provided = sum(x is not None for x in (transfer_engine, backend, runtime))
         if provided != 1:
@@ -444,9 +446,10 @@ class RivusTransport:
         if runtime_config is None:
             if hardware_profile_path is not None:
                 profile = _C.load_hardware_profile(hardware_profile_path)
-                runtime_config = profile.runtime
             else:
-                runtime_config = _C.TransportRuntimeConfig()
+                dev_type = pool_device.type if pool_device is not None else None
+                profile = _C.auto_tune_hardware_profile(detect_rails_per_numa(dev_type))
+            runtime_config = profile.runtime
 
         if backend is None:
             if not hasattr(_C, "create_mooncake_transfer_backend_from_ptr"):

@@ -50,8 +50,15 @@ def create_ascend_urma_backend(
     cfg.device_id = device_id
     if rail_name is not None:
         cfg.rail_name = rail_name
-    if numa_node is not None:
-        cfg.numa_node = int(numa_node)
+    resolved_numa = numa_node
+    if resolved_numa is None:
+        from rivus.device import probe_device_numa_node
+
+        probed = probe_device_numa_node(device_index=device_id, device_type="npu")
+        if probed >= 0:
+            resolved_numa = probed
+    if resolved_numa is not None:
+        cfg.numa_node = int(resolved_numa)
     if bind_host is not None:
         cfg.bind_host = bind_host
     if listen_port is not None:

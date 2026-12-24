@@ -31,6 +31,10 @@ DeviceStream = Any
 
 _NPU_TOPO_LOCK = threading.Lock()
 _NPU_TOPO_CACHE: dict[int, int] | None = None
+_RAILS_PER_NUMA_LOCK = threading.Lock()
+_RAILS_PER_NUMA_CACHE: dict[str, dict[int, int]] = {}
+_PKG_NUMA_LOCK = threading.Lock()
+_PKG_NUMA_CACHE: dict[int, list[int]] | None = None
 
 
 def is_accelerator(device: torch.device) -> bool:
@@ -167,8 +171,15 @@ def probe_device_numa_node(
     device: torch.device | None = None,
     *,
     device_index: int | None = None,
+    device_type: str | None = None,
 ) -> int:
     """Best-effort NUMA node lookup for a CUDA GPU or Ascend NPU (returns ``-1`` if unavailable)."""
+    if device is None and device_type is not None:
+        if device_type not in ACCELERATOR_TYPES:
+            return -1
+        idx = 0 if device_index is None else int(device_index)
+        return _probe_npu_numa_node(idx) if device_type == "npu" else _probe_cuda_numa_node(idx)
+
     target = device if device is not None else infer_active_device(device_index)
     if target is None or not is_accelerator(target):
         return -1
@@ -184,6 +195,39 @@ def probe_device_numa_node(
     if target.type == "npu":
         return _probe_npu_numa_node(int(idx))
     return _probe_cuda_numa_node(int(idx))
+
+
+def detect_rails_per_numa(device_type: str | None = None) -> dict[int, int]:
+    """Count visible accelerators per NUMA node (cached, best-effort fallback for non-IB hosts)."""
+    if device_type is None:
+        active = infer_active_device()
+        if active is None:
+            return {}
+        device_type = active.type
+    if device_type not in ACCELERATOR_TYPES:
+        return {}
+    with _RAILS_PER_NUMA_LOCK:
+        cached = _RAILS_PER_NUMA_CACHE.get(device_type)
+        if cached is not None:
+            return dict(cached)
+    counts: dict[int, int] = {}
+    cacheable = False
+    try:
+        mod = device_module(torch.device(device_type, 0))
+        if mod.is_available():
+            n_dev = int(mod.device_count())
+            for idx in range(n_dev):
+                node = probe_device_numa_node(device_index=idx, device_type=device_type)
+                if node >= 0:
+                    counts[node] = counts.get(node, 0) + 1
+            # Do not cache empty results when devices exist (e.g. transient npu-smi timeout).
+            cacheable = bool(counts) or n_dev == 0
+    except Exception as exc:
+        logger.debug("Rivus accelerator NUMA count unavailable for %s: %s", device_type, exc)
+    if cacheable:
+        with _RAILS_PER_NUMA_LOCK:
+            _RAILS_PER_NUMA_CACHE[device_type] = dict(counts)
+    return counts
 
 
 def _probe_cuda_numa_node(device_index: int) -> int:
@@ -205,10 +249,11 @@ def _probe_npu_numa_node(logical_index: int) -> int:
     if physical_id is None:
         return -1
     topo = _load_npu_topo_affinity()
-    first_cpu = topo.get(physical_id)
-    if first_cpu is None:
+    if physical_id not in topo:
         return -1
-    return _cpu_to_numa_node(first_cpu)
+    raw_numa = {dev: _cpu_to_numa_node(cpu) for dev, cpu in topo.items()}
+    balanced = _balance_socket_numa_map(raw_numa, _detect_package_numa_nodes())
+    return balanced.get(physical_id, -1)
 
 
 def _resolve_physical_npu_id(logical_index: int) -> int | None:
@@ -282,12 +327,84 @@ def _first_cpu_from_cpulist(cpulist: str) -> int | None:
         return None
 
 
-def _cpu_to_numa_node(cpu_id: int) -> int:
-    cpu_dir = Path(f"/sys/devices/system/cpu/cpu{cpu_id}")
-    if not cpu_dir.is_dir():
+def _sysfs_cpu_numa_node(cpu_dir: Path) -> int:
+    try:
+        entries = sorted(cpu_dir.iterdir())
+    except OSError:
         return -1
-    for entry in sorted(cpu_dir.iterdir()):
+    for entry in entries:
         name = entry.name
         if name.startswith("node") and name[4:].isdigit():
             return int(name[4:])
     return -1
+
+
+def _cpu_to_numa_node(cpu_id: int) -> int:
+    return _sysfs_cpu_numa_node(Path(f"/sys/devices/system/cpu/cpu{cpu_id}"))
+
+
+def _detect_package_numa_nodes(cpu_root: Path | None = None) -> dict[int, list[int]]:
+    """Map each CPU physical_package_id to its sorted NUMA node IDs via Linux sysfs."""
+    global _PKG_NUMA_CACHE
+    use_cache = cpu_root is None
+    if use_cache:
+        with _PKG_NUMA_LOCK:
+            if _PKG_NUMA_CACHE is not None:
+                return {pkg: list(nodes) for pkg, nodes in _PKG_NUMA_CACHE.items()}
+    root = Path("/sys/devices/system/cpu") if cpu_root is None else cpu_root
+    pkg_sets: dict[int, set[int]] = {}
+    try:
+        entries = list(root.iterdir()) if root.is_dir() else []
+    except OSError:
+        entries = []
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith("cpu") and name[3:].isdigit()):
+            continue
+        pkg_file = entry / "topology" / "physical_package_id"
+        try:
+            pkg = int(pkg_file.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if pkg < 0:
+            continue
+        node = _sysfs_cpu_numa_node(entry)
+        if node >= 0:
+            pkg_sets.setdefault(pkg, set()).add(node)
+    result = {pkg: sorted(nodes) for pkg, nodes in pkg_sets.items()}
+    if use_cache:
+        with _PKG_NUMA_LOCK:
+            _PKG_NUMA_CACHE = result
+    return {pkg: list(nodes) for pkg, nodes in result.items()}
+
+
+def _balance_socket_numa_map(
+    raw_numa: dict[int, int], pkg_to_nodes: dict[int, list[int]]
+) -> dict[int, int]:
+    """Spread same-socket devices across idle intra-socket NUMA nodes.
+
+    Works around SNC-2/Kunpeng hosts where fabric tools report all socket NPUs on one node.
+    """
+    if not raw_numa or not pkg_to_nodes:
+        return dict(raw_numa)
+    node_to_pkg = {node: pkg for pkg, nodes in pkg_to_nodes.items() for node in nodes}
+    devs_by_pkg: dict[int, list[int]] = {}
+    for dev, node in sorted(raw_numa.items()):
+        if node < 0:
+            continue
+        pkg = node_to_pkg.get(node)
+        if pkg is not None:
+            devs_by_pkg.setdefault(pkg, []).append(dev)
+
+    balanced = dict(raw_numa)
+    for pkg, devs in devs_by_pkg.items():
+        nodes = pkg_to_nodes.get(pkg, [])
+        if len(nodes) <= 1 or len(devs) < len(nodes):
+            continue
+        used_nodes = {raw_numa[d] for d in devs}
+        if len(used_nodes) >= len(nodes):
+            continue
+        n_nodes = len(nodes)
+        for idx, dev in enumerate(devs):
+            balanced[dev] = nodes[(idx * n_nodes) // len(devs)]
+    return balanced

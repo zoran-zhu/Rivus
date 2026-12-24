@@ -213,5 +213,78 @@ parameters:
     EXPECT_EQ(capped->runtime.gather.pool_bytes % (2ULL * 1536 * 1024), 0u);
 }
 
+TEST(HardwareProfileTest, AutoTuneXeonAndMultiDomainArmAndEnvOverrides) {
+    const auto no_env = [](const char*) -> const char* { return nullptr; };
+
+    // 1. Intel Xeon H200: 260 MiB monolithic L3, 4 IB rails/NUMA, 48 cores/NUMA, AVX-512,
+    //    plus a 25G management NIC that must be filtered out of matched_nics.
+    HardwareTopology xeon = MakeMockTopology();
+    xeon.cpu_has_avx512 = true;
+    xeon.nics.push_back(NicTopology{"mlx5_bond_0", 0, 25.0, "Ethernet"});
+    auto tuned_xeon = AutoTuneHardwareProfile(xeon, no_env);
+    ASSERT_TRUE(tuned_xeon.has_value()) << tuned_xeon.status().message();
+    EXPECT_EQ(tuned_xeon->matched_nics.size(), 8u);
+    EXPECT_EQ(tuned_xeon->runtime.gather.num_workers, 4u);
+    EXPECT_TRUE(tuned_xeon->runtime.gather.avx512_enabled);
+    EXPECT_EQ(tuned_xeon->runtime.gather.chunk_bytes, 512ULL * 1024);
+    EXPECT_EQ(tuned_xeon->runtime.gather.chunks_per_block, 8u);
+    EXPECT_EQ(tuned_xeon->runtime.max_chunks_per_write, 32u);
+    EXPECT_EQ(tuned_xeon->runtime.rate.burst_bytes, 4ULL * 1024 * 1024);
+    EXPECT_EQ(tuned_xeon->sources.at("RIVUS_BURST_CHUNKS"), SettingSource::kTopology);
+    // 260 MiB * 50% / 4 = 32.5 MiB -> minus scratch, whole 4 MiB blocks -> 32 MiB.
+    EXPECT_EQ(tuned_xeon->runtime.gather.pool_bytes, 32ULL * 1024 * 1024);
+    EXPECT_EQ(tuned_xeon->sources.at("RIVUS_GATHER_WORKERS"), SettingSource::kTopology);
+    EXPECT_EQ(tuned_xeon->sources.at("RIVUS_POOL_CHUNKS"), SettingSource::kTopology);
+
+    // 2. ARM Kunpeng / Ascend 950DT: 6 x 22.75 MiB L3 domains per NUMA (136.5 MiB total),
+    //    no IB NICs, 2 NPU rails/NUMA via balanced socket hint, 48 physical cores/NUMA, no AVX-512.
+    HardwareTopology arm;
+    arm.cpu_model = "arm64:0x48:0xd02";
+    arm.cpu_has_avx512 = false;
+    const size_t dom_bytes = 23296ULL * 1024;
+    for (int node : {0, 1, 2, 3}) {
+        arm.llc_bytes[node] = 6 * dom_bytes;
+        for (int c = 0; c < 48; ++c) {
+            arm.cores.push_back(CpuCoreTopology{node, node / 2, c, {node * 96 + c}});
+        }
+    }
+    auto tuned_arm = AutoTuneHardwareProfile(arm, no_env, {{0, 2}, {1, 2}, {2, 2}, {3, 2}});
+    ASSERT_TRUE(tuned_arm.has_value()) << tuned_arm.status().message();
+    EXPECT_EQ(tuned_arm->runtime.gather.num_workers, 16u);
+    EXPECT_FALSE(tuned_arm->runtime.gather.avx512_enabled);
+    EXPECT_EQ(tuned_arm->runtime.gather.chunk_bytes, 512ULL * 1024);
+    EXPECT_EQ(tuned_arm->runtime.gather.chunks_per_block, 8u);
+    EXPECT_EQ(tuned_arm->runtime.max_chunks_per_write, 32u);
+    // 136.5 MiB * 50% / 2 rails = 34.125 MiB -> minus scratch, whole 4 MiB blocks -> 32 MiB.
+    EXPECT_EQ(tuned_arm->runtime.gather.pool_bytes, 32ULL * 1024 * 1024);
+
+    // 3. Env overrides take precedence without YAML (burst_chunks uses final 512 KiB chunk).
+    std::map<std::string, std::string> env = {
+        {"RIVUS_GATHER_WORKERS", "12"},
+        {"RIVUS_POOL_CHUNKS", "16"},
+        {"RIVUS_BURST_CHUNKS", "4"},
+    };
+    auto env_lookup = [&](const char* k) -> const char* {
+        auto it = env.find(k);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    auto tuned_env = AutoTuneHardwareProfile(arm, env_lookup, {{0, 2}, {1, 2}, {2, 2}, {3, 2}});
+    ASSERT_TRUE(tuned_env.has_value()) << tuned_env.status().message();
+    EXPECT_EQ(tuned_env->runtime.gather.num_workers, 12u);
+    EXPECT_EQ(tuned_env->runtime.gather.pool_bytes, 8ULL * 1024 * 1024);
+    EXPECT_EQ(tuned_env->runtime.rate.burst_bytes, 4ULL * 512 * 1024);
+    EXPECT_EQ(tuned_env->sources.at("RIVUS_GATHER_WORKERS"), SettingSource::kEnvironment);
+    EXPECT_EQ(tuned_env->sources.at("RIVUS_POOL_CHUNKS"), SettingSource::kEnvironment);
+    EXPECT_EQ(tuned_env->sources.at("RIVUS_BURST_CHUNKS"), SettingSource::kEnvironment);
+
+    // 4. Empty topology (e.g. macOS / container without sysfs) succeeds with safe defaults.
+    HardwareTopology empty;
+    auto tuned_empty = AutoTuneHardwareProfile(empty, no_env);
+    ASSERT_TRUE(tuned_empty.has_value()) << tuned_empty.status().message();
+    EXPECT_EQ(tuned_empty->runtime.gather.num_workers, 4u);
+    EXPECT_EQ(tuned_empty->runtime.gather.pool_bytes, 64ULL * 1024 * 1024);
+    EXPECT_EQ(tuned_empty->sources.at("RIVUS_POOL_CHUNKS"), SettingSource::kDefault);
+}
+
 }  // namespace
 }  // namespace rivus

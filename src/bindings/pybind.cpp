@@ -240,6 +240,13 @@ PYBIND11_MODULE(_C, m) {
             return UnwrapOrThrow(rivus::LoadHardwareProfile(path, rivus::DetectHardwareTopology()));
         },
         py::arg("path"));
+    m.def(
+        "auto_tune_hardware_profile",
+        [](const std::map<int, size_t>& rails_per_numa) {
+            return UnwrapOrThrow(rivus::AutoTuneHardwareProfile(
+                rivus::DetectHardwareTopology(), nullptr, rails_per_numa));
+        },
+        py::arg("rails_per_numa") = std::map<int, size_t>{});
     m.def("apply_mooncake_transfer_env", &rivus::ApplyMooncakeTransferEnv, py::arg("profile"),
         py::arg("overwrite") = false);
 

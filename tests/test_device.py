@@ -158,6 +158,7 @@ NIC0       NA         NA         NA         X
 
     monkeypatch.setattr(dev_mod, "_load_npu_topo_affinity", lambda: parsed)
     monkeypatch.setattr(dev_mod, "_cpu_to_numa_node", lambda cpu: 1 if cpu == 96 else 3)
+    monkeypatch.setattr(dev_mod, "_detect_package_numa_nodes", lambda: {})
     assert dev_mod._probe_npu_numa_node(0) == 1  # logical 0 -> physical 4 -> cpu 96 -> numa 1
 
     # Transient npu-smi timeout must NOT permanently poison _NPU_TOPO_CACHE.
@@ -179,6 +180,62 @@ NIC0       NA         NA         NA         X
     assert dev_mod._NPU_TOPO_CACHE is None
     assert dev_mod._load_npu_topo_affinity() == {0: 288}
     assert dev_mod._NPU_TOPO_CACHE == {0: 288}
+
+
+def test_balance_socket_numa_map_spreads_only_idle_intra_socket_nodes():
+    # 2 sockets x 2 NUMA nodes each (e.g. Kunpeng 950DT / SNC-2): all devices on one node/socket.
+    pkg_to_nodes = {0: [0, 1], 1: [2, 3]}
+    skewed = {0: 3, 1: 3, 2: 3, 3: 3, 4: 1, 5: 1, 6: 1, 7: 1}
+    assert dev_mod._balance_socket_numa_map(skewed, pkg_to_nodes) == {
+        0: 2,
+        1: 2,
+        2: 3,
+        3: 3,
+        4: 0,
+        5: 0,
+        6: 1,
+        7: 1,
+    }
+
+    # Already balanced across all intra-socket NUMA nodes: preserve exact mapping.
+    already_balanced = {0: 3, 1: 2, 2: 3, 3: 2, 4: 1, 5: 0, 6: 1, 7: 0}
+    assert dev_mod._balance_socket_numa_map(already_balanced, pkg_to_nodes) == already_balanced
+
+    # Single NUMA node per socket (e.g. standard 2-socket Xeon): untouched.
+    assert dev_mod._balance_socket_numa_map(
+        {0: 0, 1: 0, 2: 1, 3: 1}, {0: [0], 1: [1]}
+    ) == {0: 0, 1: 0, 2: 1, 3: 1}
+
+    # Fewer devices than intra-socket nodes: keep native affinity.
+    assert dev_mod._balance_socket_numa_map({4: 1}, pkg_to_nodes) == {4: 1}
+
+
+def test_detect_package_numa_nodes_skips_negative_package_id(tmp_path):
+    for cpu, pkg, node in ((0, 0, 0), (1, 0, 1), (2, -1, 2)):
+        cdir = tmp_path / f"cpu{cpu}"
+        (cdir / "topology").mkdir(parents=True)
+        (cdir / "topology" / "physical_package_id").write_text(f"{pkg}\n")
+        (cdir / f"node{node}").mkdir()
+    assert dev_mod._detect_package_numa_nodes(tmp_path) == {0: [0, 1]}
+
+
+def test_detect_rails_per_numa_does_not_cache_transient_failure(monkeypatch):
+    monkeypatch.setattr(dev_mod, "_RAILS_PER_NUMA_CACHE", {})
+    fake_mod = types.SimpleNamespace(is_available=lambda: True, device_count=lambda: 2)
+    monkeypatch.setattr(dev_mod, "device_module", lambda _d: fake_mod)
+    state = {"fail": True}
+
+    def _probe(_dev=None, *, device_index=None, device_type=None):
+        assert device_type == "npu"
+        return -1 if state["fail"] else (0 if device_index == 0 else 1)
+
+    monkeypatch.setattr(dev_mod, "probe_device_numa_node", _probe)
+    assert dev_mod.detect_rails_per_numa("npu") == {}
+    assert "npu" not in dev_mod._RAILS_PER_NUMA_CACHE
+
+    state["fail"] = False
+    assert dev_mod.detect_rails_per_numa("npu") == {0: 1, 1: 1}
+    assert dev_mod._RAILS_PER_NUMA_CACHE["npu"] == {0: 1, 1: 1}
 
 
 def test_probe_device_numa_node_best_effort_on_unavailable_device(monkeypatch):

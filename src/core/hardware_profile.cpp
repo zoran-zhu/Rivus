@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -24,6 +25,15 @@ namespace {
 constexpr uint64_t kKiB = 1024;
 constexpr uint64_t kMiB = kKiB * kKiB;
 constexpr uint64_t kMaxPoolBytes = 64 * kMiB;
+constexpr double kHighSpeedNicMinGbps = 100.0;
+constexpr size_t kAutoTuneChunkBytes = 512ULL * kKiB;
+constexpr size_t kAutoTuneMaxChunksPerWrite = 32;
+constexpr size_t kAutoTuneAvx512Workers = 4;
+constexpr size_t kAutoTuneScalarWorkers = 16;
+constexpr size_t kReservedCoresPerRail = 2;
+constexpr size_t kAutoTuneMinBlocksPerPool = 4;
+constexpr size_t kAutoTuneMinBlockChunks = 2;
+constexpr size_t kAutoTuneMaxBlockChunks = 8;
 
 struct ResolvedParameters {
     size_t num_workers = 0;
@@ -613,12 +623,32 @@ std::string DetectCpuModel() {
     return {};
 }
 
+bool DetectCpuHasAvx512() {
+#if defined(__x86_64__)
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    for (std::string line; std::getline(cpuinfo, line);) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        if (Trim(line.substr(0, colon)) != "flags") continue;
+        std::istringstream tokens(line.substr(colon + 1));
+        for (std::string flag; tokens >> flag;) {
+            if (flag == "avx512f") return true;
+        }
+        return false;
+    }
+#endif
+    return false;
+}
+
 void DetectCpuTopology(HardwareTopology& topology) {
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
 
     std::map<std::tuple<int, int, int>, CpuCoreTopology> cores;
+    // Deduplicate L3 domains by (numa_node, shared_cpu_list) so multi-CCD/cluster CPUs sum all
+    // slices.
+    std::map<int, std::map<std::string, size_t>> llc_domains;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         const auto root =
             std::filesystem::path("/sys/devices/system/cpu") / ("cpu" + std::to_string(cpu));
@@ -648,7 +678,6 @@ void DetectCpuTopology(HardwareTopology& topology) {
             }
         }
 
-        size_t llc = 0;
         if (std::filesystem::exists(root / "cache")) {
             for (const auto& cache : std::filesystem::directory_iterator(root / "cache")) {
                 if (ReadLine(cache.path() / "level") != "3") continue;
@@ -657,15 +686,21 @@ void DetectCpuTopology(HardwareTopology& topology) {
                 try {
                     const uint64_t mult =
                         size_str.back() == 'K' ? kKiB : (size_str.back() == 'M' ? kMiB : 1ULL);
-                    llc = std::max<size_t>(llc, std::stoull(size_str) * mult);
+                    const size_t bytes = static_cast<size_t>(std::stoull(size_str) * mult);
+                    if (bytes == 0) continue;
+                    std::string shared = Trim(ReadLine(cache.path() / "shared_cpu_list"));
+                    if (shared.empty()) shared = "node" + std::to_string(node);
+                    auto& dom = llc_domains[node][shared];
+                    dom = std::max(dom, bytes);
                 } catch (const std::exception&) {
                 }
             }
         }
-        if (llc > 0) {
-            auto& smallest = topology.llc_bytes[node];
-            smallest = smallest ? std::min(smallest, llc) : llc;
-        }
+    }
+    for (const auto& [node, domains] : llc_domains) {
+        size_t total = 0;
+        for (const auto& [_, bytes] : domains) total += bytes;
+        if (total > 0) topology.llc_bytes[node] = total;
     }
     for (auto& [_, core] : cores) {
         topology.cores.push_back(std::move(core));
@@ -709,12 +744,32 @@ std::string DetectGpuModels() {
 }
 #endif
 
+void ApplyResolvedParameters(const ResolvedParameters& resolved, HardwareProfile& profile) {
+    auto& rt = profile.runtime;
+    rt.gather.num_workers = resolved.num_workers;
+    rt.gather.chunk_bytes = resolved.chunk_bytes;
+    rt.gather.chunks_per_block = resolved.chunks_per_block;
+    rt.gather.chunks_per_worker_task = resolved.chunks_per_worker_task;
+    rt.gather.idle_spin_us = resolved.idle_spin_us;
+    rt.gather.avx512_enabled = resolved.avx512_enabled;
+    rt.max_chunks_per_write = resolved.max_chunks_per_write;
+    rt.rate.rail_bandwidth_bytes_per_sec = resolved.rail_bandwidth_bytes_per_sec;
+    rt.rate.burst_bytes = resolved.burst_chunks * rt.gather.chunk_bytes;
+    rt.affinity.enabled = resolved.pin_cores;
+
+    profile.llc_percent = resolved.llc_percent;
+    profile.qp_per_endpoint = resolved.qp_per_endpoint;
+    profile.rdma_workers_per_nic = resolved.rdma_workers_per_nic;
+    profile.rdma_slice_bytes = resolved.rdma_slice_bytes;
+}
+
 }  // namespace
 
 HardwareTopology DetectHardwareTopology() {
     HardwareTopology topology;
 #ifdef __linux__
     topology.cpu_model = DetectCpuModel();
+    topology.cpu_has_avx512 = DetectCpuHasAvx512();
     DetectCpuTopology(topology);
     DetectRdmaNics(topology);
     topology.gpu_model = DetectGpuModels();
@@ -762,24 +817,8 @@ Expected<HardwareProfile> LoadHardwareProfileFromString(const std::string& yaml_
 
     auto resolved = ResolveParameters(values, env_lookup, profile);
     if (!resolved) return resolved.status();
-
+    ApplyResolvedParameters(*resolved, profile);
     auto& rt = profile.runtime;
-    rt.gather.num_workers = resolved->num_workers;
-    rt.gather.chunk_bytes = resolved->chunk_bytes;
-    rt.gather.chunks_per_block = resolved->chunks_per_block;
-    rt.gather.chunks_per_worker_task = resolved->chunks_per_worker_task;
-    rt.gather.idle_spin_us = resolved->idle_spin_us;
-    rt.gather.avx512_enabled = resolved->avx512_enabled;
-
-    rt.max_chunks_per_write = resolved->max_chunks_per_write;
-    rt.rate.rail_bandwidth_bytes_per_sec = resolved->rail_bandwidth_bytes_per_sec;
-    rt.rate.burst_bytes = resolved->burst_chunks * rt.gather.chunk_bytes;
-    rt.affinity.enabled = resolved->pin_cores;
-
-    profile.llc_percent = resolved->llc_percent;
-    profile.qp_per_endpoint = resolved->qp_per_endpoint;
-    profile.rdma_workers_per_nic = resolved->rdma_workers_per_nic;
-    profile.rdma_slice_bytes = resolved->rdma_slice_bytes;
 
     if (Status s = ConfigureGatherPool(values, topology, env_lookup, profile); !s.ok()) {
         return s;
@@ -808,6 +847,151 @@ Expected<HardwareProfile> LoadHardwareProfile(
     std::ostringstream buffer;
     buffer << input.rdbuf();
     return LoadHardwareProfileFromString(buffer.str(), path, topology, env_lookup);
+}
+
+Expected<HardwareProfile> AutoTuneHardwareProfile(const HardwareTopology& topology,
+    const EnvLookup& env_lookup_arg, const std::map<int, size_t>& rails_per_numa) {
+    const EnvLookup env_lookup =
+        env_lookup_arg ? env_lookup_arg : EnvLookup([](const char* k) { return std::getenv(k); });
+
+    HardwareProfile profile;
+    profile.path = "<auto>";
+
+    const std::map<std::string, std::string> empty_yaml;
+    auto resolved = ResolveParameters(empty_yaml, env_lookup, profile);
+    if (!resolved) return resolved.status();
+    ApplyResolvedParameters(*resolved, profile);
+    auto& rt = profile.runtime;
+
+    // Prefer >=100G RDMA NICs, then rails_per_numa, else 1 rail per NUMA node.
+    std::map<int, size_t> rails_per_node;
+    const bool has_high_speed_nic =
+        std::any_of(topology.nics.begin(), topology.nics.end(), [](const NicTopology& nic) {
+            return nic.numa_node >= 0 && nic.link_gbps >= kHighSpeedNicMinGbps;
+        });
+    for (const auto& nic : topology.nics) {
+        if (nic.numa_node < 0) continue;
+        if (has_high_speed_nic && nic.link_gbps > 0.0 && nic.link_gbps < kHighSpeedNicMinGbps) {
+            continue;
+        }
+        profile.matched_nics.push_back(nic);
+        ++rails_per_node[nic.numa_node];
+    }
+    if (rails_per_node.empty()) {
+        for (const auto& [node, count] : rails_per_numa) {
+            if (node >= 0 && count > 0) rails_per_node[node] = count;
+        }
+    }
+    if (rails_per_node.empty()) {
+        for (const auto& [node, _] : topology.llc_bytes) {
+            if (node >= 0) rails_per_node[node] = 1;
+        }
+    }
+
+    const bool has_topology = !topology.llc_bytes.empty() || !topology.cores.empty();
+    if (!HasEnv(env_lookup, "RIVUS_USE_AVX512") && topology.cpu_has_avx512) {
+        rt.gather.avx512_enabled = true;
+        profile.sources["RIVUS_USE_AVX512"] = SettingSource::kTopology;
+    }
+
+    // Finer chunks improve LLC pipeline depth while coalescing avoids extra WQE overhead.
+    if (!HasEnv(env_lookup, "RIVUS_CHUNK_KB") && has_topology) {
+        rt.gather.chunk_bytes = kAutoTuneChunkBytes;
+        profile.sources["RIVUS_CHUNK_KB"] = SettingSource::kTopology;
+    }
+    if (!HasEnv(env_lookup, "RIVUS_WRITE_CHUNKS") && has_topology) {
+        rt.max_chunks_per_write = kAutoTuneMaxChunksPerWrite;
+        profile.sources["RIVUS_WRITE_CHUNKS"] = SettingSource::kTopology;
+    }
+
+    // AVX-512 saturates a rail at 4 workers; non-AVX-512/ARM benefits from up to 16.
+    if (!HasEnv(env_lookup, "RIVUS_GATHER_WORKERS") && !topology.cores.empty() &&
+        !rails_per_node.empty()) {
+        std::map<int, size_t> cores_per_node;
+        for (const auto& core : topology.cores) {
+            if (core.numa_node >= 0) ++cores_per_node[core.numa_node];
+        }
+        size_t min_cores_per_rail = std::numeric_limits<size_t>::max();
+        for (const auto& [node, rail_count] : rails_per_node) {
+            auto it = cores_per_node.find(node);
+            if (it == cores_per_node.end() || it->second == 0) continue;
+            min_cores_per_rail = std::min(min_cores_per_rail, it->second / rail_count);
+        }
+        if (min_cores_per_rail != std::numeric_limits<size_t>::max()) {
+            const size_t target =
+                topology.cpu_has_avx512 ? kAutoTuneAvx512Workers : kAutoTuneScalarWorkers;
+            const size_t usable = min_cores_per_rail > kReservedCoresPerRail
+                ? (min_cores_per_rail - kReservedCoresPerRail)
+                : 1u;
+            rt.gather.num_workers = std::max<size_t>(1u, std::min(target, usable));
+            profile.sources["RIVUS_GATHER_WORKERS"] = SettingSource::kTopology;
+        }
+    }
+
+    // Bound GatherBufferPool to the per-rail LLC budget.
+    if (HasEnv(env_lookup, "RIVUS_POOL_CHUNKS")) {
+        auto parsed_chunks = ParseNumber(env_lookup("RIVUS_POOL_CHUNKS"), 1, 1,
+            kMaxPoolBytes / rt.gather.chunk_bytes, "RIVUS_POOL_CHUNKS");
+        if (!parsed_chunks) return parsed_chunks.status();
+        const size_t chunks = static_cast<size_t>(*parsed_chunks);
+        rt.gather.pool_bytes = chunks * rt.gather.chunk_bytes;
+        rt.gather.chunks_per_block = std::min(rt.gather.chunks_per_block, chunks);
+        profile.sources["RIVUS_POOL_CHUNKS"] = SettingSource::kEnvironment;
+    } else if (!topology.llc_bytes.empty() && !rails_per_node.empty()) {
+        const uint64_t scratch_bytes = rt.max_sessions_per_rail * ScratchStrideBytes(rt.max_layers);
+        uint64_t min_usable_bytes = kMaxPoolBytes;
+        bool bounded = false;
+        for (const auto& [node, rail_count] : rails_per_node) {
+            auto llc_it = topology.llc_bytes.find(node);
+            if (llc_it == topology.llc_bytes.end() || llc_it->second == 0) continue;
+            const uint64_t budget = static_cast<uint64_t>(llc_it->second) * profile.llc_percent /
+                100 / static_cast<uint64_t>(rail_count);
+            const uint64_t usable = budget > scratch_bytes ? (budget - scratch_bytes) : 0ULL;
+            min_usable_bytes = std::min(min_usable_bytes, usable);
+            bounded = true;
+        }
+        if (bounded) {
+            const size_t raw_chunks =
+                std::max<size_t>(1u, static_cast<size_t>(min_usable_bytes / rt.gather.chunk_bytes));
+            if (!HasEnv(env_lookup, "RIVUS_BLOCK_CHUNKS")) {
+                rt.gather.chunks_per_block = raw_chunks >= kAutoTuneMinBlocksPerPool
+                    ? std::clamp(raw_chunks / kAutoTuneMinBlocksPerPool, kAutoTuneMinBlockChunks,
+                          kAutoTuneMaxBlockChunks)
+                    : 1u;
+                profile.sources["RIVUS_BLOCK_CHUNKS"] = SettingSource::kTopology;
+            }
+            const size_t cpb = std::min(rt.gather.chunks_per_block, raw_chunks);
+            rt.gather.chunks_per_block = cpb;
+            const size_t aligned_chunks = (raw_chunks / cpb) * cpb;
+            rt.gather.pool_bytes = std::min<size_t>(
+                static_cast<size_t>(kMaxPoolBytes), aligned_chunks * rt.gather.chunk_bytes);
+            profile.sources["RIVUS_POOL_CHUNKS"] = SettingSource::kTopology;
+        } else {
+            profile.sources["RIVUS_POOL_CHUNKS"] = SettingSource::kDefault;
+        }
+    } else {
+        profile.sources["RIVUS_POOL_CHUNKS"] = SettingSource::kDefault;
+    }
+
+    // Recompute burst_bytes against final chunk_bytes and cover at least one coalesced block.
+    rt.rate.burst_bytes = resolved->burst_chunks * rt.gather.chunk_bytes;
+    if (!HasEnv(env_lookup, "RIVUS_BURST_CHUNKS")) {
+        const size_t block_bytes = rt.gather.chunks_per_block * rt.gather.chunk_bytes;
+        if (block_bytes > rt.rate.burst_bytes) {
+            rt.rate.burst_bytes = block_bytes;
+            profile.sources["RIVUS_BURST_CHUNKS"] = SettingSource::kTopology;
+        }
+    }
+
+    if (rt.affinity.enabled && !profile.matched_nics.empty()) {
+        HardwareTopology filtered_topo = topology;
+        filtered_topo.nics = profile.matched_nics;
+        if (Status s = PlanRailCpus(profile, filtered_topo, /*reserved_cores=*/1, env_lookup);
+            !s.ok()) {
+            return s;
+        }
+    }
+    return profile;
 }
 
 void ApplyMooncakeTransferEnv(const HardwareProfile& profile, bool overwrite) {

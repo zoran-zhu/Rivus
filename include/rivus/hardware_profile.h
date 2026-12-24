@@ -37,6 +37,8 @@ enum class SettingSource : uint8_t {
 struct HardwareTopology {
     std::string cpu_model;
     std::string gpu_model;
+    bool cpu_has_avx512 = false;
+    // Total L3/LLC capacity per NUMA node (summed across unique L3 domains on that node).
     std::map<int, size_t> llc_bytes;
     std::vector<CpuCoreTopology> cores;
     // All active RDMA NICs detected on this host before profile filtering.
@@ -74,6 +76,11 @@ Expected<HardwareProfile> LoadHardwareProfileFromString(const std::string& yaml_
 
 Expected<HardwareProfile> LoadHardwareProfile(const std::string& path,
     const HardwareTopology& topology, const EnvLookup& env_lookup = nullptr);
+
+// Derives a default profile from host topology and RIVUS_* env overrides.
+// `rails_per_numa` supplies per-NUMA rail counts when `topology.nics` is empty.
+Expected<HardwareProfile> AutoTuneHardwareProfile(const HardwareTopology& topology,
+    const EnvLookup& env_lookup = nullptr, const std::map<int, size_t>& rails_per_numa = {});
 
 // Exports MC_NUM_QP_PER_EP, MC_WORKERS_PER_CTX, and MC_SLICE_SIZE into the
 // process environment so unmodified upstream Mooncake TransferEngine picks them up.
