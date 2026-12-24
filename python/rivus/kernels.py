@@ -18,13 +18,20 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
-from rivus.device import ACCELERATOR_TYPES, device_module, infer_active_device, stream_handle
+from rivus.device import (
+    ACCELERATOR_TYPES,
+    device_module,
+    infer_active_device,
+    multi_processor_count,
+    stream_handle,
+)
 
 _DEFAULT_NPU_ARCH = "dav-3510"
 _DEFAULT_NPU_BLOCK_QUOTA = 32
 _VEC16_ALIGN_BYTES = 16
 _VEC8_ALIGN_BYTES = 8
 _DOORBELL_ALIGN_BYTES = 32
+_DOORBELL_ALIGN_U64 = _DOORBELL_ALIGN_BYTES // 8
 _INT32_MAX = (1 << 31) - 1
 _UINT64_MAX = (1 << 64) - 1
 _ACL_MEMCPY_DEVICE_TO_HOST = 2
@@ -138,6 +145,20 @@ def _resolve_device_type(device_type: str | None) -> str:
     return active.type if active is not None else "cuda"
 
 
+def _kernel_cache_dir() -> Path:
+    cache_env = os.environ.get("RIVUS_KERNEL_CACHE_DIR", "").strip()
+    cache_dir = Path(cache_env) if cache_env else (Path.home() / ".cache" / "rivus")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+@contextlib.contextmanager
+def _jit_build_lock(lock_path: Path):
+    with open(lock_path, "a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def _load_cuda_kernels() -> ModuleType:
     try:
         return importlib.import_module("rivus._kernels")
@@ -151,13 +172,15 @@ def _load_cuda_kernels() -> ModuleType:
 
     from torch.utils.cpp_extension import load
 
-    return load(
-        name="rivus_kernels_jit",
-        sources=[str(src)],
-        extra_cflags=["-O3", "-std=c++20"],
-        extra_cuda_cflags=["-O3", "-std=c++20"],
-        verbose=False,
-    )
+    # Serialize concurrent multi-rank JIT builds so sibling ranks never import a half-built .so.
+    with _jit_build_lock(_kernel_cache_dir() / ".lock_kernels_cuda"):
+        return load(
+            name="rivus_kernels_jit",
+            sources=[str(src)],
+            extra_cflags=["-O3", "-std=c++20"],
+            extra_cuda_cflags=["-O3", "-std=c++20"],
+            verbose=False,
+        )
 
 
 def _load_npu_kernels() -> _NpuKernelModule:
@@ -232,17 +255,13 @@ def _jit_compile_npu_so(src: Path, bisheng: str) -> Path:
     hasher.update(" ".join(compile_flags).encode())
     cache_key = hasher.hexdigest()[:16]
 
-    cache_env = os.environ.get("RIVUS_KERNEL_CACHE_DIR", "").strip()
-    cache_dir = Path(cache_env) if cache_env else (Path.home() / ".cache" / "rivus")
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = _kernel_cache_dir()
     target_so = cache_dir / f"_kernels_npu_{arch}_{cache_key}.so"
     if target_so.is_file():
         return target_so
 
     # Serialize concurrent multi-rank JIT builds via flock and publish atomically via os.replace.
-    lock_path = cache_dir / f".lock_kernels_npu_{arch}_{cache_key}"
-    with open(lock_path, "wb") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    with _jit_build_lock(cache_dir / f".lock_kernels_npu_{arch}_{cache_key}"):
         if target_so.is_file():
             return target_so
 
@@ -294,6 +313,7 @@ class _NpuKernelModule:
         self._state_lock = threading.Lock()
         self._acl: ctypes.CDLL | None = None
         self._acl_get_last_error: Any = None
+        self._aiv_cores: dict[int, int] = {}
         self._signal_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._signal_stream_slots: dict[tuple[int, int], int] = {}
         self._signal_next_slot: dict[int, int] = {}
@@ -460,6 +480,7 @@ class _NpuKernelModule:
         num_shards: int = 1,
         rank_stride_bytes: int = 0,
         abort_flag: torch.Tensor | int | None = None,
+        contig_flag: torch.Tensor | int | None = None,
     ) -> None:
         _check(
             src_page_ptrs.device.type == "npu"
@@ -471,27 +492,9 @@ class _NpuKernelModule:
         )
         num_pages, num_regions = src_page_ptrs.shape
         device = src_page_ptrs.device
-
+        meta_regions = self._validate_scatter_tables(dst_index_tables, region_meta, device)
         _check(
-            dst_index_tables.device == device
-            and dst_index_tables.is_contiguous()
-            and dst_index_tables.dim() == 2
-            and dst_index_tables.dtype == torch.int64
-            and dst_index_tables.size(0) == num_regions
-            and dst_index_tables.size(1) == 2,
-            "dst_index_tables must be a 2D contiguous int64 NPU tensor [num_regions, 2]",
-        )
-        _check(
-            region_meta.device == device
-            and region_meta.is_contiguous()
-            and region_meta.dim() == 2
-            and region_meta.dtype == torch.int64
-            and region_meta.size(0) == num_regions
-            and region_meta.size(1) == 5,
-            "region_meta must be a 2D contiguous int64 NPU tensor [num_regions, 5]",
-        )
-        _check(
-            num_regions > 0
+            meta_regions == num_regions
             and page_tokens > 0
             and block_quota > 0
             and num_shards > 0
@@ -501,13 +504,16 @@ class _NpuKernelModule:
             ),
             "invalid scatter_strided_to_paged dimensions or shard configuration",
         )
-        abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
+        abort_ptr = self._resolve_flag_ptr(abort_flag, device, "abort_flag")
+        contig_ptr = self._resolve_flag_ptr(contig_flag, device, "contig_flag")
         if num_pages == 0:
             return
 
         with self._device_context(device):
             stream_ptr = self._resolve_stream(device, None)
-            block_dim = min(block_quota, num_pages * num_regions)
+            block_dim = max(
+                1, min(block_quota, num_pages * num_regions, self._max_aiv_cores(device))
+            )
             self._lib.rivus_ascend_scatter_strided_to_paged(
                 stream_ptr,
                 block_dim,
@@ -520,8 +526,129 @@ class _NpuKernelModule:
                 num_shards,
                 rank_stride_bytes,
                 abort_ptr,
+                contig_ptr,
             )
             self._check_launch_error("scatter_strided_to_paged")
+
+    def check_contiguous(
+        self,
+        dst_index_tables: torch.Tensor,
+        region_geometry: torch.Tensor,
+        num_pages_max: int,
+        page_tokens: int,
+        contig_flag: torch.Tensor | int,
+        stream: int | None = None,
+    ) -> None:
+        device = dst_index_tables.device
+        _check(device.type == "npu", "dst_index_tables must be an NPU tensor")
+        num_regions = self._validate_scatter_tables(
+            dst_index_tables, region_geometry, device, meta_name="region_geometry"
+        )
+        _check(
+            num_pages_max >= 0 and page_tokens > 0,
+            "invalid check_contiguous dimensions",
+        )
+        contig_ptr = self._resolve_flag_ptr(contig_flag, device, "contig_flag")
+        _check(contig_ptr != 0, "contig_flag must be non-null")
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, stream)
+            self._lib.rivus_ascend_check_contiguous(
+                stream_ptr,
+                dst_index_tables.data_ptr(),
+                region_geometry.data_ptr(),
+                num_pages_max,
+                num_regions,
+                page_tokens,
+                contig_ptr,
+            )
+            self._check_launch_error("check_contiguous")
+
+    def wait_scatter_credit(
+        self,
+        doorbell: torch.Tensor,
+        flag_stride_u64: int,
+        num_sources: int,
+        layer: int,
+        credit_offset_u64: int,
+        write_credit: bool,
+        src_page_ptrs: torch.Tensor | None,
+        dst_index_tables: torch.Tensor,
+        region_meta: torch.Tensor,
+        page_tokens: int,
+        block_quota: int = 32,
+        *,
+        abort_flag: torch.Tensor | int | None = None,
+        contig_flag: torch.Tensor | int | None = None,
+        stream: int | None = None,
+    ) -> None:
+        gm_base, device, numel = self._resolve_u64_buffer(
+            doorbell, _DOORBELL_ALIGN_BYTES, "doorbell"
+        )
+        num_regions = self._validate_scatter_tables(dst_index_tables, region_meta, device)
+        _check(
+            flag_stride_u64 > 0
+            and flag_stride_u64 % _DOORBELL_ALIGN_U64 == 0
+            and num_sources >= 0
+            and layer >= 0
+            and credit_offset_u64 >= 0
+            and page_tokens > 0
+            and block_quota > 0,
+            "invalid wait_scatter_credit parameters",
+        )
+        if num_sources > 0 and numel is not None:
+            aligned_end = (layer & ~(_DOORBELL_ALIGN_U64 - 1)) + _DOORBELL_ALIGN_U64
+            max_wait = (num_sources - 1) * flag_stride_u64 + aligned_end
+            _check(max_wait <= numel, "wait_scatter_credit doorbell slot out of bounds")
+            if write_credit:
+                max_cred = (num_sources - 1) * flag_stride_u64 + credit_offset_u64
+                _check(max_cred < numel, "wait_scatter_credit credit slot out of bounds")
+
+        if src_page_ptrs is not None:
+            _check(
+                src_page_ptrs.device == device
+                and src_page_ptrs.is_contiguous()
+                and src_page_ptrs.dim() == 2
+                and _is_pointer_dtype(src_page_ptrs.dtype)
+                and src_page_ptrs.size(1) == num_regions,
+                "src_page_ptrs must be a 2D contiguous int64/uint64 NPU tensor [num_pages, "
+                "num_regions] on the same device",
+            )
+            num_pages_max = src_page_ptrs.size(0)
+            src_ptr = src_page_ptrs.data_ptr()
+            # AscendC::SyncAll() deadlocks if block_dim exceeds physical AIV cores.
+            block_dim = max(
+                1, min(block_quota, num_pages_max * num_regions, self._max_aiv_cores(device))
+            )
+        else:
+            num_pages_max = 0
+            src_ptr = 0
+            block_dim = 1
+
+        abort_ptr = self._resolve_flag_ptr(abort_flag, device, "abort_flag")
+        contig_ptr = self._resolve_flag_ptr(contig_flag, device, "contig_flag")
+
+        with self._device_context(device):
+            stream_ptr = self._resolve_stream(device, stream)
+            self._lib.rivus_ascend_wait_scatter_credit(
+                stream_ptr,
+                block_dim,
+                gm_base,
+                flag_stride_u64,
+                num_sources,
+                layer,
+                credit_offset_u64,
+                1 if write_credit else 0,
+                src_ptr,
+                dst_index_tables.data_ptr(),
+                region_meta.data_ptr(),
+                num_pages_max,
+                num_regions,
+                page_tokens,
+                abort_ptr,
+                contig_ptr,
+            )
+            self._check_launch_error("wait_scatter_credit")
 
     def signal_layer_pd_transfer_ready(
         self,
@@ -582,14 +709,15 @@ class _NpuKernelModule:
         )
         _check(0 <= slot_idx <= _UINT64_MAX, "slot_idx must fit in uint64")
         if numel is not None:
-            # Kernel reads a 32-byte aligned 4-slot uint64 block at (slot_idx & ~3).
+            # Kernel reads a 32-byte aligned block at (slot_idx & ~(_DOORBELL_ALIGN_U64 - 1)).
+            block_end = (slot_idx & ~(_DOORBELL_ALIGN_U64 - 1)) + _DOORBELL_ALIGN_U64
             _check(
-                slot_idx < numel and ((slot_idx & ~3) + 4) <= numel,
+                slot_idx < numel and block_end <= numel,
                 f"slot_idx {slot_idx} requires 32B-aligned block ending at "
-                f"{(slot_idx & ~3) + 4} <= doorbell.numel() ({numel})",
+                f"{block_end} <= doorbell.numel() ({numel})",
             )
         _check(0 < target <= _UINT64_MAX, "target must be a positive uint64")
-        abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
+        abort_ptr = self._resolve_flag_ptr(abort_flag, device, "abort_flag")
 
         with self._device_context(device):
             stream_ptr = self._resolve_stream(device, stream)
@@ -624,7 +752,7 @@ class _NpuKernelModule:
                 max_idx < numel,
                 f"strided offset {max_idx} exceeds dst.numel() ({numel})",
             )
-        abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
+        abort_ptr = self._resolve_flag_ptr(abort_flag, device, "abort_flag")
 
         with self._device_context(device):
             stream_ptr = self._resolve_stream(device, stream)
@@ -669,26 +797,56 @@ class _NpuKernelModule:
         return gm_base, device, numel
 
     @staticmethod
-    def _resolve_abort_flag_ptr(
-        abort_flag: torch.Tensor | int | None, expected_device: torch.device
+    def _validate_scatter_tables(
+        dst_index_tables: torch.Tensor,
+        region_meta: torch.Tensor,
+        device: torch.device,
+        *,
+        meta_name: str = "region_meta",
     ) -> int:
-        if abort_flag is None:
+        _check(
+            dst_index_tables.device == device
+            and dst_index_tables.is_contiguous()
+            and dst_index_tables.dim() == 2
+            and dst_index_tables.dtype == torch.int64
+            and dst_index_tables.size(0) > 0
+            and dst_index_tables.size(1) == 2,
+            "dst_index_tables must be a non-empty 2D contiguous int64 NPU tensor [num_regions, 2]",
+        )
+        num_regions = int(dst_index_tables.size(0))
+        _check(
+            region_meta.device == device
+            and region_meta.is_contiguous()
+            and region_meta.dim() == 2
+            and region_meta.dtype == torch.int64
+            and region_meta.size(0) == num_regions
+            and region_meta.size(1) == 5,
+            f"{meta_name} must be a 2D contiguous int64 NPU tensor [num_regions, 5] "
+            "on the same device",
+        )
+        return num_regions
+
+    @staticmethod
+    def _resolve_flag_ptr(
+        flag: torch.Tensor | int | None, expected_device: torch.device, name: str
+    ) -> int:
+        if flag is None:
             return 0
-        if isinstance(abort_flag, torch.Tensor):
+        if isinstance(flag, torch.Tensor):
             _check(
-                abort_flag.device == expected_device
-                and abort_flag.is_contiguous()
-                and _is_pointer_dtype(abort_flag.dtype)
-                and abort_flag.numel() >= 4,
-                "abort_flag must be a contiguous int64/uint64 NPU tensor of at least 4 elements "
-                "on the same device",
+                flag.device == expected_device
+                and flag.is_contiguous()
+                and _is_pointer_dtype(flag.dtype)
+                and flag.numel() >= _DOORBELL_ALIGN_U64,
+                f"{name} must be a contiguous int64/uint64 NPU tensor of at least "
+                f"{_DOORBELL_ALIGN_U64} elements on the same device",
             )
-            ptr = abort_flag.data_ptr()
+            ptr = flag.data_ptr()
         else:
-            ptr = int(abort_flag)
+            ptr = int(flag)
         _check(
             ptr != 0 and ptr % _DOORBELL_ALIGN_BYTES == 0,
-            "abort_flag pointer must be non-zero and 32-byte aligned",
+            f"{name} pointer must be non-zero and {_DOORBELL_ALIGN_BYTES}-byte aligned",
         )
         return ptr
 
@@ -730,6 +888,34 @@ class _NpuKernelModule:
             ctypes.c_uint64,
             ctypes.c_uint64,
             ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        self._lib.rivus_ascend_check_contiguous.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+        ]
+        self._lib.rivus_ascend_wait_scatter_credit.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint8,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
         ]
         self._lib.rivus_ascend_wait_doorbell.argtypes = [
             ctypes.c_void_p,
@@ -759,6 +945,27 @@ class _NpuKernelModule:
         if self._npu is None:
             self._npu = device_module(device)
         return self._npu
+
+    def _max_aiv_cores(self, device: torch.device) -> int:
+        idx = int(device.index) if device.index is not None else 0
+        with self._state_lock:
+            cached = self._aiv_cores.get(idx)
+            if cached is not None:
+                return cached
+        # Prefer vector_core_num first; fall back to 1 (never 64) so SyncAll() cannot deadlock.
+        cores = 1
+        try:
+            props = self._npu_module(device).get_device_properties(device)
+            for attr in ("vector_core_num", "multi_processor_count", "cube_core_num"):
+                val = getattr(props, attr, 0)
+                if val and int(val) > 0:
+                    cores = int(val)
+                    break
+        except Exception:
+            cores = 1
+        with self._state_lock:
+            self._aiv_cores[idx] = cores
+        return cores
 
     def _device_context(self, device: torch.device) -> Any:
         mod = self._npu_module(device)

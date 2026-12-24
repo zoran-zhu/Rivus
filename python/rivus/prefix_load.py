@@ -214,10 +214,15 @@ class LoadReceiver:
         self._dev_mod = device_module(self._device)
         self._num_layers = first.num_layers
         self._page_tokens = first.page_tokens
+        # Reserve half of NPU AIV cores for concurrent forward overlap and stay within SyncAll cap.
         self._scatter_blocks = (
             self._cfg.scatter_blocks
             if self._cfg.scatter_blocks is not None
-            else 16 * multi_processor_count(self._device)
+            else (
+                max(1, multi_processor_count(self._device) // 2)
+                if self._device.type == "npu"
+                else 16 * multi_processor_count(self._device)
+            )
         )
 
         self._ring_planner = PrefixRingPlanner(
@@ -938,6 +943,16 @@ class LoadReceiver:
             dst_cpu[r.region_index, 1] = handle._num_pages_by_pool[r.pool_name]
         with self._dev_mod.stream(self._load_stream):
             self._dst_index_tables_gpu.copy_(self._dst_index_tables_cpu, non_blocking=True)
+            check_contig = getattr(load_kernels(self._device.type), "check_contiguous", None)
+            if check_contig is not None and handle._max_num_pages > 0:
+                check_contig(
+                    self._dst_index_tables_gpu,
+                    self._ring_planner.region_geometry,
+                    handle._max_num_pages,
+                    self._page_tokens,
+                    self._doorbell.contig_flag,
+                    stream=stream_handle(self._load_stream),
+                )
 
         history_tokens = max(
             (int(t.numel()) for t in handle._dst_token_indices.values()), default=0
@@ -1034,62 +1049,91 @@ class LoadReceiver:
             if wait_start_ev is not None:
                 wait_start_ev.record(self._load_stream)
 
-            self._doorbell.enqueue_layer_wait(kernels, num_sources, layer, load_sh)
-
-            start_ev = self._layer0_start_event if layer == 0 else None
-            if start_ev is not None:
-                start_ev.record(self._load_stream)
-
-            if layer_bytes > 0 and handle._max_num_pages > 0:
-                if self._num_shards > 1:
-                    gather_ring = self._ring_planner.gather_ring
-                    assert gather_ring is not None
-                    canon_bytes = plan.canonical_layer_bytes[layer]
-                    if plan.canonical_gather_tables:
-                        canon_buf = self._ring_planner.canonical_slot_buf
-                        assert canon_buf is not None
-                        assert plan.canonical_index_tables_gpu is not None
-                        kernels.scatter_strided_to_paged(
-                            plan.slot_tables[layer][slot],
-                            plan.canonical_index_tables_gpu,
-                            plan.canonical_meta[layer],
-                            1,
-                            handle._scatter_blocks,
-                            1,
-                            0,
-                            abort_flag=self._doorbell.abort_flag,
-                        )
-                        local_slice = canon_buf[:canon_bytes]
-                        scatter_table = plan.canonical_gather_tables[layer][slot]
-                    else:
-                        local_start = slot * plan.ring_slot_bytes
-                        local_slice = self._ring[local_start : local_start + canon_bytes]
-                        scatter_table = plan.slot_tables[layer][slot]
-                    gather_start = slot * plan.canonical_slot_bytes * self._num_shards
-                    gather_slice = gather_ring[
-                        gather_start : gather_start + canon_bytes * self._num_shards
-                    ]
-                    torch.distributed.all_gather_into_tensor(
-                        gather_slice, local_slice, group=self._gather_group
-                    )
-                    rank_stride = canon_bytes
-                else:
-                    scatter_table = plan.slot_tables[layer][slot]
-                    rank_stride = 0
-
-                kernels.scatter_strided_to_paged(
-                    scatter_table,
-                    self._dst_index_tables_gpu,
-                    self._ring_planner.region_meta[layer],
-                    self._page_tokens,
-                    handle._scatter_blocks,
-                    self._num_shards,
-                    rank_stride,
-                    abort_flag=self._doorbell.abort_flag,
+            write_credit = layer < self._num_layers - self._cfg.ring_slots
+            has_fused = self._num_shards == 1 and hasattr(kernels, "wait_scatter_credit")
+            # Keep layer 0 split under compute-aware rate policies (even if batch_meta arrives
+            # late via on_first_layer_begin) so startup_wait_ms and restore_ms stay separate.
+            use_fused = has_fused and (
+                layer > 0 or isinstance(self._rate_policy, UnlimitedRatePolicy)
+            )
+            if use_fused:
+                start_ev = self._layer0_start_event if layer == 0 else None
+                if start_ev is not None:
+                    start_ev.record(self._load_stream)
+                has_data = layer_bytes > 0 and handle._max_num_pages > 0
+                self._doorbell.enqueue_fused_layer_restore(
+                    kernels,
+                    num_sources,
+                    layer,
+                    slot,
+                    write_credit=write_credit,
+                    src_page_ptrs=plan.slot_tables[layer][slot] if has_data else None,
+                    dst_index_tables=self._dst_index_tables_gpu,
+                    region_meta=self._ring_planner.region_meta[layer],
+                    page_tokens=self._page_tokens,
+                    block_quota=handle._scatter_blocks if has_data else 1,
+                    stream_ptr=load_sh,
                 )
+            else:
+                self._doorbell.enqueue_layer_wait(kernels, num_sources, layer, load_sh)
 
-            if layer < self._num_layers - self._cfg.ring_slots:
-                self._doorbell.enqueue_layer_credit(kernels, num_sources, layer, slot, load_sh)
+                start_ev = self._layer0_start_event if layer == 0 else None
+                if start_ev is not None:
+                    start_ev.record(self._load_stream)
+
+                if layer_bytes > 0 and handle._max_num_pages > 0:
+                    if self._num_shards > 1:
+                        gather_ring = self._ring_planner.gather_ring
+                        assert gather_ring is not None
+                        canon_bytes = plan.canonical_layer_bytes[layer]
+                        if plan.canonical_gather_tables:
+                            canon_buf = self._ring_planner.canonical_slot_buf
+                            assert canon_buf is not None
+                            assert plan.canonical_index_tables_gpu is not None
+                            kernels.scatter_strided_to_paged(
+                                plan.slot_tables[layer][slot],
+                                plan.canonical_index_tables_gpu,
+                                plan.canonical_meta[layer],
+                                1,
+                                handle._scatter_blocks,
+                                1,
+                                0,
+                                abort_flag=self._doorbell.abort_flag,
+                            )
+                            local_slice = canon_buf[:canon_bytes]
+                            scatter_table = plan.canonical_gather_tables[layer][slot]
+                        else:
+                            local_start = slot * plan.ring_slot_bytes
+                            local_slice = self._ring[local_start : local_start + canon_bytes]
+                            scatter_table = plan.slot_tables[layer][slot]
+                        gather_start = slot * plan.canonical_slot_bytes * self._num_shards
+                        gather_slice = gather_ring[
+                            gather_start : gather_start + canon_bytes * self._num_shards
+                        ]
+                        torch.distributed.all_gather_into_tensor(
+                            gather_slice, local_slice, group=self._gather_group
+                        )
+                        rank_stride = canon_bytes
+                    else:
+                        scatter_table = plan.slot_tables[layer][slot]
+                        rank_stride = 0
+
+                    scatter_kwargs: dict[str, Any] = {"abort_flag": self._doorbell.abort_flag}
+                    if getattr(kernels, "check_contiguous", None) is not None:
+                        scatter_kwargs["contig_flag"] = self._doorbell.contig_flag
+                    kernels.scatter_strided_to_paged(
+                        scatter_table,
+                        self._dst_index_tables_gpu,
+                        self._ring_planner.region_meta[layer],
+                        self._page_tokens,
+                        handle._scatter_blocks,
+                        self._num_shards,
+                        rank_stride,
+                        **scatter_kwargs,
+                    )
+
+                if write_credit:
+                    self._doorbell.enqueue_layer_credit(kernels, num_sources, layer, slot, load_sh)
             event.record(self._load_stream)
 
         if layer == 0:
@@ -1150,13 +1194,16 @@ class _DeviceDoorbell:
         flags_u64 = max_sources * self._flag_stride
         warmup_u64 = 8  # 64B warmup tail (multiple of 32B)
         abort_u64 = 4  # 32B-aligned abort_flag block for device kernels
-        total_u64 = flags_u64 + warmup_u64 + abort_u64
+        contig_u64 = 4  # 32B-aligned contig_flag block for once-per-load contiguity check
+        total_u64 = flags_u64 + warmup_u64 + abort_u64 + contig_u64
         with dev_mod.device(device):
             dev_idx = int(device.index) if device.index is not None else 0
             self._backing = load_kernels(device.type).alloc_doorbell_u64(total_u64, dev_idx)
             self._abort_stream = dev_mod.Stream(device=device)
         self.flags_device = self._backing[:flags_u64].view(max_sources, self._flag_stride)
-        self.abort_flag = self._backing[flags_u64 + warmup_u64 :]
+        self._abort_off = flags_u64 + warmup_u64
+        self.abort_flag = self._backing[self._abort_off : self._abort_off + abort_u64]
+        self.contig_flag = self._backing[self._abort_off + abort_u64 :]
         self._base_ptr = self._backing.data_ptr()
         self._warmup_addr = self._base_ptr + flags_u64 * 8
 
@@ -1187,7 +1234,7 @@ class _DeviceDoorbell:
     def reset(self, num_sources: int, load_stream: Any) -> None:
         with self._dev_mod.stream(load_stream):
             self.flags_device[:num_sources].zero_()
-            self.abort_flag.zero_()
+            self._backing[self._abort_off :].zero_()
         load_stream.synchronize()
 
     def abort(self, num_sources: int) -> None:
@@ -1235,6 +1282,38 @@ class _DeviceDoorbell:
             stream=stream_ptr,
             abort_flag=self.abort_flag,
             abort_value=DOORBELL_ERROR,
+        )
+
+    def enqueue_fused_layer_restore(
+        self,
+        kernels: Any,
+        num_sources: int,
+        layer: int,
+        slot: int,
+        *,
+        write_credit: bool,
+        src_page_ptrs: torch.Tensor | None,
+        dst_index_tables: torch.Tensor,
+        region_meta: torch.Tensor,
+        page_tokens: int,
+        block_quota: int,
+        stream_ptr: int | None,
+    ) -> None:
+        kernels.wait_scatter_credit(
+            self._backing,
+            self._flag_stride,
+            num_sources,
+            layer,
+            self._num_layers + slot,
+            write_credit,
+            src_page_ptrs,
+            dst_index_tables,
+            region_meta,
+            page_tokens,
+            block_quota,
+            abort_flag=self.abort_flag,
+            contig_flag=self.contig_flag,
+            stream=stream_ptr,
         )
 
     def has_source_error(self) -> bool:

@@ -445,3 +445,129 @@ def test_validation_rejects_invalid_inputs(active_device: torch.device):
     bad_staging = torch.zeros((1, 2, 24), dtype=torch.uint8, device=dev)  # not 16B aligned
     with pytest.raises(RuntimeError):
         ops.gather_paged_to_contiguous(ptrs, page_ids, bad_staging, 24, 0)
+
+
+def test_ascend_check_contiguous_and_fused_wait_scatter_credit(active_device: torch.device):
+    """Verify Ascend check_contiguous and fused wait_scatter_credit (happy + abort paths)."""
+    dev = active_device
+    if dev.type != "npu":
+        pytest.skip("Ascend NPU fused kernel test")
+
+    mod = device_module(dev)
+    ops = load_kernels("npu")
+    page_tokens, row_bytes, num_pages = 4, 64, 80
+    page_bytes = page_tokens * row_bytes
+    total_pages = 96
+    # gcd(7, 96) == 1 -> 80 distinct non-monotonic page IDs (> 64 AIV cores).
+    chosen_pages = [(p * 7 + 3) % total_pages for p in range(num_pages)]
+    src_pages = torch.randint(1, 250, (num_pages, page_bytes), dtype=torch.uint8, device=dev)
+    dst_pool = torch.zeros((total_pages * page_tokens, row_bytes), dtype=torch.uint8, device=dev)
+    src_ptrs = torch.tensor(
+        [[src_pages[p].data_ptr()] for p in range(num_pages)], dtype=torch.int64, device=dev
+    )
+    region_meta = torch.tensor(
+        [[dst_pool.data_ptr(), row_bytes, row_bytes, page_tokens, 1]],
+        dtype=torch.int64,
+        device=dev,
+    )
+    region_geom = torch.tensor(
+        [[0, row_bytes, row_bytes, page_tokens, 1]], dtype=torch.int64, device=dev
+    )
+
+    # 1) Contiguous page indices -> contig_flag == 1; non-contiguous -> contig_flag == 0.
+    contig_idx = torch.tensor(
+        [p * page_tokens + t for p in chosen_pages for t in range(page_tokens)],
+        dtype=torch.int64,
+        device=dev,
+    )
+    shuf_idx = contig_idx.clone()
+    shuf_idx[1], shuf_idx[2] = int(contig_idx[2].item()), int(contig_idx[1].item())
+    contig_flag = torch.zeros(4, dtype=torch.int64, device=dev)
+    stream = mod.Stream(device=dev)
+
+    dst_tables = torch.tensor([[contig_idx.data_ptr(), num_pages]], dtype=torch.int64, device=dev)
+    mod.synchronize()
+    ops.check_contiguous(
+        dst_tables, region_geom, num_pages, page_tokens, contig_flag, stream=stream_handle(stream)
+    )
+    stream.synchronize()
+    assert int(contig_flag[0].cpu().item()) == 1
+
+    shuf_tables = torch.tensor([[shuf_idx.data_ptr(), num_pages]], dtype=torch.int64, device=dev)
+    mod.synchronize()
+    ops.check_contiguous(
+        shuf_tables, region_geom, num_pages, page_tokens, contig_flag, stream=stream_handle(stream)
+    )
+    stream.synchronize()
+    assert int(contig_flag[0].cpu().item()) == 0
+
+    # 2) Fused wait_scatter_credit happy path (2 sources, layer=1, credit_offset=6).
+    num_sources, flag_stride = 2, 12
+    backing = ops.alloc_doorbell_u64(num_sources * flag_stride + 8, dev.index or 0)
+    flags = backing[: num_sources * flag_stride].view(num_sources, flag_stride)
+    abort_flag = backing[num_sources * flag_stride : num_sources * flag_stride + 4]
+    fused_contig = backing[num_sources * flag_stride + 4 :]
+
+    def _run_fused(tables: torch.Tensor, meta: torch.Tensor = region_meta) -> None:
+        ops.wait_scatter_credit(
+            backing,
+            flag_stride,
+            num_sources,
+            1,
+            6,
+            True,
+            src_ptrs,
+            tables,
+            meta,
+            page_tokens,
+            1024,  # Exceeds physical AIV core count; verifies SyncAll-safe clamping.
+            abort_flag=abort_flag,
+            contig_flag=fused_contig,
+            stream=stream_handle(stream),
+        )
+        stream.synchronize()
+
+    flags[:, 1] = 2  # layer + 1 already ready for both sources
+    fused_contig[0] = 1
+    mod.synchronize()
+    _run_fused(dst_tables)
+    assert int(abort_flag[0].cpu().item()) == 0
+    for s in range(num_sources):
+        assert int(flags[s, 6].cpu().item()) == 2
+    for idx, p in enumerate(chosen_pages):
+        got = dst_pool[p * page_tokens : (p + 1) * page_tokens].reshape(-1).cpu()
+        assert torch.equal(got, src_pages[idx].cpu())
+
+    # 3) Non-contiguous fallback (contig_flag == 0) still scatters shuffled rows accurately.
+    dst_pool.zero_()
+    flags[:, 6] = 0
+    fused_contig[0] = 0
+    mod.synchronize()
+    _run_fused(shuf_tables)
+    assert int(abort_flag[0].cpu().item()) == 0
+    shuf_cpu = shuf_idx.cpu().tolist()
+    got_pool = dst_pool.cpu()
+    for idx in range(num_pages):
+        for t in range(page_tokens):
+            row = shuf_cpu[idx * page_tokens + t]
+            exp = src_pages[idx, t * row_bytes : (t + 1) * row_bytes].cpu()
+            assert torch.equal(got_pool[row], exp)
+
+    # 4) Source DOORBELL_ERROR -> sets abort_flag=1, skips scatter, writes DOORBELL_ERROR credit.
+    dst_pool.zero_()
+    flags.zero_()
+    abort_flag.zero_()
+    fused_contig[0] = 1
+    flags[0, 1] = 2
+    flags[1, 1] = DOORBELL_ERROR
+    mod.synchronize()
+    _run_fused(dst_tables)
+    assert int(abort_flag[0].cpu().item()) == 1
+    assert torch.all(dst_pool.cpu() == 0)
+    for s in range(num_sources):
+        assert int(flags[s, 6].cpu().item()) == DOORBELL_ERROR
+
+    # 5) Boundary validation rejects malformed region_meta shapes before kernel launch.
+    bad_meta = torch.zeros((1, 4), dtype=torch.int64, device=dev)
+    with pytest.raises(RuntimeError, match="region_meta"):
+        _run_fused(dst_tables, meta=bad_meta)

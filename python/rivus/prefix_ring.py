@@ -337,6 +337,18 @@ class PrefixRingPlanner:
         ]
 
         self.region_meta: list[torch.Tensor] = []
+        # Layer-invariant [num_regions, 5] geometry (col 0 reserved) for once-per-load contiguity.
+        geom_rows = [
+            [
+                0,
+                r.buffer.row_stride_bytes,
+                r.buffer.row_bytes,
+                r.buffer.rows_per_page,
+                r.index_divisor,
+            ]
+            for r in self.regions
+        ]
+        self.region_geometry = torch.tensor(geom_rows, dtype=torch.int64, device=self._device)
         for layer in range(self._num_layers):
             rows = []
             for r in self.regions:
