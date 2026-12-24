@@ -63,7 +63,6 @@ class PrefixRingPlanner:
         self._ring_slots = ring_slots
         self._max_pages = max_pages
         self._num_layers = pools[0].num_layers
-        self._page_tokens = pools[0].page_tokens
 
         self._init_regions(pools, tp_group)
 
@@ -113,6 +112,9 @@ class PrefixRingPlanner:
         canonical_layer_bytes: list[int] = [0] * self._num_layers
         region_offsets_by_layer: list[dict[int, int]] = []
         for layer in range(self._num_layers):
+            if self.layer_num_shards[layer] <= 1:
+                region_offsets_by_layer.append({})
+                continue
             offset = 0
             reg_offsets: dict[int, int] = {}
             for r_idx in self._active_regions_by_layer[layer]:
@@ -230,17 +232,26 @@ class PrefixRingPlanner:
                     canon_gather_tables,
                 ) = self._prepare_canonical_sharded(num_pages_by_pool, max_num_pages)
 
-            if self.num_shards > 1 and is_canonical_sharded:
-                assert self.gather_ring is not None
-                ring_base = self.gather_ring.data_ptr()
-                slot_stride = canonical_slot_bytes * self.num_shards
-            else:
-                ring_base = self.ring.data_ptr()
-                slot_stride = ring_layout.slot_bytes
-            slot_offsets = np.arange(self._ring_slots, dtype=np.int64)[:, None] * slot_stride
+            direct_ring_base = self.ring.data_ptr()
+            direct_slot_offsets = (
+                np.arange(self._ring_slots, dtype=np.int64)[:, None] * ring_layout.slot_bytes
+            )
+            gather_ring_base = (
+                self.gather_ring.data_ptr()
+                if self.gather_ring is not None and is_canonical_sharded
+                else 0
+            )
+            gather_slot_offsets = (
+                np.arange(self._ring_slots, dtype=np.int64)[:, None]
+                * (canonical_slot_bytes * self.num_shards)
+                if gather_ring_base
+                else direct_slot_offsets
+            )
 
             for layer in range(self._num_layers):
+                use_gather_ring = self.layer_num_shards[layer] > 1 and is_canonical_sharded
                 pattern_key = (
+                    use_gather_ring,
                     self._active_regions_by_layer[layer],
                     tuple(
                         (
@@ -260,8 +271,10 @@ class PrefixRingPlanner:
                         layer=layer,
                         pat_idx=len(patterns),
                         positions_by_source=positions_by_source,
-                        ring_base=ring_base,
-                        slot_offsets=slot_offsets,
+                        ring_base=gather_ring_base if use_gather_ring else direct_ring_base,
+                        slot_offsets=(
+                            gather_slot_offsets if use_gather_ring else direct_slot_offsets
+                        ),
                     )
                     tbl.record_stream(load_stream)
                     views = tuple(tbl.unbind(0))
@@ -286,7 +299,7 @@ class PrefixRingPlanner:
     def _init_regions(self, pools: list[KVPoolSpec], tp_group: Any) -> None:
         tp_size = 1 if tp_group is None else int(torch.distributed.get_world_size(group=tp_group))
         seen_names: set[str] = set()
-        resolved_shards: set[int] = set()
+        pool_shards_by_name: dict[str, int] = {}
         for pool in pools:
             if pool.name in seen_names:
                 raise ValueError(f"duplicate pool name {pool.name!r}")
@@ -296,26 +309,16 @@ class PrefixRingPlanner:
                 raise ValueError(
                     f"pool {pool.name!r} num_layers ({pool.num_layers}) != {self._num_layers}"
                 )
-            if pool.page_tokens != self._page_tokens:
-                raise ValueError(
-                    f"pool {pool.name!r} page_tokens ({pool.page_tokens}) != {self._page_tokens}"
-                )
-            _, num_shards = pool.resolve_sharding(tp_size)
-            resolved_shards.add(num_shards)
+            _, pool_shards = pool.resolve_sharding(tp_size)
+            pool_shards_by_name[pool.name] = pool_shards
             seen_names.add(pool.name)
-
-        if len(resolved_shards) != 1:
-            raise ValueError(
-                "all pools in a LoadReceiver must resolve to the same num_shards; "
-                f"got {sorted(resolved_shards)}"
-            )
-        self.num_shards = next(iter(resolved_shards))
 
         self.regions: list[_RegionInfo] = []
         for pool in pools:
+            pool_shards = pool_shards_by_name[pool.name]
             for b_idx, buf in enumerate(pool.buffers):
-                shard_bytes = compute_shard_bytes(buf.full_page_bytes, self.num_shards)
-                if self.num_shards > 1 and buf.full_page_bytes % SHARD_ALIGNMENT_BYTES != 0:
+                shard_bytes = compute_shard_bytes(buf.full_page_bytes, pool_shards)
+                if pool_shards > 1 and buf.full_page_bytes % SHARD_ALIGNMENT_BYTES != 0:
                     raise ValueError(
                         f"sharded pool {pool.name!r} buffer {b_idx} full_page_bytes "
                         f"({buf.full_page_bytes}) must be a multiple of {SHARD_ALIGNMENT_BYTES}"
@@ -325,8 +328,9 @@ class PrefixRingPlanner:
                         region_index=len(self.regions),
                         pool_name=pool.name,
                         buffer=buf,
-                        index_divisor=self._page_tokens // buf.rows_per_page,
+                        index_divisor=pool.page_tokens // buf.rows_per_page,
                         shard_page_bytes=shard_bytes,
+                        num_shards=pool_shards,
                     )
                 )
 
@@ -335,6 +339,19 @@ class PrefixRingPlanner:
             tuple(r.region_index for r in self.regions if layer in r.buffer.layer_mapping)
             for layer in range(self._num_layers)
         ]
+
+        # Allow heterogeneous sharded (e.g. MLA) and direct (e.g. KDA/Mamba) pools in the same
+        # model so long as active pools on any single logical layer share the same shard count.
+        self.layer_num_shards: list[int] = []
+        for layer in range(self._num_layers):
+            layer_shards = {self.regions[r].num_shards for r in self._active_regions_by_layer[layer]}
+            if len(layer_shards) > 1:
+                raise ValueError(
+                    f"layer {layer} mixes incompatible sharding counts {sorted(layer_shards)}; "
+                    "active pools on the same layer must resolve to the same num_shards"
+                )
+            self.layer_num_shards.append(next(iter(layer_shards)) if layer_shards else 1)
+        self.num_shards = max(self.layer_num_shards, default=1)
 
         self.region_meta: list[torch.Tensor] = []
         # Layer-invariant [num_regions, 5] geometry (col 0 reserved) for once-per-load contiguity.
@@ -532,6 +549,9 @@ class PrefixRingPlanner:
                     )
             canonical_meta.append(torch.tensor(meta_rows, dtype=torch.int64, device=self._device))
 
+            if self.layer_num_shards[layer] <= 1:
+                canonical_gather_tables.append(())
+                continue
             views = gather_tables_by_pattern.get(active)
             if views is None:
                 tbl_np = np.zeros(
@@ -576,6 +596,7 @@ class _RegionInfo:
     buffer: KVBuffer
     index_divisor: int
     shard_page_bytes: int
+    num_shards: int = 1
 
 
 @dataclass(frozen=True)

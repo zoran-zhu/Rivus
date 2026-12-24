@@ -368,9 +368,9 @@ public:
         src_page_ptrs_.SetGlobalBuffer(src_page_ptrs, num_pages_max * num_regions);
         dst_index_tables_.SetGlobalBuffer(dst_index_tables, num_regions * kDstTableCols);
         region_meta_.SetGlobalBuffer(region_meta, num_regions * kRegionMetaCols);
+        (void)page_tokens;
         num_pages_max_ = num_pages_max;
         num_regions_ = num_regions;
-        page_tokens_ = page_tokens;
         num_shards_ = num_shards;
         rank_stride_bytes_ = rank_stride_bytes;
         abort_flag_ = abort_flag;
@@ -415,7 +415,7 @@ public:
             const uint64_t row_bytes = static_cast<uint64_t>(raw_row_bytes);
             const uint64_t rows_per_page = static_cast<uint64_t>(raw_rows_per_page);
             const uint64_t index_divisor = static_cast<uint64_t>(raw_index_divisor);
-            if (rows_per_page - 1ULL > (page_tokens_ - 1ULL) / index_divisor) continue;
+            const uint64_t region_page_tokens = rows_per_page * index_divisor;
 
             // Contiguous page slice per core enables bulk UB DMA for src_page_ptrs and indices.
             const uint64_t pages_per_blk = DivCeil(num_pages, block_num);
@@ -433,7 +433,7 @@ public:
 
             AscendC::GlobalTensor<int64_t> indices_gm;
             indices_gm.SetGlobalBuffer(
-                reinterpret_cast<__gm__ int64_t*>(idx_ptr_val), num_pages * page_tokens_);
+                reinterpret_cast<__gm__ int64_t*>(idx_ptr_val), num_pages * region_page_tokens);
 
             const bool single_shard_packed = (num_shards_ == 1 && dst_row_stride == row_bytes);
             const bool direct_burst =
@@ -460,7 +460,7 @@ public:
                             ? ptr_ub.GetValue(static_cast<uint32_t>(b * num_regions_ + region))
                             : src_page_ptrs_.GetValue(page * num_regions_ + region);
                         if (src_addr == 0) continue;
-                        const int64_t raw0 = indices_gm.GetValue(page * page_tokens_);
+                        const int64_t raw0 = indices_gm.GetValue(page * region_page_tokens);
                         if (raw0 < 0) continue;
                         const uint64_t first_dst_row = DivideIndex(
                             static_cast<uint64_t>(raw0), index_divisor, div_is_pow2, div_shift);
@@ -478,11 +478,11 @@ public:
 
             // Fast path 2: batch index reads into UB and burst-copy contiguous single-tile pages.
             const bool can_bulk_idx = single_shard_packed && (page_bytes <= kTileBytes) &&
-                (page_tokens_ <= kIdxUBElems) &&
-                (((page_tokens_ * sizeof(int64_t)) & (kUBAlignBytes - 1U)) == 0U) &&
+                (region_page_tokens <= kIdxUBElems) &&
+                (((region_page_tokens * sizeof(int64_t)) & (kUBAlignBytes - 1U)) == 0U) &&
                 ((idx_ptr_val & (kUBAlignBytes - 1U)) == 0U);
             if (can_bulk_idx) {
-                const uint64_t max_batch = kIdxUBElems / page_tokens_;
+                const uint64_t max_batch = kIdxUBElems / region_page_tokens;
                 const uint64_t batch_cap =
                     (max_batch < kIdxBatchPages) ? max_batch : kIdxBatchPages;
                 const uint32_t page_bytes_u32 = static_cast<uint32_t>(page_bytes);
@@ -491,8 +491,8 @@ public:
 
                 for (uint64_t p0 = p_start; p0 < p_end; p0 += batch_cap) {
                     const uint64_t nb = ((p_end - p0) < batch_cap) ? (p_end - p0) : batch_cap;
-                    AscendC::DataCopy(idx_ub, indices_gm[p0 * page_tokens_],
-                        static_cast<uint32_t>(nb * page_tokens_));
+                    AscendC::DataCopy(idx_ub, indices_gm[p0 * region_page_tokens],
+                        static_cast<uint32_t>(nb * region_page_tokens));
                     SyncHardEvent<AscendC::HardEvent::MTE2_S>();
 
                     for (uint64_t b = 0; b < nb; ++b) {
@@ -504,7 +504,7 @@ public:
                         }
                         uint64_t first = 0;
                         const bool contig =
-                            IsPageContiguous(idx_ub, static_cast<uint32_t>(b * page_tokens_),
+                            IsPageContiguous(idx_ub, static_cast<uint32_t>(b * region_page_tokens),
                                 rows_per_page, index_divisor, div_is_pow2, div_shift, first);
                         batch_dst_row[b] = contig ? static_cast<int64_t>(first) : kNonContigPage;
                     }
@@ -517,7 +517,7 @@ public:
                                 static_cast<uint64_t>(batch_dst_row[b]) * dst_row_stride);
                             CopyTileGMToGM(copy_q_, dst_ptr, src_base, page_bytes_u32);
                         } else {
-                            const uint32_t ib = static_cast<uint32_t>(b * page_tokens_);
+                            const uint32_t ib = static_cast<uint32_t>(b * region_page_tokens);
                             for (uint64_t r = 0; r < rows_per_page; ++r) {
                                 const int64_t raw_idx =
                                     idx_ub.GetValue(ib + static_cast<uint32_t>(r * index_divisor));
@@ -541,7 +541,7 @@ public:
                 const uint64_t src_addr = src_page_ptrs_.GetValue(page * num_regions_ + region);
                 if (src_addr == 0) continue;
                 auto* src_base = reinterpret_cast<__gm__ uint8_t*>(src_addr);
-                const uint64_t page_idx_base = page * page_tokens_;
+                const uint64_t page_idx_base = page * region_page_tokens;
 
                 uint64_t first_dst_row = 0;
                 if (single_shard_packed &&
@@ -597,7 +597,6 @@ private:
     AscendC::GlobalTensor<int64_t> region_meta_;
     uint64_t num_pages_max_{0};
     uint64_t num_regions_{0};
-    uint64_t page_tokens_{0};
     uint64_t num_shards_{1};
     uint64_t rank_stride_bytes_{0};
     __gm__ uint64_t* abort_flag_{nullptr};
@@ -658,6 +657,7 @@ extern "C" __global__ __aicore__ void rivus_ascend_check_contiguous_kernel(
     dst_tables_gm.SetGlobalBuffer(dst_index_tables, num_regions * kDstTableCols);
     region_geom_gm.SetGlobalBuffer(region_geometry, num_regions * kRegionMetaCols);
 
+    (void)page_tokens;
     uint64_t all_contig = 1ULL;
     for (uint64_t region = 0; all_contig != 0ULL && region < num_regions; ++region) {
         const uint64_t meta_off = region * kRegionMetaCols;
@@ -680,31 +680,28 @@ extern "C" __global__ __aicore__ void rivus_ascend_check_contiguous_kernel(
         const uint64_t rows_per_page = static_cast<uint64_t>(raw_rows_per_page);
         const uint64_t index_divisor = static_cast<uint64_t>(raw_index_divisor);
         if (rows_per_page <= 1ULL) continue;
-        if (rows_per_page - 1ULL > (page_tokens - 1ULL) / index_divisor) {
-            all_contig = 0ULL;
-            break;
-        }
+        const uint64_t region_page_tokens = rows_per_page * index_divisor;
 
         const bool div_is_pow2 = (index_divisor & (index_divisor - 1ULL)) == 0ULL;
         const uint32_t div_shift = div_is_pow2 ? Pow2Shift(index_divisor) : 0U;
         uint64_t ignored_first = 0;
 
-        if (page_tokens <= kIdxUBElems) {
-            const uint64_t pages_per_chunk = kIdxUBElems / page_tokens;
+        if (region_page_tokens <= kIdxUBElems) {
+            const uint64_t pages_per_chunk = kIdxUBElems / region_page_tokens;
             AscendC::LocalTensor<uint8_t> idx_u8 = idx_buf.Get<uint8_t>();
             AscendC::LocalTensor<int64_t> idx_i64 = idx_buf.Get<int64_t>();
             for (uint64_t p0 = 0; all_contig != 0ULL && p0 < num_pages; p0 += pages_per_chunk) {
                 const uint64_t cnt =
                     (p0 + pages_per_chunk <= num_pages) ? pages_per_chunk : (num_pages - p0);
                 const uint32_t copy_bytes =
-                    static_cast<uint32_t>(cnt * page_tokens * sizeof(int64_t));
+                    static_cast<uint32_t>(cnt * region_page_tokens * sizeof(int64_t));
                 CopyGMToUB(idx_u8,
                     reinterpret_cast<__gm__ uint8_t*>(
-                        idx_ptr_val + p0 * page_tokens * sizeof(int64_t)),
+                        idx_ptr_val + p0 * region_page_tokens * sizeof(int64_t)),
                     copy_bytes);
                 SyncHardEvent<AscendC::HardEvent::MTE2_S>();
                 for (uint64_t lp = 0; all_contig != 0ULL && lp < cnt; ++lp) {
-                    if (!IsPageContiguous(idx_i64, static_cast<uint32_t>(lp * page_tokens),
+                    if (!IsPageContiguous(idx_i64, static_cast<uint32_t>(lp * region_page_tokens),
                             rows_per_page, index_divisor, div_is_pow2, div_shift, ignored_first)) {
                         all_contig = 0ULL;
                     }
@@ -716,10 +713,10 @@ extern "C" __global__ __aicore__ void rivus_ascend_check_contiguous_kernel(
 
         AscendC::GlobalTensor<int64_t> indices_gm;
         indices_gm.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int64_t*>(idx_ptr_val), num_pages * page_tokens);
+            reinterpret_cast<__gm__ int64_t*>(idx_ptr_val), num_pages * region_page_tokens);
         for (uint64_t page = 0; all_contig != 0ULL && page < num_pages; ++page) {
-            if (!IsPageContiguous(indices_gm, page * page_tokens, rows_per_page, index_divisor,
-                    div_is_pow2, div_shift, ignored_first)) {
+            if (!IsPageContiguous(indices_gm, page * region_page_tokens, rows_per_page,
+                    index_divisor, div_is_pow2, div_shift, ignored_first)) {
                 all_contig = 0ULL;
             }
         }

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import torch
 
 from rivus.device import DeviceEvent, device_module, is_accelerator
+from rivus.kv_spec import normalize_pool_map
 from rivus.rate_policy import UNLIMITED_RATE
 
 logger = logging.getLogger(__name__)
@@ -65,19 +66,33 @@ class PageOffloader:
         pack_pages: PackPagesFn,
         put_pages: PutPagesFn,
         available_bytes_per_sec: AvailableBandwidthFn,
-        max_pages_per_chunk: int,
+        max_pages_per_chunk: int | dict[str, int],
         max_queued_offloads: int = 64,
     ) -> None:
         if not pool_devices:
             raise ValueError("PageOffloader requires at least one pool device")
-        if max_pages_per_chunk <= 0 or max_queued_offloads <= 0:
-            raise ValueError("max_pages_per_chunk and max_queued_offloads must be positive")
+        if max_queued_offloads <= 0:
+            raise ValueError("max_queued_offloads must be positive")
 
         self._pool_devices = dict(pool_devices)
         self._pack_pages = pack_pages
         self._put_pages = put_pages
         self._available_bytes_per_sec = available_bytes_per_sec
-        self._max_pages_per_chunk = max_pages_per_chunk
+        if isinstance(max_pages_per_chunk, dict):
+            raw_caps = normalize_pool_map(
+                tuple(self._pool_devices),
+                max_pages_per_chunk,
+                context="max_pages_per_chunk",
+            )
+            self._max_pages_per_pool = {name: int(cap) for name, cap in raw_caps.items()}
+        else:
+            cap_i = int(max_pages_per_chunk)
+            self._max_pages_per_pool = {name: cap_i for name in self._pool_devices}
+        for name, cap in self._max_pages_per_pool.items():
+            if cap <= 0:
+                raise ValueError(
+                    f"max_pages_per_chunk for pool {name!r} must be positive, got {cap}"
+                )
 
         self._lock = threading.Lock()
         self._closed = False
@@ -217,7 +232,7 @@ class PageOffloader:
             if task.ids_ready_event is not None:
                 task.ids_ready_event.synchronize()
             total = len(task.scoped_keys)
-            chunk_pages = self._max_pages_per_chunk
+            chunk_pages = self._max_pages_per_pool[task.pool_name]
             for start in range(0, total, chunk_pages):
                 end = min(start + chunk_pages, total)
                 chunk_keys = task.scoped_keys[start:end]
@@ -232,7 +247,7 @@ class PageOffloader:
                 results = self._put_pages(task.pool_name, chunk_keys, ptrs, sizes)
                 if len(results) != len(chunk_keys) or any(rc != 0 for rc in results):
                     raise RuntimeError(
-                        f"Mooncake batch_put_from failed for pool {task.pool_name!r}: {results}"
+                        f"store batch_put_from failed for pool {task.pool_name!r}: {results}"
                     )
                 if end < total and not self._closed:
                     self._pace_background(chunk_bytes, time.perf_counter() - t0)

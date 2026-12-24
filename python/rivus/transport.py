@@ -11,7 +11,7 @@ import torch
 
 from rivus.device import DeviceEvent, detect_rails_per_numa
 from rivus.kv_spec import KVPoolSpec, RegisterFn, UnregisterFn
-from rivus.page_packer import PagePacker
+from rivus.page_packer import PagePacker, resolve_pool_pack_pages
 from rivus.pd_transfer import PDReceivePool, PDSender, PDSession
 from rivus.prefix_load import LoadHandle, LoadReceiver, LoadSource, RingConfig
 from rivus.rate_policy import UNLIMITED_RATE, ForwardBatchMeta, RatePolicy, UnlimitedRatePolicy
@@ -176,6 +176,16 @@ class RivusTransport:
     @property
     def packer_max_pages(self) -> int:
         return self._packer_max_pages
+
+    def packer_pool_max_pages(self, pool_name: str) -> int:
+        """Maximum pages packed per chunk for ``pool_name`` under the staging budget."""
+        with self._packer_lock:
+            if self._packer is not None:
+                return self._packer.pool_max_pages(pool_name)
+        for pool in self._pools:
+            if pool.name == pool_name:
+                return resolve_pool_pack_pages(pool, self._tp_size, self._packer_max_pages)
+        raise KeyError(f"unknown pool {pool_name!r}")
 
     @property
     def tp_size(self) -> int:

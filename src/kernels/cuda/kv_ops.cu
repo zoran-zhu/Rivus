@@ -243,12 +243,13 @@ __global__ void ScatterContiguousToPagedKernel(const uint64_t* __restrict__ dst_
 //   [1] dst_row_stride_bytes
 //   [2] row_bytes (multiple of 8)
 //   [3] rows_per_page
-//   [4] index_divisor (1 for token-indexed rows, page_tokens for page-indexed rows)
+//   [4] index_divisor (pool.page_tokens / rows_per_page, so each region's index stride is
+//       rows_per_page * index_divisor, supporting heterogeneous page_tokens across pools)
 // dst_index_tables layout per region (2 x int64): [indices_ptr, region_num_pages].
 template <bool kMultiShard>
 __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_page_ptrs,
     const int64_t* __restrict__ dst_index_tables, const int64_t* __restrict__ region_meta,
-    int64_t num_regions, int64_t page_tokens, int64_t num_shards, int64_t rank_stride_bytes,
+    int64_t num_regions, int64_t num_shards, int64_t rank_stride_bytes,
     const int64_t* __restrict__ abort_flag) {
     if (abort_flag != nullptr && *abort_flag != 0) return;
     const int64_t lane = threadIdx.x % kWarpSize;
@@ -265,6 +266,7 @@ __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_pag
         const int64_t row_bytes = meta[2];
         const int64_t rows_per_page = meta[3];
         const int64_t index_divisor = meta[4];
+        const int64_t region_page_tokens = rows_per_page * index_divisor;
 
         const auto* indices = reinterpret_cast<const int64_t*>(dst_index_tables[region * 2]);
         const int64_t num_pages = dst_index_tables[region * 2 + 1];
@@ -282,7 +284,7 @@ __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_pag
             const uint64_t src_addr = src_page_ptrs[page * num_regions + region];
             if (src_addr == 0) continue;
             const int64_t dst_row =
-                indices[page * page_tokens + within_page * index_divisor] / index_divisor;
+                indices[page * region_page_tokens + within_page * index_divisor] / index_divisor;
             const auto* src = reinterpret_cast<const char*>(src_addr);
             auto* dst = reinterpret_cast<uint2*>(dst_base + dst_row * dst_row_stride);
             const int64_t row_start = within_page * row_bytes;
@@ -477,13 +479,13 @@ void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_
             <<<static_cast<unsigned int>(blocks), kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t*>(src_page_ptrs.data_ptr()),
                 dst_index_tables.data_ptr<int64_t>(), region_meta.data_ptr<int64_t>(), num_regions,
-                page_tokens, num_shards, rank_stride_bytes, abort_ptr);
+                num_shards, rank_stride_bytes, abort_ptr);
     } else {
         ScatterStridedToPagedKernel<true>
             <<<static_cast<unsigned int>(blocks), kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t*>(src_page_ptrs.data_ptr()),
                 dst_index_tables.data_ptr<int64_t>(), region_meta.data_ptr<int64_t>(), num_regions,
-                page_tokens, num_shards, rank_stride_bytes, abort_ptr);
+                num_shards, rank_stride_bytes, abort_ptr);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

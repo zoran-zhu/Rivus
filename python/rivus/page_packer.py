@@ -14,8 +14,12 @@ from rivus.kv_spec import (
     RegisterFn,
     UnregisterFn,
     compute_shard_bytes,
+    normalize_pool_map,
     validate_packed_buffer,
 )
+
+
+_DEFAULT_MAX_STAGING_BYTES: int = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -45,7 +49,8 @@ class PagePacker:
         *,
         tp_size: int = 1,
         tp_rank: int = 0,
-        max_pages: int = 64,
+        max_pages: int | dict[str, int] = 64,
+        max_staging_bytes: int | None = _DEFAULT_MAX_STAGING_BYTES,
         host_staging: bool = False,
         register_memory: RegisterFn | None = None,
         unregister_memory: UnregisterFn | None = None,
@@ -54,22 +59,33 @@ class PagePacker:
             raise ValueError("PagePacker requires at least one KVPoolSpec")
         if tp_size <= 0 or not (0 <= tp_rank < tp_size):
             raise ValueError(f"invalid tp_rank={tp_rank} for tp_size={tp_size}")
-        if max_pages <= 0:
-            raise ValueError(f"max_pages must be positive, got {max_pages}")
+        if max_staging_bytes is not None and max_staging_bytes <= 0:
+            raise ValueError(f"max_staging_bytes must be positive, got {max_staging_bytes}")
 
         device = require_accelerator(pools[0].device, "PagePacker")
 
+        pool_names = tuple(pool.name for pool in pools)
+        if len(set(pool_names)) != len(pool_names):
+            raise ValueError("duplicate pool name in PagePacker")
+        resolved_max_pages = (
+            normalize_pool_map(pool_names, max_pages, context="PagePacker max_pages")
+            if isinstance(max_pages, dict)
+            else max_pages
+        )
+
         self._pool_specs: dict[str, KVPoolSpec] = {}
+        self._pool_max_pages: dict[str, int] = {}
         for pool in pools:
-            if pool.name in self._pool_specs:
-                raise ValueError(f"duplicate pool name {pool.name!r}")
             if pool.device != device:
                 raise ValueError(f"pool {pool.name!r} is on {pool.device}, expected {device}")
             self._pool_specs[pool.name] = pool
+            self._pool_max_pages[pool.name] = resolve_pool_pack_pages(
+                pool, tp_size, resolved_max_pages, max_staging_bytes=max_staging_bytes
+            )
 
         self._tp_size = tp_size
         self._tp_rank = tp_rank
-        self._max_pages = max_pages
+        self._max_pages = max(self._pool_max_pages.values())
         self._host_staging = bool(host_staging)
         self._register_memory = register_memory
         self._unregister_memory = unregister_memory
@@ -83,6 +99,12 @@ class PagePacker:
     @property
     def max_pages(self) -> int:
         return self._max_pages
+
+    def pool_max_pages(self, pool_name: str) -> int:
+        """Maximum pages accepted in a single ``pack_pages`` call for ``pool_name``."""
+        if pool_name not in self._pool_max_pages:
+            raise KeyError(f"unknown pool {pool_name!r}")
+        return self._pool_max_pages[pool_name]
 
     def page_object_bytes(self, pool_name: str) -> int:
         """Pure metadata query returning the packed byte size of one page (no allocation)."""
@@ -109,9 +131,10 @@ class PagePacker:
                 raise KeyError(f"unknown pool {pool_name!r}")
             if num_pages == 0:
                 return [], []
-            if num_pages > self._max_pages:
+            pool_cap = self._pool_max_pages[pool_name]
+            if num_pages > pool_cap:
                 raise ValueError(
-                    f"num_pages ({num_pages}) exceeds PagePacker capacity ({self._max_pages}) "
+                    f"num_pages ({num_pages}) exceeds PagePacker capacity ({pool_cap}) "
                     f"for pool {pool_name!r}"
                 )
 
@@ -208,6 +231,7 @@ class PagePacker:
     def _allocate_pool_staging(self, pool: KVPoolSpec) -> _KVPoolStaging:
         is_sharded, num_shards = pool.resolve_sharding(self._tp_size)
         shard_index = self._tp_rank if is_sharded else 0
+        pool_cap = self._pool_max_pages[pool.name]
 
         buf_ptrs: list[torch.Tensor] = []
         full_page_bytes_list: list[int] = []
@@ -225,7 +249,7 @@ class PagePacker:
                     device=self._device,
                 )
                 staging = torch.empty(
-                    (self._max_pages, buf.num_physical_layers, shard_bytes),
+                    (pool_cap, buf.num_physical_layers, shard_bytes),
                     dtype=torch.uint8,
                     device=self._device,
                 )
@@ -239,7 +263,7 @@ class PagePacker:
             device_export = buf_staging[0]
         else:
             unified_staging = torch.empty(
-                (self._max_pages, page_object_bytes),
+                (pool_cap, page_object_bytes),
                 dtype=torch.uint8,
                 device=self._device,
             )
@@ -248,7 +272,7 @@ class PagePacker:
         if self._host_staging:
             with self._dev_mod.device(self._device):
                 host_staging = torch.empty(
-                    (self._max_pages, page_object_bytes),
+                    (pool_cap, page_object_bytes),
                     dtype=torch.uint8,
                     pin_memory=True,
                 )
@@ -271,6 +295,30 @@ class PagePacker:
             page_object_bytes=page_object_bytes,
             registered_ptr=registered_ptr,
         )
+
+
+def resolve_pool_pack_pages(
+    pool: KVPoolSpec,
+    tp_size: int,
+    max_pages: int | dict[str, int],
+    *,
+    max_staging_bytes: int | None = _DEFAULT_MAX_STAGING_BYTES,
+) -> int:
+    """Resolve per-pool staging page count; explicit dict caps bypass ``max_staging_bytes``."""
+    if isinstance(max_pages, dict):
+        if pool.name not in max_pages:
+            raise KeyError(f"missing pool {pool.name!r} in max_pages")
+        cap = int(max_pages[pool.name])
+        if cap <= 0:
+            raise ValueError(f"max_pages[{pool.name!r}] must be positive, got {cap}")
+        return cap
+    cap = int(max_pages)
+    if cap <= 0:
+        raise ValueError(f"max_pages must be positive, got {cap}")
+    if max_staging_bytes is None:
+        return cap
+    obj_bytes = compute_packed_page_layout(pool, tp_size).page_object_bytes
+    return max(1, min(cap, max_staging_bytes // obj_bytes))
 
 
 def compute_packed_page_layout(pool: KVPoolSpec, tp_size: int) -> PackedPageLayout:

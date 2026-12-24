@@ -571,3 +571,74 @@ def test_ascend_check_contiguous_and_fused_wait_scatter_credit(active_device: to
     bad_meta = torch.zeros((1, 4), dtype=torch.int64, device=dev)
     with pytest.raises(RuntimeError, match="region_meta"):
         _run_fused(dst_tables, meta=bad_meta)
+
+
+def test_scatter_strided_to_paged_heterogeneous_page_tokens(active_device: torch.device):
+    """Regions with different page_tokens (e.g. KV=4 and Mamba state=1) scatter accurately."""
+    dev = active_device
+    mod = device_module(dev)
+    ops = load_kernels(dev.type)
+
+    kv_page_tokens, kv_pages, kv_row_bytes = 4, 3, 32
+    state_slots, state_row_bytes = 2, 64
+
+    kv_dst = torch.zeros((24, kv_row_bytes), dtype=torch.uint8, device=dev)
+    state_dst = torch.zeros((8, state_row_bytes), dtype=torch.uint8, device=dev)
+
+    kv_page_ids = [4, 1, 5]
+    kv_indices = torch.tensor(
+        [p * kv_page_tokens + t for p in kv_page_ids for t in range(kv_page_tokens)],
+        dtype=torch.int64,
+        device=dev,
+    )
+    state_indices = torch.tensor([6, 2], dtype=torch.int64, device=dev)
+
+    kv_truth = torch.randint(
+        0, 256, (kv_pages, kv_page_tokens, kv_row_bytes), dtype=torch.uint8, device=dev
+    )
+    state_truth = torch.randint(
+        0, 256, (state_slots, 1, state_row_bytes), dtype=torch.uint8, device=dev
+    )
+
+    kv_page_bytes = kv_page_tokens * kv_row_bytes
+    ring = torch.zeros(kv_pages * kv_page_bytes + state_slots * state_row_bytes, dtype=torch.uint8, device=dev)
+    ring[: kv_pages * kv_page_bytes].copy_(kv_truth.reshape(-1))
+    state_base_off = kv_pages * kv_page_bytes
+    ring[state_base_off:].copy_(state_truth.reshape(-1))
+
+    src_ptrs = torch.tensor(
+        [
+            [
+                ring.data_ptr() + p * kv_page_bytes,
+                (ring.data_ptr() + state_base_off + p * state_row_bytes) if p < state_slots else 0,
+            ]
+            for p in range(kv_pages)
+        ],
+        dtype=torch.int64,
+        device=dev,
+    )
+    dst_tables = torch.tensor(
+        [
+            [kv_indices.data_ptr(), kv_pages],
+            [state_indices.data_ptr(), state_slots],
+        ],
+        dtype=torch.int64,
+        device=dev,
+    )
+    region_meta = torch.tensor(
+        [
+            [kv_dst.data_ptr(), kv_row_bytes, kv_row_bytes, kv_page_tokens, 1],
+            [state_dst.data_ptr(), state_row_bytes, state_row_bytes, 1, 1],
+        ],
+        dtype=torch.int64,
+        device=dev,
+    )
+
+    ops.scatter_strided_to_paged(src_ptrs, dst_tables, region_meta, kv_page_tokens, 8, 1, 0)
+    mod.synchronize()
+
+    for idx, page_id in enumerate(kv_page_ids):
+        got = kv_dst[page_id * kv_page_tokens : (page_id + 1) * kv_page_tokens]
+        torch.testing.assert_close(got, kv_truth[idx])
+    for idx, slot_id in enumerate(state_indices.cpu().tolist()):
+        torch.testing.assert_close(state_dst[slot_id], state_truth[idx, 0])

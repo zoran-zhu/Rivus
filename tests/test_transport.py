@@ -1646,3 +1646,151 @@ def test_cuda_device_doorbell_sharded_slow_source_cancel_no_deadlock():
         assert elapsed_s < 2.0, f"sharded mid-load cancel stalled for {elapsed_s:.2f}s"
         assert handle.done and handle.cancelled and not handle.ok
         assert not receiver.quarantined
+
+
+def test_prefix_receiver_heterogeneous_page_tokens_and_mixed_sharding():
+    """Verify hybrid MLA (sharded, page_tokens=4) + Mamba/KDA (direct, page_tokens=1) load."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, num_shards = 4, 2
+    kv_page_tokens, kv_row_bytes = 4, 32
+    kv_full_bytes = kv_page_tokens * kv_row_bytes
+    kv_shard_bytes = compute_shard_bytes(kv_full_bytes, num_shards)
+    ssm_bytes, conv_bytes = 128, 32
+
+    # Disjoint layers: KV on {0, 2} (sharded), Mamba/KDA on {1, 3} (direct, 2 buffers).
+    kv_layers = [torch.zeros((32, kv_row_bytes), dtype=torch.uint8, device=device) for _ in range(2)]
+    ssm_layers = [torch.zeros((8, ssm_bytes), dtype=torch.uint8, device=device) for _ in range(2)]
+    conv_layers = [torch.zeros((8, conv_bytes), dtype=torch.uint8, device=device) for _ in range(2)]
+
+    kv_pool = KVPoolSpec(
+        "kv",
+        [KVBuffer(kv_layers, {0: 0, 2: 1}, rows_per_page=kv_page_tokens)],
+        page_tokens=kv_page_tokens,
+        num_layers=num_layers,
+        rank_replicated=True,
+        sharding_mode="sharded",
+    )
+    mamba_pool = KVPoolSpec(
+        "mamba",
+        [
+            KVBuffer(ssm_layers, {1: 0, 3: 1}, rows_per_page=1),
+            KVBuffer(conv_layers, {1: 0, 3: 1}, rows_per_page=1),
+        ],
+        page_tokens=1,
+        num_layers=num_layers,
+        rank_replicated=False,
+        sharding_mode="direct",
+    )
+
+    # Reject sharded + direct pools overlapping on the same logical layer.
+    overlap_mamba = KVPoolSpec(
+        "mamba",
+        [KVBuffer(ssm_layers, {0: 0, 1: 1}, rows_per_page=1)],
+        page_tokens=1,
+        num_layers=num_layers,
+        rank_replicated=False,
+        sharding_mode="direct",
+    )
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        pytest.raises(ValueError, match="mixes incompatible sharding counts"),
+    ):
+        LoadReceiver(
+            [kv_pool, overlap_mamba],
+            receiver_endpoint="overlap-bad",
+            local_runtime=_SimulatedGatherRuntime(),
+            tp_group=object(),
+        )
+
+    kv_dst_pages = [6, 1, 4]
+    mamba_dst_slot = 5
+    kv_truth = [
+        torch.randint(0, 256, (2, kv_full_bytes), dtype=torch.uint8) for _ in kv_dst_pages
+    ]
+    # Pack each rank's 2 KV layers contiguously per page: [layer0_shard, layer2_shard].
+    kv_host_rank0 = [
+        torch.cat(
+            [
+                truth[0, :kv_shard_bytes],
+                truth[1, :kv_shard_bytes],
+            ]
+        ).pin_memory()
+        for truth in kv_truth
+    ]
+    allgather_payloads = {
+        0: torch.stack(
+            [
+                torch.cat([t[0, s * kv_shard_bytes : (s + 1) * kv_shard_bytes] for t in kv_truth])
+                for s in range(num_shards)
+            ]
+        ).to(device),
+        2: torch.stack(
+            [
+                torch.cat([t[1, s * kv_shard_bytes : (s + 1) * kv_shard_bytes] for t in kv_truth])
+                for s in range(num_shards)
+            ]
+        ).to(device),
+    }
+
+    ssm_truth = torch.randint(0, 256, (2, ssm_bytes), dtype=torch.uint8)
+    conv_truth = torch.randint(0, 256, (2, conv_bytes), dtype=torch.uint8)
+    mamba_host_obj = torch.cat([ssm_truth.reshape(-1), conv_truth.reshape(-1)]).pin_memory()
+
+    # Layer layouts: layer 0 & 2 carry KV shard; layer 1 & 3 carry Mamba (ssm + conv).
+    layer_slices = [
+        [(0, 0, kv_shard_bytes)],
+        [(1, 0, ssm_bytes), (1, 2 * ssm_bytes, conv_bytes)],
+        [(0, kv_shard_bytes, kv_shard_bytes)],
+        [(1, ssm_bytes, ssm_bytes), (1, 2 * ssm_bytes + conv_bytes, conv_bytes)],
+    ]
+    src = _make_source_pages("local", [kv_host_rank0, [mamba_host_obj]], layer_slices)
+
+    kv_dst_tokens = torch.tensor(
+        [p * kv_page_tokens + t for p in kv_dst_pages for t in range(kv_page_tokens)],
+        dtype=torch.int64,
+        device=device,
+    )
+    mamba_dst_indices = torch.tensor([mamba_dst_slot], dtype=torch.int64, device=device)
+
+    allgather_layers = [0, 2]
+    allgather_seen: list[int] = []
+
+    def fake_all_gather(output_tensor, input_tensor, group=None):
+        layer_id = allgather_layers[len(allgather_seen)]
+        allgather_seen.append(layer_id)
+        assert torch.equal(input_tensor, allgather_payloads[layer_id][0])
+        output_tensor.copy_(allgather_payloads[layer_id].reshape(-1))
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_all_gather),
+        LoadReceiver(
+            [kv_pool, mamba_pool],
+            receiver_endpoint="hybrid-kda-recv",
+            local_runtime=_SimulatedGatherRuntime(),
+            tp_group=object(),
+            ring_config=RingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2, max_pages=8),
+        ) as receiver,
+    ):
+        assert receiver.num_shards == num_shards
+        handle = receiver.start_load(
+            [src], {"kv": kv_dst_tokens, "mamba": mamba_dst_indices}
+        )
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        torch.cuda.synchronize()
+
+    # AllGather must fire ONLY on the sharded KV layers (0 and 2), never on direct Mamba layers.
+    assert allgather_seen == [0, 2]
+    for pos, page_id in enumerate(kv_dst_pages):
+        for phys in range(2):
+            got = kv_layers[phys][
+                page_id * kv_page_tokens : (page_id + 1) * kv_page_tokens
+            ].reshape(-1)
+            assert torch.equal(got, kv_truth[pos][phys].to(device))
+    for phys in range(2):
+        assert torch.equal(ssm_layers[phys][mamba_dst_slot], ssm_truth[phys].to(device))
+        assert torch.equal(conv_layers[phys][mamba_dst_slot], conv_truth[phys].to(device))

@@ -213,7 +213,7 @@ class LoadReceiver:
         self._device = require_accelerator(first.device, "LoadReceiver")
         self._dev_mod = device_module(self._device)
         self._num_layers = first.num_layers
-        self._page_tokens = first.page_tokens
+        self._max_page_tokens = max(p.page_tokens for p in self._pools)
         # Reserve half of NPU AIV cores for concurrent forward overlap and stay within SyncAll cap.
         self._scatter_blocks = (
             self._cfg.scatter_blocks
@@ -354,12 +354,12 @@ class LoadReceiver:
             idx_tensor = dst_indices_map[pool.name]
             if idx_tensor.ndim != 1 or idx_tensor.dtype != torch.int64:
                 raise ValueError(f"dst_token_indices[{pool.name!r}] must be a 1D int64 tensor")
-            if int(idx_tensor.numel()) % self._page_tokens != 0:
+            if int(idx_tensor.numel()) % pool.page_tokens != 0:
                 raise ValueError(
                     f"dst_token_indices[{pool.name!r}] length ({idx_tensor.numel()}) "
-                    f"must be a multiple of page_tokens ({self._page_tokens})"
+                    f"must be a multiple of page_tokens ({pool.page_tokens})"
                 )
-            n_pages = int(idx_tensor.numel()) // self._page_tokens
+            n_pages = int(idx_tensor.numel()) // pool.page_tokens
             if n_pages > self._cfg.max_pages:
                 raise ValueError(
                     f"pool {pool.name!r} num_pages ({n_pages}) exceeds "
@@ -949,7 +949,7 @@ class LoadReceiver:
                     self._dst_index_tables_gpu,
                     self._ring_planner.region_geometry,
                     handle._max_num_pages,
-                    self._page_tokens,
+                    self._max_page_tokens,
                     self._doorbell.contig_flag,
                     stream=stream_handle(self._load_stream),
                 )
@@ -1070,7 +1070,7 @@ class LoadReceiver:
                     src_page_ptrs=plan.slot_tables[layer][slot] if has_data else None,
                     dst_index_tables=self._dst_index_tables_gpu,
                     region_meta=self._ring_planner.region_meta[layer],
-                    page_tokens=self._page_tokens,
+                    page_tokens=self._max_page_tokens,
                     block_quota=handle._scatter_blocks if has_data else 1,
                     stream_ptr=load_sh,
                 )
@@ -1082,7 +1082,8 @@ class LoadReceiver:
                     start_ev.record(self._load_stream)
 
                 if layer_bytes > 0 and handle._max_num_pages > 0:
-                    if self._num_shards > 1:
+                    layer_shards = self._ring_planner.layer_num_shards[layer]
+                    if layer_shards > 1:
                         gather_ring = self._ring_planner.gather_ring
                         assert gather_ring is not None
                         canon_bytes = plan.canonical_layer_bytes[layer]
@@ -1108,7 +1109,7 @@ class LoadReceiver:
                             scatter_table = plan.slot_tables[layer][slot]
                         gather_start = slot * plan.canonical_slot_bytes * self._num_shards
                         gather_slice = gather_ring[
-                            gather_start : gather_start + canon_bytes * self._num_shards
+                            gather_start : gather_start + canon_bytes * layer_shards
                         ]
                         torch.distributed.all_gather_into_tensor(
                             gather_slice, local_slice, group=self._gather_group
@@ -1125,9 +1126,9 @@ class LoadReceiver:
                         scatter_table,
                         self._dst_index_tables_gpu,
                         self._ring_planner.region_meta[layer],
-                        self._page_tokens,
+                        self._max_page_tokens,
                         handle._scatter_blocks,
-                        self._num_shards,
+                        layer_shards,
                         rank_stride,
                         **scatter_kwargs,
                     )
