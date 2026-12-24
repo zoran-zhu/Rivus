@@ -404,7 +404,7 @@ def _source_worker(
         rpc_host=args.serve,
         rpc_port=args.rpc_base_port + rank,
         hardware_profile_path=args.hardware_profile or None,
-        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
+        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2),
     ) as tx:
         for meta in mode_meta.values():
             tx.register_memory(meta["base_ptr"], meta["nbytes"], is_host=True)
@@ -564,9 +564,10 @@ def _receiver_worker(
                 pure_gpu_ms[(pref_tok, ext_tok)] = sum(times) / len(times)
 
             # 2. Rivus overlapped forward + layer-wise KV load
-            max_layer_shard = max_pages * shard_bytes
-            slot_bytes = ((max_layer_shard + 4095) // 4096 + 1) * 4096
-            ring_bytes = max(args.ring_mb * 1024 * 1024, args.ring_slots * slot_bytes)
+            # Respect --ring-mb so oversized layers exercise elastic sub-layer splitting;
+            # keep 4 KiB alignment headroom so sharded single-page budgets always fit.
+            min_slot_bytes = ((shard_bytes + 4095) // 4096 + 1) * 4096
+            ring_bytes = max(args.ring_mb * 1024 * 1024, args.ring_slots * min_slot_bytes)
             backend_kw = common.create_backend_kwargs(
                 dev_type, args.local_ip, nics[rank], args.protocol, rank
             )
@@ -581,7 +582,6 @@ def _receiver_worker(
                 ring_config=RingConfig(
                     ring_bytes=ring_bytes,
                     ring_slots=args.ring_slots,
-                    max_pages=max(max_pages, 64),
                     scatter_blocks=args.scatter_blocks,
                 ),
             ) as tx:
@@ -840,7 +840,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable per-layer forward AllReduce (for independent DP runs).",
     )
     adv.add_argument("--ring-slots", type=int, default=4, help="Receive ring slots (default: 4).")
-    adv.add_argument("--ring-mb", type=int, default=64, help="Minimum ring MiB (default: 64).")
+    adv.add_argument("--ring-mb", type=int, default=256, help="Receive ring MiB (default: 256).")
     adv.add_argument("--scatter-blocks", type=int, default=None, help="Override scatter blocks.")
     adv.add_argument("--hardware-profile", default="", help="Optional hardware profile YAML path.")
     adv.add_argument("--warmup", type=int, default=3, help="Warmup iterations (default: 3).")

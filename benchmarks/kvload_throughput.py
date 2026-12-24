@@ -207,7 +207,7 @@ def _source_worker(
         rpc_host=args.serve,
         rpc_port=args.rpc_base_port + rank,
         hardware_profile_path=args.hardware_profile or None,
-        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
+        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2),
     ) as tx:
         tx.register_memory(base_ptr, nbytes, is_host=True)
         ep = tx.runtime.source_epoch
@@ -304,8 +304,6 @@ def _receiver_worker(
         if remote_info is None:
             local_host = _fill_flat_buffer(max_per_rank, rank)
 
-        slot_bytes = ((max_layer_bytes + 4095) // 4096 + 1) * 4096
-        ring_bytes = max(args.ring_mb * 1024 * 1024, args.ring_slots * slot_bytes)
         shared_backend_kw = (
             common.create_backend_kwargs(dev_type, args.local_ip, nics[rank], args.protocol, rank)
             if dev_type == "cuda"
@@ -346,6 +344,10 @@ def _receiver_worker(
                         dev_type, args.local_ip, nics[rank], args.protocol, rank
                     )
                 )
+                # Keep fixed --ring-mb so multi-page layers exercise sub-layer splitting; only bump
+                # when a single fragment (e.g. Contiguous = 1 whole layer) exceeds one slot.
+                min_slot_bytes = ((frag_bytes + 4095) // 4096 + 1) * 4096
+                ring_bytes = max(args.ring_mb * 1024 * 1024, args.ring_slots * min_slot_bytes)
                 with RivusTransport(
                     [pool],
                     **backend_kw,
@@ -354,7 +356,6 @@ def _receiver_worker(
                     ring_config=RingConfig(
                         ring_bytes=ring_bytes,
                         ring_slots=args.ring_slots,
-                        max_pages=max(frags_per_layer, 64),
                         scatter_blocks=args.scatter_blocks,
                     ),
                 ) as tx:
@@ -549,7 +550,7 @@ def _build_parser() -> argparse.ArgumentParser:
     adv.add_argument("--protocol", choices=("rdma", "tcp"), default="rdma", help="Mooncake protocol.")
     adv.add_argument("--num-layers", type=int, default=64, help="Logical layer count (default: 64).")
     adv.add_argument("--ring-slots", type=int, default=4, help="Receive ring slots (default: 4).")
-    adv.add_argument("--ring-mb", type=int, default=64, help="Minimum ring MiB (default: 64).")
+    adv.add_argument("--ring-mb", type=int, default=256, help="Receive ring MiB (default: 256).")
     adv.add_argument("--scatter-blocks", type=int, default=None, help="Override scatter blocks.")
     adv.add_argument("--hardware-profile", default="", help="Optional hardware profile YAML path.")
     adv.add_argument("--warmup", type=int, default=2, help="Warmup iterations (default: 2).")

@@ -112,9 +112,7 @@ def run_demo(
     store_client = MooncakeStoreClient(cfg, store=_FakeMooncakeStore("127.0.0.1:16639"))
     runtime = _FakeTransportRuntime()
     policy = build_rate_policy(num_layers, use_compute_policy=use_compute_policy)
-    ring_cfg = RingConfig(
-        ring_bytes=16 * 1024 * 1024, ring_slots=max(4, num_layers), max_pages=64
-    )
+    ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=max(4, num_layers))
 
     with (
         store_client,

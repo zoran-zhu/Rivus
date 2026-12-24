@@ -592,5 +592,70 @@ TEST(TransportRuntimeTest, BackendHostBufferLifecycle) {
     EXPECT_EQ(backend->active_batches(), 0u);
 }
 
+TEST(TransportRuntimeTest, DefaultMaxLayersSupportsVirtualSubLayers) {
+    TransportRuntimeConfig default_cfg;
+    EXPECT_EQ(default_cfg.max_layers, 4096u);
+
+    auto backend = std::make_shared<MockTransferBackend>("127.0.0.1:15011");
+    backend->AddNic(NicDeviceInfo{"mlx5_0", 0, 0});
+
+    // Keep default max_layers (4096) while shrinking pool size for fast unit execution.
+    TransportRuntimeConfig cfg = MakeTestConfig();
+    cfg.max_layers = default_cfg.max_layers;
+
+    constexpr uint32_t kVirtualLayers = 300;  // Exceeds legacy 256 cap.
+    constexpr uint32_t kRingSlots = 4;
+    constexpr size_t kSliceBytes = 64;
+    std::vector<uint8_t> source_slab(kVirtualLayers * kSliceBytes);
+    for (size_t i = 0; i < source_slab.size(); ++i) {
+        source_slab[i] = static_cast<uint8_t>((i * 47 + 13) & 0xFF);
+    }
+
+    TransportRuntime runtime(backend, cfg);
+    backend->AddLocalRegion(reinterpret_cast<uint64_t>(source_slab.data()), source_slab.size());
+
+    SourcePages source;
+    source.expected_epoch = Epoch{0x1111, 0x2222};
+    source.layout.components = {
+        ComponentPages{{reinterpret_cast<uint64_t>(source_slab.data())}, source_slab.size()}};
+    source.layout.layer_layouts.resize(kVirtualLayers);
+    for (uint32_t vl = 0; vl < kVirtualLayers; ++vl) {
+        source.layout.layer_layouts[vl].slices = {
+            ComponentSlice{0, vl * kSliceBytes, kSliceBytes, kSliceBytes, kSliceBytes}};
+    }
+
+    std::vector<uint8_t> ring(kRingSlots * kSliceBytes, 0);
+    std::vector<std::atomic<uint64_t>> flags(kVirtualLayers + kRingSlots);
+    for (auto& f : flags) f.store(0);
+
+    ReceiveRing target;
+    target.receiver_endpoint = "127.0.0.1:16011";
+    target.ring_base_addr = reinterpret_cast<uint64_t>(ring.data());
+    target.doorbell_base_addr = reinterpret_cast<uint64_t>(flags.data());
+    target.ring_slots = kRingSlots;
+    target.slot_bytes = kSliceBytes;
+
+    auto reply =
+        runtime.StartGatherPushSession(GatherPushRequest{source, target, "mlx5_0", kUnlimitedRate});
+    ASSERT_TRUE(reply.has_value()) << reply.status().message();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (uint32_t vl = 0; vl < kVirtualLayers; ++vl) {
+        while (flags[vl].load(std::memory_order_acquire) != vl + 1) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "stalled at vlayer " << vl;
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        const size_t slot = vl % kRingSlots;
+        EXPECT_EQ(std::memcmp(ring.data() + slot * kSliceBytes,
+                      source_slab.data() + vl * kSliceBytes, kSliceBytes),
+            0)
+            << "mismatch at vlayer " << vl;
+        if (vl + kRingSlots < kVirtualLayers) {
+            flags[kVirtualLayers + slot].store(vl + 1, std::memory_order_release);
+        }
+    }
+    EXPECT_TRUE(runtime.EndSession(reply->session_id).ok());
+}
+
 }  // namespace
 }  // namespace rivus

@@ -546,6 +546,9 @@ torch::Tensor AllocDoorbellU64(int64_t numel, int64_t device_index) {
     try {
         const cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
         C10_CUDA_CHECK(cudaMemsetAsync(raw_ptr, 0, bytes, stream));
+        // Synchronize initialization zero-fill so non-blocking receiver streams never race with
+        // pending work on the caller's stream and observe late zeroing of an active doorbell.
+        C10_CUDA_CHECK(cudaStreamSynchronize(stream));
         auto& ops = GetCudaDriverMemOps();
         TORCH_CHECK(ops.pointer_set_attr != nullptr,
             "cuPointerSetAttribute is unavailable in libcuda.so.1; cannot enable SYNC_MEMOPS");
@@ -673,35 +676,39 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gather_paged_to_contiguous", &rivus::GatherPagedToContiguous,
         "Gather scattered GPU KV pages (full page or 1/N shard) into contiguous staging",
         py::arg("src_buf_ptrs"), py::arg("src_page_ids"), py::arg("dst_contiguous"),
-        py::arg("full_page_bytes"), py::arg("shard_index") = 0);
+        py::arg("full_page_bytes"), py::arg("shard_index") = 0,
+        py::call_guard<py::gil_scoped_release>());
 
     m.def("scatter_contiguous_to_paged", &rivus::ScatterContiguousToPaged,
         "Scatter rank-major AllGather page shards back into full GPU KV pages",
         py::arg("dst_buf_ptrs"), py::arg("dst_page_ids"), py::arg("src_contiguous"),
-        py::arg("full_page_bytes"));
+        py::arg("full_page_bytes"), py::call_guard<py::gil_scoped_release>());
 
     m.def("scatter_strided_to_paged", &rivus::ScatterStridedToPaged,
         "Scatter heterogeneous strided GPU ring pages back into arbitrary paged KV pools",
         py::arg("src_page_ptrs"), py::arg("dst_index_tables"), py::arg("region_meta"),
         py::arg("page_tokens"), py::arg("block_quota") = 32, py::arg("num_shards") = 1,
-        py::arg("rank_stride_bytes") = 0, py::arg("abort_flag") = std::nullopt);
+        py::arg("rank_stride_bytes") = 0, py::arg("abort_flag") = std::nullopt,
+        py::call_guard<py::gil_scoped_release>());
 
     m.def("signal_layer_pd_transfer_ready", &rivus::SignalLayerPDTransferReady,
         "Publish a 1-based stream-ordered completed-layer count to pinned mapped host memory",
-        py::arg("host_progress"), py::arg("layer_id"), py::arg("stream") = std::nullopt);
+        py::arg("host_progress"), py::arg("layer_id"), py::arg("stream") = std::nullopt,
+        py::call_guard<py::gil_scoped_release>());
 
     m.def("alloc_doorbell_u64", &rivus::AllocDoorbellU64,
         "Allocate an isolated zeroed int64 CUDA doorbell buffer with SYNC_MEMOPS enabled",
-        py::arg("numel"), py::arg("device_index"));
+        py::arg("numel"), py::arg("device_index"), py::call_guard<py::gil_scoped_release>());
 
     m.def("wait_doorbell", &rivus::WaitDoorbell,
         "Block a CUDA stream via cuStreamWaitValue64 until doorbell[slot_idx] >= target",
         py::arg("doorbell"), py::arg("slot_idx"), py::arg("target"),
-        py::arg("stream") = std::nullopt, py::arg("abort_flag") = std::nullopt);
+        py::arg("stream") = std::nullopt, py::arg("abort_flag") = std::nullopt,
+        py::call_guard<py::gil_scoped_release>());
 
     m.def("write_u64_strided", &rivus::WriteU64Strided,
         "Write value (or abort_value when aborted) to count strided uint64 slots on a CUDA stream",
         py::arg("dst"), py::arg("stride_u64"), py::arg("offset_u64"), py::arg("count"),
         py::arg("value"), py::arg("stream") = std::nullopt, py::arg("abort_flag") = std::nullopt,
-        py::arg("abort_value") = std::nullopt);
+        py::arg("abort_value") = std::nullopt, py::call_guard<py::gil_scoped_release>());
 }

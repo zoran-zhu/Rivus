@@ -740,7 +740,6 @@ def test_prefix_receiver_multi_source_hybrid_and_credit_wraparound():
             ring_bytes=64 * 1024,
             ring_slots=ring_slots,
             max_sources=4,
-            max_pages=32,
         ),
     ) as receiver:
         handle = receiver.start_load(
@@ -862,7 +861,6 @@ def test_prefix_receiver_sharded_allgather_and_mid_layer_cancel():
                 ring_bytes=32 * 1024,
                 ring_slots=2,
                 max_sources=2,
-                max_pages=8,
             ),
         ) as receiver,
     ):
@@ -1002,7 +1000,7 @@ def test_prefix_receiver_abort_drained_vs_quarantine_and_page_validation():
         [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)],
     )
     dst_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
-    small_ring = RingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2, max_pages=8)
+    small_ring = RingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2)
 
     # 1) Final-layer abort: drained TRANSFER_FAILED must NOT quarantine.
     sim = _SimulatedGatherRuntime(abort_at_layer=num_layers - 1)
@@ -1197,7 +1195,7 @@ def test_load_receiver_startup_failure_raises_and_unregisters_mrs(monkeypatch):
             [pool],
             receiver_endpoint="recv",
             local_runtime=_SimulatedGatherRuntime(),
-            ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
+            ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2),
             register_gpu_memory=lambda ptr, _sz: reg_calls.append(ptr),
             unregister_gpu_memory=lambda ptr: unreg_calls.append(ptr),
         )
@@ -1266,7 +1264,7 @@ def test_load_receiver_multisource_sharded_canonical_and_close_no_deadlock(monke
         receiver_endpoint="recv",
         local_runtime=sim,
         tp_group=object(),
-        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
+        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2),
     )
     try:
         dst_tokens = torch.arange(2 * page_tokens, dtype=torch.int64, device=device)
@@ -1406,7 +1404,6 @@ def test_cuda_device_doorbell_credit_wrap_error_and_cancel():
         ring_config=RingConfig(
             ring_bytes=4 * 1024 * 1024,
             ring_slots=2,
-            max_pages=16,
         ),
     ) as receiver:
         page_slots = [5, 1, 7]
@@ -1439,16 +1436,17 @@ def test_cuda_device_doorbell_credit_wrap_error_and_cancel():
         ring_config=RingConfig(
             ring_bytes=4 * 1024 * 1024,
             ring_slots=2,
-            max_pages=16,
         ),
     ) as receiver:
         receiver._ring.fill_(0xCD)
         torch.cuda.synchronize()
         dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
         handle = receiver.start_load([src], {"kv": dst_tokens})
-        receiver.wait_layer(handle, 0)
         with pytest.raises(RuntimeError, match="DOORBELL_ERROR|TRANSFER_FAILED"):
-            receiver.finish_load(handle)
+            try:
+                receiver.wait_layer(handle, 0)
+            finally:
+                receiver.finish_load(handle)
         torch.cuda.synchronize()
         # Layers 2..5 must remain zero (abort_flag skipped scatter on device).
         for layer in range(2, num_layers):
@@ -1465,7 +1463,6 @@ def test_cuda_device_doorbell_credit_wrap_error_and_cancel():
         ring_config=RingConfig(
             ring_bytes=4 * 1024 * 1024,
             ring_slots=2,
-            max_pages=16,
         ),
     ) as receiver:
         dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
@@ -1507,7 +1504,6 @@ def test_cuda_device_doorbell_multisource_partial_abort_fast_fail():
             ring_bytes=4 * 1024 * 1024,
             ring_slots=2,
             max_sources=4,
-            max_pages=16,
             transfer_timeout_s=10.0,
         ),
     ) as receiver:
@@ -1551,7 +1547,7 @@ def test_cuda_device_doorbell_pipelined_handles_isolated_event_banks():
         [pool],
         receiver_endpoint="recv-event-banks",
         local_runtime=sim_rt,
-        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
+        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2),
     ) as receiver:
         dst1 = torch.arange(0, 2 * page_tokens, dtype=torch.int64, device=device)
         dst2 = torch.arange(2 * page_tokens, 4 * page_tokens, dtype=torch.int64, device=device)
@@ -1633,7 +1629,6 @@ def test_cuda_device_doorbell_sharded_slow_source_cancel_no_deadlock():
             ring_config=RingConfig(
                 ring_bytes=4 * 1024 * 1024,
                 ring_slots=2,
-                max_pages=16,
                 transfer_timeout_s=5.0,
             ),
         ) as receiver,
@@ -1771,7 +1766,7 @@ def test_prefix_receiver_heterogeneous_page_tokens_and_mixed_sharding():
             receiver_endpoint="hybrid-kda-recv",
             local_runtime=_SimulatedGatherRuntime(),
             tp_group=object(),
-            ring_config=RingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2, max_pages=8),
+            ring_config=RingConfig(ring_bytes=32 * 1024, ring_slots=2, max_sources=2),
         ) as receiver,
     ):
         assert receiver.num_shards == num_shards
@@ -1794,3 +1789,514 @@ def test_prefix_receiver_heterogeneous_page_tokens_and_mixed_sharding():
     for phys in range(2):
         assert torch.equal(ssm_layers[phys][mamba_dst_slot], ssm_truth[phys].to(device))
         assert torch.equal(conv_layers[phys][mamba_dst_slot], conv_truth[phys].to(device))
+
+
+def test_elastic_ring_direct_tiny_ring_sublayer_split():
+    """Oversized layers split transparently into pipelined sub-layers across a tiny ring."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, num_pages, page_tokens, row_bytes = 4, 12, 4, 128
+    page_bytes = page_tokens * row_bytes  # 512 B/page; 12 pages = 6144 B/layer
+    pool, layers = _make_pool("kv", num_layers, 16, page_tokens, row_bytes)
+
+    host_pages = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(num_pages)
+    ]
+    slices = [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)]
+    src = _make_source_pages("local", [host_pages], slices)
+
+    # Ring slot capacity = 1024 B (holds 2 pages) -> 12 pages split into 6 sub-layers/layer = 24.
+    tiny_ring = RingConfig(ring_bytes=2 * 1024, ring_slots=2, max_sources=2)
+    dst_page_slots = [15, 2, 11, 0, 9, 5, 14, 3, 7, 1, 13, 6]
+    dst_tokens = torch.tensor(
+        [p * page_tokens + t for p in dst_page_slots for t in range(page_tokens)],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    sim = _SimulatedGatherRuntime()
+    with LoadReceiver(
+        [pool], receiver_endpoint="elastic-direct", local_runtime=sim, ring_config=tiny_ring
+    ) as receiver:
+        handle = receiver.start_load([src], {"kv": dst_tokens})
+        assert handle._schedule.is_split is True
+        assert handle._schedule.num_virtual_layers == num_layers * 6
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        assert handle.ok
+        torch.cuda.synchronize()
+
+        for layer in range(num_layers):
+            for idx, page_slot in enumerate(dst_page_slots):
+                expected = host_pages[idx][layer * page_bytes : (layer + 1) * page_bytes].to(
+                    device
+                )
+                actual = layers[layer][
+                    page_slot * page_tokens : (page_slot + 1) * page_tokens
+                ].reshape(-1)
+                assert torch.equal(actual, expected)
+
+        # Unsplit fast path when prefix fits in one slot (2 pages = 1024 B).
+        small_src = _make_source_pages("local", [host_pages[:2]], slices)
+        small_dst = torch.arange(2 * page_tokens, dtype=torch.int64, device=device)
+        handle_small = receiver.start_load([small_src], {"kv": small_dst})
+        assert handle_small._schedule.is_split is False
+        assert handle_small._schedule.num_virtual_layers == num_layers
+        for layer in range(num_layers):
+            receiver.wait_layer(handle_small, layer)
+        receiver.finish_load(handle_small)
+        assert handle_small.ok
+
+    # Single page exceeding slot capacity must raise a clear ValueError.
+    too_small_ring = RingConfig(ring_bytes=512, ring_slots=2, max_sources=2)  # 256 B/slot < 512 B
+    with LoadReceiver(
+        [pool], receiver_endpoint="elastic-too-small", local_runtime=sim, ring_config=too_small_ring
+    ) as receiver:
+        with pytest.raises(ValueError, match="single page.*exceeds"):
+            receiver.start_load([src], {"kv": dst_tokens})
+
+
+def test_elastic_ring_multisource_interleaved_split_and_rate_policy():
+    """Multi-source interleaved pages split cleanly even when a source has 0 pages in a chunk."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, num_pages, page_tokens, row_bytes = 3, 10, 4, 128
+    page_bytes = page_tokens * row_bytes  # 512 B/page
+    pool, layers = _make_pool("kv", num_layers, 12, page_tokens, row_bytes)
+
+    all_pages = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(num_pages)
+    ]
+    slices = [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)]
+    # Source 0 owns pages [0, 1, 2, 5, 7]; source 1 owns [3, 4, 6, 8, 9].
+    # With chunk_pages=2: chunk [0, 2) has ONLY source 0 (source 1 sends 0 B on that vlayer!).
+    pos0 = [0, 1, 2, 5, 7]
+    pos1 = [3, 4, 6, 8, 9]
+    src0 = _make_source_pages("local", [[all_pages[i] for i in pos0]], slices)
+    src1 = _make_source_pages("local", [[all_pages[i] for i in pos1]], slices)
+
+    # Slot capacity = 1280 B, max_sources = 4 -> align headroom 64 B -> budget 1216 B -> 2 pages/slot.
+    tiny_ring = RingConfig(ring_bytes=2 * 1280, ring_slots=2, max_sources=4)
+    dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
+
+    seen_remaining: list[list[list[int]]] = []
+
+    class _SpyPolicy:
+        def initial_bytes_per_sec(self) -> int:
+            return UNLIMITED_RATE
+
+        def compute_load_rates(
+            self,
+            batch_meta,
+            remaining_bytes_per_source,
+            first_layer_ms,
+            startup_wait_ms,
+            ring_slots,
+            restore_ms,
+        ):
+            seen_remaining.append(remaining_bytes_per_source)
+            return [1_000_000_000] * len(remaining_bytes_per_source)
+
+        def compute_pd_rate(self, ready_ms, transfer_bytes, deadline_ms, max_bytes_per_sec):
+            return max_bytes_per_sec
+
+    sim = _SimulatedGatherRuntime(layer_delay_s=0.002)
+    with LoadReceiver(
+        [pool],
+        receiver_endpoint="elastic-multisrc",
+        local_runtime=sim,
+        rate_policy=_SpyPolicy(),  # type: ignore[arg-type]
+        ring_config=tiny_ring,
+    ) as receiver:
+        handle = receiver.start_load(
+            [LoadSource(src0, {0: pos0}), LoadSource(src1, {0: pos1})],
+            {"kv": dst_tokens},
+            batch_meta=ForwardBatchMeta(prefix_tokens=(40,), extend_tokens=(4,), total_tokens=44),
+        )
+        assert handle._schedule.is_split is True
+        assert handle._schedule.num_virtual_layers == num_layers * 5
+        receiver.wait_layer(handle, 0)
+        receiver.on_first_layer_begin(handle)
+        receiver.on_first_layer_end(handle)
+        for layer in range(1, num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        assert handle.ok
+        torch.cuda.synchronize()
+
+    for layer in range(num_layers):
+        for p in range(num_pages):
+            expected = all_pages[p][layer * page_bytes : (layer + 1) * page_bytes].to(device)
+            actual = layers[layer][p * page_tokens : (p + 1) * page_tokens].reshape(-1)
+            assert torch.equal(actual, expected)
+    assert seen_remaining, "RatePolicy should be invoked with logical-layer byte sums"
+    for src_rem in seen_remaining[0]:
+        assert all(b == 5 * page_bytes for b in src_rem)
+
+
+def test_elastic_ring_sharded_canonical_noncanonical_and_error_alignment():
+    """Sharded AllGather splits rank-invariantly for canonical, multi-source, and error paths."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, num_pages, page_tokens, row_bytes = 2, 6, 4, 128
+    num_shards = 2
+    full_page_bytes = page_tokens * row_bytes  # 512 B
+    shard_bytes = compute_shard_bytes(full_page_bytes, num_shards)  # 256 B
+
+    pool, layers = _make_pool(
+        "kv", num_layers, 8, page_tokens, row_bytes, rank_replicated=True, sharding_mode="sharded"
+    )
+    truth = [
+        torch.randint(1, 250, (num_layers, full_page_bytes), dtype=torch.uint8)
+        for _ in range(num_pages)
+    ]
+    rank0_pages = [
+        torch.cat([truth[p][l, :shard_bytes] for l in range(num_layers)]).pin_memory()
+        for p in range(num_pages)
+    ]
+    slices = [[(0, l * shard_bytes, shard_bytes)] for l in range(num_layers)]
+    dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
+
+    # Slot capacity = 640 B, max_sources = 4 -> headroom 64 B -> budget 576 B -> 2 pages/vlayer.
+    # 6 pages -> 3 sub-layers per logical layer = 6 virtual layers total.
+    tiny_ring = RingConfig(ring_bytes=2 * 640, ring_slots=2, max_sources=4)
+
+    expected_vlayer_chunks = [
+        (layer, lo, min(lo + 2, num_pages))
+        for layer in range(num_layers)
+        for lo in range(0, num_pages, 2)
+    ]
+    allgather_chunks = [
+        torch.stack(
+            [
+                torch.cat(
+                    [
+                        truth[p][layer, s * shard_bytes : (s + 1) * shard_bytes]
+                        for p in range(lo, hi)
+                    ]
+                )
+                for s in range(num_shards)
+            ]
+        ).to(device)
+        for layer, lo, hi in expected_vlayer_chunks
+    ]
+
+    # 1) Canonical single-source sharded split.
+    seen_canonical: list[int] = []
+
+    def fake_allgather_canonical(output_tensor, input_tensor, group=None):
+        idx = len(seen_canonical)
+        seen_canonical.append(idx)
+        assert torch.equal(input_tensor, allgather_chunks[idx][0])
+        output_tensor.copy_(allgather_chunks[idx].reshape(-1))
+
+    src_single = _make_source_pages("local", [rank0_pages], slices)
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_allgather_canonical),
+        LoadReceiver(
+            [pool],
+            receiver_endpoint="elastic-sharded-canon",
+            local_runtime=_SimulatedGatherRuntime(),
+            tp_group=object(),
+            ring_config=tiny_ring,
+        ) as receiver,
+    ):
+        handle = receiver.start_load([src_single], {"kv": dst_tokens})
+        assert handle._schedule.is_split is True
+        assert handle._schedule.num_virtual_layers == 6
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        torch.cuda.synchronize()
+
+    assert seen_canonical == list(range(6))
+    for layer in range(num_layers):
+        for p in range(num_pages):
+            got = layers[layer][p * page_tokens : (p + 1) * page_tokens].reshape(-1)
+            assert torch.equal(got, truth[p][layer].to(device))
+
+    # 2) Non-canonical multi-source sharded split (repacks into canonical_slot_buf per vlayer).
+    pool2, layers2 = _make_pool(
+        "kv", num_layers, 8, page_tokens, row_bytes, rank_replicated=True, sharding_mode="sharded"
+    )
+    pos_a = [0, 2, 4]
+    pos_b = [1, 3, 5]
+    src_a = _make_source_pages("local", [[rank0_pages[i] for i in pos_a]], slices)
+    src_b = _make_source_pages("local", [[rank0_pages[i] for i in pos_b]], slices)
+    seen_noncanon: list[int] = []
+
+    def fake_allgather_noncanon(output_tensor, input_tensor, group=None):
+        idx = len(seen_noncanon)
+        seen_noncanon.append(idx)
+        assert torch.equal(input_tensor, allgather_chunks[idx][0])
+        output_tensor.copy_(allgather_chunks[idx].reshape(-1))
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_allgather_noncanon),
+        LoadReceiver(
+            [pool2],
+            receiver_endpoint="elastic-sharded-multi",
+            local_runtime=_SimulatedGatherRuntime(),
+            tp_group=object(),
+            ring_config=tiny_ring,
+        ) as receiver,
+    ):
+        handle = receiver.start_load(
+            [LoadSource(src_a, {0: pos_a}), LoadSource(src_b, {0: pos_b})],
+            {"kv": dst_tokens},
+        )
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        torch.cuda.synchronize()
+
+    assert seen_noncanon == list(range(6))
+    for layer in range(num_layers):
+        for p in range(num_pages):
+            got = layers2[layer][p * page_tokens : (p + 1) * page_tokens].reshape(-1)
+            assert torch.equal(got, truth[p][layer].to(device))
+
+    # 3) Sharded split failure: dummy AllGather must match exact sub-layer count so NCCL aligns.
+    pool3, _ = _make_pool(
+        "kv", num_layers, 8, page_tokens, row_bytes, rank_replicated=True, sharding_mode="sharded"
+    )
+    err_allgather_sizes: list[int] = []
+
+    def fake_allgather_err(output_tensor, input_tensor, group=None):
+        err_allgather_sizes.append(int(input_tensor.numel()))
+        output_tensor.zero_()
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_allgather_err),
+        LoadReceiver(
+            [pool3],
+            receiver_endpoint="elastic-sharded-err",
+            local_runtime=_SimulatedGatherRuntime(abort_at_layer=0),
+            tp_group=object(),
+            ring_config=tiny_ring,
+        ) as receiver,
+    ):
+        handle = receiver.start_load([src_single], {"kv": dst_tokens})
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        with pytest.raises(RuntimeError, match="DOORBELL_ERROR|aborted"):
+            receiver.finish_load(handle)
+    assert err_allgather_sizes == [2 * shard_bytes] * 6
+
+
+def test_elastic_ring_hybrid_pool_mixed_split_and_unsplit():
+    """Hybrid sharded KV (split) + direct Mamba (unsplit) layers restore bit-exactly."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers = 4
+    num_shards = 2
+    kv_page_tokens, kv_row_bytes = 4, 128
+    kv_full_bytes = kv_page_tokens * kv_row_bytes  # 512 B
+    kv_shard_bytes = compute_shard_bytes(kv_full_bytes, num_shards)  # 256 B
+    kv_num_pages = 6
+    ssm_bytes, conv_bytes = 384, 128  # Total 512 B <= budget (unsplit!)
+
+    kv_layers = [
+        torch.zeros((10 * kv_page_tokens, kv_row_bytes), dtype=torch.uint8, device=device)
+        for _ in range(2)
+    ]
+    kv_pool = KVPoolSpec(
+        name="kv",
+        buffers=[KVBuffer(kv_layers, {0: 0, 2: 1}, kv_page_tokens)],
+        page_tokens=kv_page_tokens,
+        num_layers=num_layers,
+        rank_replicated=True,
+        sharding_mode="sharded",
+    )
+    ssm_layers = [torch.zeros((4, ssm_bytes), dtype=torch.uint8, device=device) for _ in range(2)]
+    conv_layers = [torch.zeros((4, conv_bytes), dtype=torch.uint8, device=device) for _ in range(2)]
+    mamba_pool = KVPoolSpec(
+        name="mamba",
+        buffers=[
+            KVBuffer(ssm_layers, {1: 0, 3: 1}, 1),
+            KVBuffer(conv_layers, {1: 0, 3: 1}, 1),
+        ],
+        page_tokens=1,
+        num_layers=num_layers,
+        rank_replicated=False,
+        sharding_mode="direct",
+    )
+
+    kv_truth = [
+        torch.randint(1, 250, (2, kv_full_bytes), dtype=torch.uint8) for _ in range(kv_num_pages)
+    ]
+    kv_host_rank0 = [
+        torch.cat([t[0, :kv_shard_bytes], t[1, :kv_shard_bytes]]).pin_memory() for t in kv_truth
+    ]
+    ssm_truth = torch.randint(1, 250, (2, ssm_bytes), dtype=torch.uint8)
+    conv_truth = torch.randint(1, 250, (2, conv_bytes), dtype=torch.uint8)
+    mamba_host = torch.cat([ssm_truth.reshape(-1), conv_truth.reshape(-1)]).pin_memory()
+
+    layer_slices = [
+        [(0, 0, kv_shard_bytes)],
+        [(1, 0, ssm_bytes), (1, 2 * ssm_bytes, conv_bytes)],
+        [(0, kv_shard_bytes, kv_shard_bytes)],
+        [(1, ssm_bytes, ssm_bytes), (1, 2 * ssm_bytes + conv_bytes, conv_bytes)],
+    ]
+    src = _make_source_pages("local", [kv_host_rank0, [mamba_host]], layer_slices)
+    kv_dst_tokens = torch.arange(kv_num_pages * kv_page_tokens, dtype=torch.int64, device=device)
+    mamba_dst = torch.tensor([2], dtype=torch.int64, device=device)
+
+    # Slot capacity = 640 B, max_sources = 4 -> budget 576 B.
+    # KV layers (6 * 256 = 1536 B) split into 3 sub-layers of 2 pages (512 B);
+    # Mamba layers (384 + 128 = 512 B) stay unsplit (1 vlayer each) -> 3 + 1 + 3 + 1 = 8 vlayers!
+    tiny_ring = RingConfig(ring_bytes=2 * 640, ring_slots=2, max_sources=4)
+
+    expected_kv_chunks = [
+        torch.stack(
+            [
+                torch.cat(
+                    [
+                        kv_truth[p][phys, s * kv_shard_bytes : (s + 1) * kv_shard_bytes]
+                        for p in range(lo, lo + 2)
+                    ]
+                )
+                for s in range(num_shards)
+            ]
+        ).to(device)
+        for phys in range(2)
+        for lo in range(0, kv_num_pages, 2)
+    ]
+    ag_calls = 0
+
+    def fake_allgather(output_tensor, input_tensor, group=None):
+        nonlocal ag_calls
+        chunk = expected_kv_chunks[ag_calls]
+        ag_calls += 1
+        assert torch.equal(input_tensor, chunk[0])
+        output_tensor.copy_(chunk.reshape(-1))
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=fake_allgather),
+        LoadReceiver(
+            [kv_pool, mamba_pool],
+            receiver_endpoint="elastic-hybrid",
+            local_runtime=_SimulatedGatherRuntime(),
+            tp_group=object(),
+            ring_config=tiny_ring,
+        ) as receiver,
+    ):
+        handle = receiver.start_load([src], {"kv": kv_dst_tokens, "mamba": mamba_dst})
+        assert handle._schedule.is_split is True
+        assert handle._schedule.num_virtual_layers == 8
+        assert handle._schedule.logical_vlayer_ranges == ((0, 3), (3, 4), (4, 7), (7, 8))
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
+        receiver.finish_load(handle)
+        torch.cuda.synchronize()
+
+    assert ag_calls == 6
+    for p in range(kv_num_pages):
+        for phys in range(2):
+            got = kv_layers[phys][p * kv_page_tokens : (p + 1) * kv_page_tokens].reshape(-1)
+            assert torch.equal(got, kv_truth[p][phys].to(device))
+    for phys in range(2):
+        assert torch.equal(ssm_layers[phys][2], ssm_truth[phys].to(device))
+        assert torch.equal(conv_layers[phys][2], conv_truth[phys].to(device))
+
+
+def test_elastic_ring_review_edge_cases():
+    """Verify intra-layer vlayer windowing, inactive-pool filtering, and extra pos keys."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    # 1) Single logical layer spanning > _MAX_QUEUED_STREAM_OPS / 4 (160 vlayers > 128 window).
+    num_layers, num_pages, page_tokens, row_bytes = 1, 160, 1, 64
+    page_bytes = page_tokens * row_bytes  # 64 B/page
+    pool, layers = _make_pool("kv", num_layers, num_pages, page_tokens, row_bytes)
+    host_pages = [
+        torch.randint(1, 250, (page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(num_pages)
+    ]
+    src = _make_source_pages("local", [host_pages], [[(0, 0, page_bytes)]])
+    # 64 B/slot -> 1 page/vlayer -> 160 vlayers inside a single logical layer!
+    one_page_ring = RingConfig(ring_bytes=2 * 64, ring_slots=2, max_sources=1)
+    dst_tokens = torch.arange(num_pages, dtype=torch.int64, device=device)
+
+    with LoadReceiver(
+        [pool],
+        receiver_endpoint="elastic-giant-layer",
+        local_runtime=_SimulatedGatherRuntime(),
+        ring_config=one_page_ring,
+    ) as receiver:
+        # Also include an extra unused component key in dst_page_positions to verify guard.
+        handle = receiver.start_load(
+            [LoadSource(src, {0: list(range(num_pages)), 99: []})],
+            {"kv": dst_tokens},
+        )
+        assert handle._schedule is not None
+        assert handle._schedule.num_virtual_layers == 160
+        receiver.wait_layer(handle, 0)
+        receiver.finish_load(handle)
+        assert handle.ok
+        torch.cuda.synchronize()
+        for p in range(num_pages):
+            assert torch.equal(layers[0][p], host_pages[p].to(device))
+
+    # 2) Inactive pool (layer_mapping={}) with oversized num_pages must not break unsplit path
+    #    or 0-page active-pool fast exit.
+    active_pool, active_layers = _make_pool("kv", 2, 8, 2, 64)
+    inactive_tensor = torch.zeros((4, 64), dtype=torch.uint8, device=device)
+    inactive_pool = KVPoolSpec(
+        name="unused",
+        buffers=[KVBuffer([inactive_tensor], {}, rows_per_page=1)],
+        page_tokens=1,
+        num_layers=2,
+    )
+    kv_page_bytes = 2 * 64
+    kv_pages = [
+        torch.randint(1, 250, (2 * kv_page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(2)
+    ]
+    kv_src = _make_source_pages(
+        "local", [kv_pages], [[(0, 0, kv_page_bytes)], [(0, kv_page_bytes, kv_page_bytes)]]
+    )
+    empty_src = _make_source_pages("local", [[]], [[(0, 0, kv_page_bytes)], [(0, 0, kv_page_bytes)]])
+    with LoadReceiver(
+        [active_pool, inactive_pool],
+        receiver_endpoint="elastic-inactive-pool",
+        local_runtime=_SimulatedGatherRuntime(),
+        ring_config=RingConfig(ring_bytes=2 * 512, ring_slots=2, max_sources=2),
+    ) as receiver:
+        # Unused pool passes 200 pages (> max_pages_per_slot=8), active pool passes 2 pages.
+        h1 = receiver.start_load(
+            [kv_src],
+            {
+                "kv": torch.arange(4, dtype=torch.int64, device=device),
+                "unused": torch.arange(200, dtype=torch.int64, device=device),
+            },
+        )
+        assert h1._schedule is not None and not h1._schedule.is_split
+        assert h1._schedule.max_pages_in_vlayer == 2
+        for layer in range(2):
+            receiver.wait_layer(h1, layer)
+        receiver.finish_load(h1)
+        assert h1.ok
+
+        # Active pool 0 pages + unused pool >0 pages must take the 0-page fast exit cleanly.
+        h0 = receiver.start_load(
+            [empty_src],
+            {
+                "kv": torch.empty(0, dtype=torch.int64, device=device),
+                "unused": torch.arange(5, dtype=torch.int64, device=device),
+            },
+        )
+        assert h0._max_num_pages == 0
+        receiver.finish_load(h0)
+        assert h0.ok

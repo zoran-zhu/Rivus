@@ -74,8 +74,9 @@ struct AffinityConfig {
 struct TransportRuntimeConfig {
     // Maximum concurrent prefix push sessions allowed on a single NIC rail.
     size_t max_sessions_per_rail = 8;
-    // Maximum model layer count supported for pre-allocated doorbell/credit scratch buffers.
-    size_t max_layers = 256;
+    // Maximum layer (or virtual sub-layer) count supported for pre-allocated doorbell/credit
+    // scratch buffers.
+    size_t max_layers = 4096;
     // Maximum physically contiguous chunks coalesced into one RDMA WRITE.
     size_t max_chunks_per_write = 1;
     // Timeout in milliseconds waiting for receiver GPU ring credits before aborting a session.

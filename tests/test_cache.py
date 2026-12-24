@@ -2665,3 +2665,90 @@ def test_rivus_cache_injected_transport_close_drains_before_lease_and_clamps_pac
     cache3.start_load([LoadRequest("r3", 1, torch.arange(4, dtype=torch.int64))])
     cache3.close()
     assert events == ["cancel_load", "finish_load", "store_close"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cache_elastic_tiny_ring_offload_and_split_load():
+    """RivusCache offload + lookup + load succeeds when layer bytes exceed RingConfig slot."""
+    pytest.importorskip("rivus._C")
+    from tests.test_transport import _SimulatedGatherRuntime
+
+    device = torch.device("cuda")
+    num_layers, num_pages, page_tokens, row_bytes = 3, 10, 4, 128
+    # Each page has 2 buffers (K+V) * 512 B = 1024 B/layer -> 10 pages = 10,240 B/layer.
+    # Ring slot = 2048 B -> automatically splits each layer into 5 sub-layers of 2 pages!
+    k_layers = [
+        torch.randint(
+            1, 250, (12 * page_tokens, row_bytes), dtype=torch.uint8, device=device
+        )
+        for _ in range(num_layers)
+    ]
+    v_layers = [
+        torch.randint(
+            1, 250, (12 * page_tokens, row_bytes), dtype=torch.uint8, device=device
+        )
+        for _ in range(num_layers)
+    ]
+    truth_k = [t.clone() for t in k_layers]
+    truth_v = [t.clone() for t in v_layers]
+    mapping = {i: i for i in range(num_layers)}
+    pool = KVPoolSpec(
+        name="kv",
+        buffers=[KVBuffer(k_layers, mapping, page_tokens), KVBuffer(v_layers, mapping, page_tokens)],
+        page_tokens=page_tokens,
+        num_layers=num_layers,
+    )
+
+    fake_te = _FakeTransferEngine(rpc_port=18820)
+    fake_mc = _InMemoryMooncakeStore("127.0.0.1:18821", "127.0.0.1:18820")
+    cfg = MooncakeStoreConfig(master_server_address="127.0.0.1:50051", local_hostname="127.0.0.1")
+    control = MooncakeStoreClient(cfg, transfer_engine=fake_te, store=fake_mc)
+    sim_rt = _SimulatedGatherRuntime()
+
+    with (
+        RivusTransport(
+            [pool],
+            nic="mlx5_0",
+            runtime=sim_rt,
+            start_rpc_server=False,
+            receiver_endpoint=control.transport_endpoint,
+            ring_config=RingConfig(ring_bytes=4096, ring_slots=2, max_sources=2),
+            packer_max_pages=4,
+        ) as tx,
+        RivusCache(
+            [pool],
+            cfg,
+            nic="mlx5_0",
+            namespace="elastic",
+            store_client=control,
+            transport=tx,
+        ) as cache,
+    ):
+        keys = [f"elastic-p{i}" for i in range(num_pages)]
+        src_ids = torch.arange(num_pages, dtype=torch.int64, device=device)
+        off_h = cache.offload("kv", keys, src_ids)
+        assert off_h.wait(timeout_s=10.0) and off_h.ok
+
+        # Zero GPU KV pools, then reload through the tiny 4 KiB receive ring.
+        for layer in range(num_layers):
+            k_layers[layer].zero_()
+            v_layers[layer].zero_()
+        torch.cuda.synchronize()
+
+        assert cache.lookup("req-elastic", keys)[-1] == num_pages
+        dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
+        load_h = cache.start_load([LoadRequest("req-elastic", num_pages, dst_tokens)])
+        assert load_h._schedule.is_split is True
+        assert load_h._schedule.num_virtual_layers == num_layers * 5
+        for layer in range(num_layers):
+            cache.wait_layer(load_h, layer)
+        cache.finish_load(load_h)
+        torch.cuda.synchronize()
+
+    for layer in range(num_layers):
+        assert torch.equal(
+            k_layers[layer][: num_pages * page_tokens], truth_k[layer][: num_pages * page_tokens]
+        )
+        assert torch.equal(
+            v_layers[layer][: num_pages * page_tokens], truth_v[layer][: num_pages * page_tokens]
+        )

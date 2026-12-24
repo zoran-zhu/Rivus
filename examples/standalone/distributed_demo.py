@@ -91,7 +91,7 @@ def run_prefill(args: argparse.Namespace) -> None:
         device=device, seed=args.seed,
     )
     cfg = _make_store_config(args)
-    ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=4, max_pages=64)
+    ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=4)
 
     with RivusCache(
         [pool], cfg, nic=args.nic, namespace=args.namespace, ring_config=ring_cfg
@@ -163,7 +163,7 @@ def run_decode(args: argparse.Namespace) -> None:
         device=device, seed=args.seed,
     )
     cfg = _make_store_config(args)
-    ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=4, max_pages=64)
+    ring_cfg = RingConfig(ring_bytes=16 * 1024 * 1024, ring_slots=4)
 
     with RivusCache(
         [pool], cfg, nic=args.nic, namespace=args.namespace, ring_config=ring_cfg

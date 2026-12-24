@@ -161,7 +161,6 @@ def test_ascend_prefix_load_credit_wrap_and_rate_policy():
     ring_cfg = RingConfig(
         ring_bytes=4 * 1024 * 1024,
         ring_slots=2,  # Forces multi-wrap credit flow control (2 < 8 layers).
-        max_pages=64,
     )
 
     # Host source buffer registered as a GatherPush source region.
@@ -270,7 +269,6 @@ def test_ascend_device_doorbell_cancel_unblocks_cleanly():
         ring_config=RingConfig(
             ring_bytes=1024 * 1024,
             ring_slots=2,
-            max_pages=16,
             transfer_timeout_s=5.0,
         ),
         rpc_client_factory=lambda _addr: stalled,
@@ -335,7 +333,6 @@ def test_ascend_device_doorbell_source_error_skips_kv_scatter():
         ring_config=RingConfig(
             ring_bytes=1024 * 1024,
             ring_slots=2,
-            max_pages=16,
             transfer_timeout_s=5.0,
         ),
         rpc_client_factory=lambda _addr: err_client,
@@ -405,7 +402,6 @@ def test_ascend_device_doorbell_timeout_and_multisource():
         ring_config=RingConfig(
             ring_bytes=1024 * 1024,
             ring_slots=2,
-            max_pages=16,
             transfer_timeout_s=0.15,
         ),
         rpc_client_factory=lambda _addr: _SilentClient(),
@@ -433,7 +429,6 @@ def test_ascend_device_doorbell_timeout_and_multisource():
         ring_config=RingConfig(
             ring_bytes=2 * 1024 * 1024,
             ring_slots=2,
-            max_pages=16,
         ),
     ) as tx:
         tx.runtime.register_source_region(src_a.data_ptr(), src_a.numel(), True)
@@ -601,7 +596,6 @@ def _sharded_worker(rank: int, world_size: int, master_port: int) -> None:
             ring_config=RingConfig(
                 ring_bytes=4 * 1024 * 1024,
                 ring_slots=2,  # Credit wrap + HCCL AllGather + device doorbell!
-                max_pages=32,
             ),
         ) as tx:
             tx.runtime.register_source_region(src_flat.data_ptr(), src_flat.numel(), True)
@@ -925,7 +919,6 @@ def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
         ring_config=RingConfig(
             ring_bytes=4 * 1024 * 1024,
             ring_slots=2,
-            max_pages=32,
         ),
     )
     teardown_order.clear()  # ignore initial publish_peer pre-delete
@@ -986,7 +979,6 @@ def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
             ring_config=RingConfig(
                 ring_bytes=4 * 1024 * 1024,
                 ring_slots=2,
-                max_pages=32,
             ),
         ) as shared_tx,
         RivusCache([pool], store_cfg, store_client=store_client, transport=shared_tx) as cache2,

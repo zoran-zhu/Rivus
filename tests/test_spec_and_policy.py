@@ -161,8 +161,9 @@ def test_load_source_ring_config_and_unlimited_rate_policy():
     assert src.pages == "dummy"
     assert src.dst_page_positions == {0: [1, 3]}
 
-    cfg = RingConfig(ring_bytes=1024, ring_slots=4, max_sources=8, max_pages=128)
+    cfg = RingConfig(ring_bytes=1024, ring_slots=4, max_sources=8)
     assert cfg.ring_slots == 4
+    assert RingConfig().ring_bytes == 256 * 1024 * 1024
     with pytest.raises(ValueError, match="ring_slots"):
         RingConfig(ring_slots=0)
     with pytest.raises(ValueError, match="ring_bytes"):

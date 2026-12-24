@@ -903,7 +903,7 @@ def _extract_ring_config(cfg: dict[str, Any]) -> RingConfig | None:
     from rivus.mooncake_store import parse_byte_size
 
     kwargs: dict[str, Any] = {}
-    for k in ("ring_bytes", "ring_slots", "max_pages"):
+    for k in ("ring_bytes", "ring_slots"):
         if k in cfg:
             raw = cfg.pop(k)
             kwargs[k] = parse_byte_size(raw) if k == "ring_bytes" else int(raw)
