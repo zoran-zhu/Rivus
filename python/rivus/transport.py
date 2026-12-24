@@ -18,7 +18,21 @@ from rivus.rate_policy import UNLIMITED_RATE, ForwardBatchMeta, RatePolicy, Unli
 
 
 class RivusTransport:
-    """Single-rank KV data-plane facade over C++ TransportRuntime, Prefix, Packer, and PD."""
+    """Single-rank KV data-plane facade over C++ TransportRuntime, Prefix, Packer, and PD.
+
+    Typical arguments:
+        pools: Device KV pool specifications managed by this rank.
+        nic: Local RDMA/URMA NIC or rail name (optional; auto-inferred when omitted).
+        transfer_engine / backend: Underlying transfer backend (Mooncake ``TransferEngine`` or
+            a Rivus ``TransferBackend`` such as ``create_ascend_urma_backend``).
+        tp_group: Optional collective group (TP, CP, etc.) used only for data-plane ``AllGather``
+            in ``sharded`` transfer mode.
+        rate_policy: Optional dynamic rate controller (defaults to unlimited).
+        ring_config: Optional device receive ring sizing (``RingConfig``).
+
+    Remaining keyword arguments are advanced overrides (RPC binding, hardware profile YAML,
+    custom memory registration hooks, or injected test runtimes).
+    """
 
     def __init__(
         self,
@@ -128,8 +142,6 @@ class RivusTransport:
                 ring_config=ring_config,
                 register_gpu_memory=self._register_gpu_memory,
                 unregister_gpu_memory=self._unregister_gpu_memory,
-                register_host_memory=self._register_host_memory,
-                unregister_host_memory=self._unregister_host_memory,
             )
         except Exception:
             self.close()

@@ -13,6 +13,11 @@
 namespace rivus {
 
 inline constexpr uint64_t kUnlimitedRate = std::numeric_limits<uint64_t>::max();
+// Terminal error sentinel written to doorbell slots on source abort/cancel.
+// INT64_MAX satisfies unsigned >= target (Ascend/host) AND CUDA cuStreamWaitValue64 GEQ
+// cyclic signed comparison ((int64_t)(*addr - target) >= 0) for all valid layer targets.
+inline constexpr uint64_t kDoorbellError =
+    static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
 // 128-bit process-instance epoch used to reject stale remote virtual addresses.
 struct Epoch {

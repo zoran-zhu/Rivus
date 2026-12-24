@@ -436,10 +436,10 @@ class RivusCache:
         return handle
 
     def wait_layer(self, handle: LoadHandle, layer: int) -> None:
-        """Block until ``layer`` is ready on GPU, recovering stale peer caches on peer errors.
+        """Block until ``layer`` is ready on device, recovering stale peer caches on peer errors.
 
-        In ``tp_sharded`` mode, transfer failures defer raising (and peer cache recovery) until
-        ``finish_load(handle)`` so sibling TP ranks stay aligned on NCCL ``AllGather``.
+        In ``sharded`` transfer mode, transfer failures defer raising (and peer cache recovery)
+        until ``finish_load(handle)`` so sibling ranks stay aligned on collective ``AllGather``.
         """
         self._ensure_open()
         assert self._transport is not None
@@ -827,8 +827,8 @@ def _compute_layout_namespace(
                 "rank_replicated": pool.rank_replicated,
                 "sharded": is_sharded,
                 "num_shards": num_shards,
-                # Replicated full-page pools stay shareable across TP sizes; head-sharded
-                # or tp_sharded pools bind to tp_size so mismatched TP ranks never collide.
+                # Shared-KV pools in direct mode stay shareable across group sizes; distinct-per-rank
+                # or sharded-transfer pools bind to tp_size so mismatched ranks never collide.
                 "tp_size": 1 if (pool.rank_replicated and not is_sharded) else tp_size,
                 "buffers": buf_descs,
             }
@@ -845,8 +845,8 @@ def _resolve_pool_prefer_local(
     if isinstance(setting, bool):
         return setting
     is_sharded, _ = pool.resolve_sharding(tp_size)
-    # Replicated pools with tp_size > 1 only offload from rank 0; spreading pages across
-    # segments avoids concentrating all reads onto rank 0's single NIC.
+    # Shared-KV pools in direct mode with tp_size > 1 only offload from rank 0; spreading pages
+    # across segments avoids concentrating all reads onto rank 0's single NIC.
     return not (pool.rank_replicated and not is_sharded and tp_size > 1)
 
 
@@ -857,9 +857,10 @@ def _build_pool_layout_meta(
     tp_rank: int,
     prefer_local: bool | Literal["auto"] = "auto",
 ) -> _PoolLayoutMeta:
-    """Build pool metadata combining TP shard ID with ``PagePacker``'s packed layout."""
+    """Build pool metadata combining rank shard ID with ``PagePacker``'s packed layout."""
     is_sharded, _ = pool.resolve_sharding(tp_size)
-    # Only rank-replicated full-page pools share shard_id 0; GQA/MHA ranks own distinct heads.
+    # Shared-KV pools in direct mode share shard_id 0; sharded transfers and distinct-per-rank
+    # pools isolate keys per rank.
     shard_id = tp_rank if (is_sharded or not pool.rank_replicated) else 0
     return _PoolLayoutMeta(
         pool_index=pool_index,

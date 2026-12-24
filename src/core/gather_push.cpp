@@ -410,7 +410,7 @@ bool TransportRuntime::PollGatherCredits(GatherSession& session) {
     for (size_t i = 0; i < check_count; ++i) {
         const uint64_t credit_value =
             credit_values[((layer_index + i) % session.ring_slots) - first_slot];
-        if (credit_value == std::numeric_limits<uint64_t>::max()) {
+        if (credit_value == kDoorbellError) {
             FailGatherSession(
                 session, Status::Error(ErrorCode::kCancelled, "receiver aborted gather session"));
             break;
@@ -575,8 +575,8 @@ bool TransportRuntime::AdvanceGatherSession(GatherSession& session, uint64_t now
             const size_t first_err_layer =
                 std::min(state.next_doorbell_layer, session.num_layers - 1);
             const size_t err_count = session.num_layers - first_err_layer;
-            auto result = SubmitDoorbell(session, state.target_segment, first_err_layer,
-                std::numeric_limits<uint64_t>::max(), err_count);
+            auto result = SubmitDoorbell(
+                session, state.target_segment, first_err_layer, kDoorbellError, err_count);
             if (result) {
                 state.doorbell_transfers.push_back(*result);
             }

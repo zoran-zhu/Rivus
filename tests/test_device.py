@@ -298,12 +298,8 @@ def test_kernels_dispatch_validation(monkeypatch, tmp_path):
         kernels.load_kernels("npu")
 
 
-def test_ring_config_doorbell_mode_and_ascend_backend_helpers():
-    assert RingConfig().doorbell_mode == "auto"
-    assert RingConfig(doorbell_mode="host").doorbell_mode == "host"
-    assert RingConfig(doorbell_mode="device").doorbell_mode == "device"
-    with pytest.raises(ValueError, match="doorbell_mode"):
-        RingConfig(doorbell_mode="invalid")  # type: ignore[arg-type]
+def test_ring_config_and_ascend_backend_helpers():
+    assert RingConfig().ring_slots == 4
 
     single_nic_backend = types.SimpleNamespace(
         list_local_nics=lambda: [types.SimpleNamespace(name="npu2")]

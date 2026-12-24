@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -26,6 +26,7 @@ class RingLayout:
     source_layer_bytes: list[list[int]]
     layer_bytes: list[int]
     slot_bytes: int
+    _source_meta: tuple[_SourceMeta, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ class PrefixRingPlanner:
         )
         self.canonical_slot_buf: torch.Tensor | None = None
         self._prepare_stream: DeviceStream = self._dev_mod.Stream(device=self._device)
+        self._prepare_ready_event = self._dev_mod.Event()
 
         with self._dev_mod.device(self._device):
             distinct_patterns = max(1, len(set(self._active_regions_by_layer)))
@@ -107,7 +109,7 @@ class PrefixRingPlanner:
     def compute_canonical_layout(
         self, num_pages_by_pool: dict[str, int]
     ) -> tuple[list[int], int, list[dict[int, int]]]:
-        """Compute rank-invariant sharded byte counts per layer for TP AllGather."""
+        """Compute rank-invariant sharded byte counts per layer for collective AllGather."""
         canonical_layer_bytes: list[int] = [0] * self._num_layers
         region_offsets_by_layer: list[dict[int, int]] = []
         for layer in range(self._num_layers):
@@ -122,8 +124,28 @@ class PrefixRingPlanner:
         canonical_slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(canonical_layer_bytes, default=0))
         return canonical_layer_bytes, canonical_slot_bytes, region_offsets_by_layer
 
+    @staticmethod
+    def _extract_source_meta(sources: list[Any]) -> tuple[_SourceMeta, ...]:
+        """Read pybind11 SourcePages vectors into plain Python tuples once per load.
+
+        Accessing ``layout.layer_layouts`` or ``layout.components[i].addrs`` through pybind11
+        copies the entire C++ ``std::vector`` into a fresh Python list on every access, so
+        snapshotting once avoids repeating those full-vector copies on every layer.
+        """
+        metas: list[_SourceMeta] = []
+        for source in sources:
+            layout = source.layout
+            comp_counts = [len(comp.addrs) for comp in layout.components]
+            layer_slices = [
+                [(slc.component, slc.slice_bytes) for slc in ll.slices]
+                for ll in layout.layer_layouts
+            ]
+            metas.append(_SourceMeta(layer_slices=layer_slices, comp_counts=comp_counts))
+        return tuple(metas)
+
     def compute_source_layout(self, sources: list[Any]) -> RingLayout:
         """Compute per-source layer offsets and validate total ring slot capacity."""
+        source_meta = self._extract_source_meta(sources)
         num_sources = len(sources)
         source_layer_bytes: list[list[int]] = [
             [0] * self._num_layers for _ in range(num_sources)
@@ -133,11 +155,9 @@ class PrefixRingPlanner:
 
         for layer in range(self._num_layers):
             offset = 0
-            for src_idx, source in enumerate(sources):
-                n_bytes = sum(
-                    len(source.layout.components[slc.component].addrs) * slc.slice_bytes
-                    for slc in source.layout.layer_layouts[layer].slices
-                )
+            for src_idx, meta in enumerate(source_meta):
+                counts = meta.comp_counts
+                n_bytes = sum(counts[comp] * s_bytes for comp, s_bytes in meta.layer_slices[layer])
                 source_offsets[src_idx][layer] = offset
                 source_layer_bytes[src_idx][layer] = n_bytes
                 offset = align_up(offset + n_bytes, SHARD_ALIGNMENT_BYTES)
@@ -146,14 +166,16 @@ class PrefixRingPlanner:
         slot_bytes = max(SHARD_ALIGNMENT_BYTES, max(total_layer_bytes, default=0))
         if slot_bytes > self.slot_capacity_bytes:
             raise ValueError(
-                f"required ring slot_bytes ({slot_bytes}) exceeds receiver capacity "
-                f"({self.slot_capacity_bytes})"
+                f"per-layer receive buffer requirement ({slot_bytes} B) exceeds "
+                f"RingConfig slot capacity ({self.slot_capacity_bytes} B); "
+                "increase RingConfig.ring_bytes or reduce ring_slots / prefix length"
             )
         return RingLayout(
             source_offsets=source_offsets,
             source_layer_bytes=source_layer_bytes,
             layer_bytes=total_layer_bytes,
             slot_bytes=slot_bytes,
+            _source_meta=source_meta,
         )
 
     def prepare_plan(
@@ -169,12 +191,13 @@ class PrefixRingPlanner:
         load_stream: DeviceStream,
     ) -> ScatterPlan:
         """Compile deduplicated per-layer GPU pointer tables on ``_prepare_stream``."""
+        source_meta = ring_layout._source_meta or self._extract_source_meta(sources)
         if max_num_pages == 0:
-            for src_idx, source in enumerate(sources):
-                for comp_idx, comp in enumerate(source.layout.components):
-                    if len(comp.addrs) > 0:
+            for src_idx, meta in enumerate(source_meta):
+                for comp_idx, count in enumerate(meta.comp_counts):
+                    if count > 0:
                         raise ValueError(
-                            f"source[{src_idx}] component {comp_idx} has {len(comp.addrs)} pages "
+                            f"source[{src_idx}] component {comp_idx} has {count} pages "
                             "but destination token indices are empty"
                         )
             return ScatterPlan(
@@ -187,9 +210,9 @@ class PrefixRingPlanner:
                 canonical_gather_tables=[],
             )
 
-        positions_by_source = self._resolve_source_positions(sources, dst_page_positions)
+        positions_by_source = self._resolve_source_positions(source_meta, dst_page_positions)
         is_canonical_sharded = self.num_shards > 1 and self._is_canonical_ring_layout(
-            sources, positions_by_source
+            positions_by_source
         )
         patterns: dict[Any, tuple[torch.Tensor, ...]] = {}
         slot_tables: list[tuple[torch.Tensor, ...]] = []
@@ -222,18 +245,15 @@ class PrefixRingPlanner:
                     tuple(
                         (
                             ring_layout.source_offsets[src_idx][layer],
-                            tuple(
-                                (slc.component, slc.slice_bytes)
-                                for slc in source.layout.layer_layouts[layer].slices
-                            ),
+                            tuple(meta.layer_slices[layer]),
                         )
-                        for src_idx, source in enumerate(sources)
+                        for src_idx, meta in enumerate(source_meta)
                     ),
                 )
                 views = patterns.get(pattern_key)
                 if views is None:
                     tbl = self._build_pattern_table(
-                        sources=sources,
+                        source_meta=source_meta,
                         source_offsets=ring_layout.source_offsets,
                         num_pages_by_pool=num_pages_by_pool,
                         max_num_pages=max_num_pages,
@@ -248,10 +268,9 @@ class PrefixRingPlanner:
                     patterns[pattern_key] = views
                 slot_tables.append(views)
 
-            ready = self._dev_mod.Event()
-            ready.record(self._prepare_stream)
+            self._prepare_ready_event.record(self._prepare_stream)
 
-        load_stream.wait_event(ready)
+        load_stream.wait_event(self._prepare_ready_event)
         return ScatterPlan(
             slot_tables=slot_tables,
             ring_slot_bytes=ring_layout.slot_bytes,
@@ -298,7 +317,7 @@ class PrefixRingPlanner:
                 shard_bytes = compute_shard_bytes(buf.full_page_bytes, self.num_shards)
                 if self.num_shards > 1 and buf.full_page_bytes % SHARD_ALIGNMENT_BYTES != 0:
                     raise ValueError(
-                        f"tp_sharded pool {pool.name!r} buffer {b_idx} full_page_bytes "
+                        f"sharded pool {pool.name!r} buffer {b_idx} full_page_bytes "
                         f"({buf.full_page_bytes}) must be a multiple of {SHARD_ALIGNMENT_BYTES}"
                     )
                 self.regions.append(
@@ -339,11 +358,12 @@ class PrefixRingPlanner:
 
     @staticmethod
     def _resolve_source_positions(
-        sources: list[Any], dst_page_positions: list[dict[int, list[int]] | None]
+        source_meta: tuple[_SourceMeta, ...],
+        dst_page_positions: list[dict[int, list[int]] | None],
     ) -> list[dict[int, np.ndarray]]:
         positions: list[dict[int, np.ndarray]] = []
         comp_cursors: dict[int, int] = {}
-        for source, explicit in zip(sources, dst_page_positions):
+        for meta, explicit in zip(source_meta, dst_page_positions):
             if explicit is not None:
                 pos_map = {
                     comp_idx: np.asarray(pos_list, dtype=np.int64)
@@ -357,20 +377,17 @@ class PrefixRingPlanner:
                         )
                 continue
             pos_map = {}
-            for comp_idx, comp_pages in enumerate(source.layout.components):
+            for comp_idx, count in enumerate(meta.comp_counts):
                 start = comp_cursors.get(comp_idx, 0)
-                count = len(comp_pages.addrs)
                 pos_map[comp_idx] = np.arange(start, start + count, dtype=np.int64)
                 comp_cursors[comp_idx] = start + count
             positions.append(pos_map)
         return positions
 
     @staticmethod
-    def _is_canonical_ring_layout(
-        sources: list[Any], positions_by_source: list[dict[int, np.ndarray]]
-    ) -> bool:
+    def _is_canonical_ring_layout(positions_by_source: list[dict[int, np.ndarray]]) -> bool:
         """True when ``self.ring`` already matches canonical ``(region, page)`` byte order."""
-        if len(sources) != 1:
+        if len(positions_by_source) != 1:
             return False
         pos_map = positions_by_source[0]
         for arr in pos_map.values():
@@ -381,7 +398,7 @@ class PrefixRingPlanner:
     def _build_pattern_table(
         self,
         *,
-        sources: list[Any],
+        source_meta: tuple[_SourceMeta, ...],
         source_offsets: list[list[int]],
         num_pages_by_pool: dict[str, int],
         max_num_pages: int,
@@ -407,8 +424,8 @@ class PrefixRingPlanner:
             for r_idx in active_regions
         }
 
-        for src_idx, source in enumerate(sources):
-            slices = source.layout.layer_layouts[layer].slices
+        for src_idx, meta in enumerate(source_meta):
+            slices = meta.layer_slices[layer]
             if len(slices) != len(active_regions):
                 raise ValueError(
                     f"source[{src_idx}] layer {layer} has {len(slices)} slices, "
@@ -416,35 +433,35 @@ class PrefixRingPlanner:
                 )
             src_base = ring_base + source_offsets[src_idx][layer]
             slice_offset = 0
-            for region_idx, slc in zip(active_regions, slices):
+            for region_idx, (comp_idx, slice_bytes) in zip(active_regions, slices):
                 region = self.regions[region_idx]
-                if slc.slice_bytes != region.shard_page_bytes:
+                if slice_bytes != region.shard_page_bytes:
                     raise ValueError(
                         f"source[{src_idx}] layer {layer} region {region_idx} "
-                        f"slice_bytes ({slc.slice_bytes}) != expected "
+                        f"slice_bytes ({slice_bytes}) != expected "
                         f"shard_page_bytes ({region.shard_page_bytes})"
                     )
-                count = len(source.layout.components[slc.component].addrs)
+                count = meta.comp_counts[comp_idx]
                 if count == 0:
                     continue
-                dst_pos = positions_by_source[src_idx].get(slc.component)
+                dst_pos = positions_by_source[src_idx].get(comp_idx)
                 if dst_pos is None or dst_pos.size != count:
                     raise ValueError(
-                        f"source[{src_idx}] component {slc.component} "
+                        f"source[{src_idx}] component {comp_idx} "
                         f"dst_page_positions count does not match addr count ({count})"
                     )
                 pool_pages = num_pages_by_pool[region.pool_name]
                 if np.any(dst_pos < 0) or np.any(dst_pos >= pool_pages):
                     raise ValueError(
-                        f"source[{src_idx}] component {slc.component} "
+                        f"source[{src_idx}] component {comp_idx} "
                         f"dst_page_positions out of range [0, {pool_pages})"
                     )
-                page_offsets = np.arange(count, dtype=np.int64)[None, :] * slc.slice_bytes
+                page_offsets = np.arange(count, dtype=np.int64)[None, :] * slice_bytes
                 pointers[:, dst_pos, region_idx] = (
                     src_base + slice_offset + page_offsets + slot_offsets
                 )
                 covered[region_idx][dst_pos] = True
-                slice_offset += count * slc.slice_bytes
+                slice_offset += count * slice_bytes
 
         for region_idx, mask in covered.items():
             if mask.size > 0 and not np.all(mask):
@@ -547,3 +564,11 @@ class _RegionInfo:
     buffer: KVBuffer
     index_divisor: int
     shard_page_bytes: int
+
+
+@dataclass(frozen=True)
+class _SourceMeta:
+    """Per-load Python copy of C++ SourcePages vectors to avoid repeated pybind11 conversions."""
+
+    layer_slices: list[list[tuple[int, int]]]
+    comp_counts: list[int]

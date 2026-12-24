@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang direct L3 Prefix cache linker backed by standalone ``RivusCache``.
+"""SGLang remote/local DRAM Prefix cache linker backed by standalone ``RivusCache``.
 
 Drop this file into SGLang's storage module and register ``"rivus"`` in SGLang's
 external linker factory (see ``README.md``).
@@ -858,8 +858,6 @@ def _extract_ring_config(cfg: dict[str, Any]) -> RingConfig | None:
             kwargs[k] = parse_byte_size(raw) if k == "ring_bytes" else int(raw)
     if "transfer_timeout_s" in cfg:
         kwargs["transfer_timeout_s"] = float(cfg.pop("transfer_timeout_s"))
-    if "doorbell_mode" in cfg:
-        kwargs["doorbell_mode"] = str(cfg.pop("doorbell_mode")).strip().lower()
     return RingConfig(**kwargs) if kwargs else None
 
 

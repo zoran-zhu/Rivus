@@ -1,13 +1,17 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <pybind11/stl.h>
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 
 namespace rivus {
@@ -19,6 +23,104 @@ constexpr int64_t kMaxGridDimYZ = 65535;
 constexpr int64_t kWarpSize = 32;
 constexpr int64_t kVec16Align = static_cast<int64_t>(sizeof(uint4));
 constexpr int64_t kVec8Align = static_cast<int64_t>(sizeof(uint2));
+// Matches rivus::kDoorbellError (INT64_MAX) in include/rivus/protocol.h.
+constexpr uint64_t kDoorbellError = 0x7FFFFFFFFFFFFFFFULL;
+constexpr int kMaxCachedCudaDevices = 64;
+
+using CuStreamWaitValue64Fn = CUresult (*)(CUstream, CUdeviceptr, cuuint64_t, unsigned int);
+using CuStreamWriteValue64Fn = CUresult (*)(CUstream, CUdeviceptr, cuuint64_t, unsigned int);
+using CuDeviceGetFn = CUresult (*)(CUdevice*, int);
+using CuDeviceGetAttributeFn = CUresult (*)(int*, CUdevice_attribute, CUdevice);
+using CuPointerSetAttributeFn = CUresult (*)(const void*, CUpointer_attribute, CUdeviceptr);
+
+struct CudaDriverMemOps {
+    CuStreamWaitValue64Fn wait_value64 = nullptr;
+    CuStreamWriteValue64Fn write_value64 = nullptr;
+    CuDeviceGetFn device_get = nullptr;
+    CuDeviceGetAttributeFn device_get_attr = nullptr;
+    CuPointerSetAttributeFn pointer_set_attr = nullptr;
+    std::atomic<int8_t> wait_flush_support[kMaxCachedCudaDevices];
+    std::atomic<int8_t> memops64_support[kMaxCachedCudaDevices];
+    std::atomic<int8_t> kernels_preloaded[kMaxCachedCudaDevices];
+
+    CudaDriverMemOps() {
+        for (int i = 0; i < kMaxCachedCudaDevices; ++i) {
+            wait_flush_support[i].store(-1, std::memory_order_relaxed);
+            memops64_support[i].store(-1, std::memory_order_relaxed);
+            kernels_preloaded[i].store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+CudaDriverMemOps& GetCudaDriverMemOps() {
+    static CudaDriverMemOps ops;
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = RTLD_DEFAULT;
+        auto resolve = [lib](const char* primary, const char* fallback = nullptr) -> void* {
+            void* sym = dlsym(lib, primary);
+            if (!sym && fallback) sym = dlsym(lib, fallback);
+            return sym;
+        };
+        ops.wait_value64 = reinterpret_cast<CuStreamWaitValue64Fn>(
+            resolve("cuStreamWaitValue64_v2", "cuStreamWaitValue64"));
+        ops.write_value64 = reinterpret_cast<CuStreamWriteValue64Fn>(
+            resolve("cuStreamWriteValue64_v2", "cuStreamWriteValue64"));
+        ops.device_get = reinterpret_cast<CuDeviceGetFn>(resolve("cuDeviceGet"));
+        ops.device_get_attr =
+            reinterpret_cast<CuDeviceGetAttributeFn>(resolve("cuDeviceGetAttribute"));
+        ops.pointer_set_attr =
+            reinterpret_cast<CuPointerSetAttributeFn>(resolve("cuPointerSetAttribute"));
+    });
+    return ops;
+}
+
+unsigned int ResolveWaitFlags(int device_index) {
+    auto& ops = GetCudaDriverMemOps();
+    TORCH_CHECK(ops.wait_value64 != nullptr,
+        "cuStreamWaitValue64 is unavailable in libcuda.so.1; cannot use CUDA device doorbells");
+
+    if (device_index >= 0 && device_index < kMaxCachedCudaDevices) {
+        const int8_t cached_64 = ops.memops64_support[device_index].load(std::memory_order_acquire);
+        if (cached_64 == 0) {
+            TORCH_CHECK(false, "CUDA device ", device_index,
+                " does not support 64-bit stream memory ops (cuStreamWaitValue64)");
+        }
+        const int8_t cached_flush =
+            ops.wait_flush_support[device_index].load(std::memory_order_acquire);
+        if (cached_64 == 1 && cached_flush >= 0) {
+            return cached_flush ? (CU_STREAM_WAIT_VALUE_GEQ | CU_STREAM_WAIT_VALUE_FLUSH)
+                                : CU_STREAM_WAIT_VALUE_GEQ;
+        }
+    }
+
+    int can_64 = 0;
+    int can_flush = 0;
+    TORCH_CHECK(ops.device_get != nullptr && ops.device_get_attr != nullptr,
+        "cuDeviceGet/cuDeviceGetAttribute unavailable in libcuda.so.1");
+    CUdevice cu_dev = 0;
+    const CUresult dev_rc = ops.device_get(&cu_dev, device_index);
+    TORCH_CHECK(dev_rc == CUDA_SUCCESS, "cuDeviceGet(", device_index,
+        ") failed with CUresult=", static_cast<int>(dev_rc));
+    const CUresult attr_rc =
+        ops.device_get_attr(&can_64, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, cu_dev);
+    TORCH_CHECK(attr_rc == CUDA_SUCCESS,
+        "cuDeviceGetAttribute(CAN_USE_64_BIT_STREAM_MEM_OPS) failed with CUresult=",
+        static_cast<int>(attr_rc));
+    if (ops.device_get_attr(&can_flush, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES, cu_dev) !=
+        CUDA_SUCCESS) {
+        can_flush = 0;
+    }
+    if (device_index >= 0 && device_index < kMaxCachedCudaDevices) {
+        ops.memops64_support[device_index].store(can_64 ? 1 : 0, std::memory_order_release);
+        ops.wait_flush_support[device_index].store(can_flush ? 1 : 0, std::memory_order_release);
+    }
+    TORCH_CHECK(can_64 != 0, "CUDA device ", device_index,
+        " does not support 64-bit stream memory ops (cuStreamWaitValue64)");
+    return can_flush ? (CU_STREAM_WAIT_VALUE_GEQ | CU_STREAM_WAIT_VALUE_FLUSH)
+                     : CU_STREAM_WAIT_VALUE_GEQ;
+}
 
 constexpr int64_t DivCeil(int64_t num, int64_t den) noexcept { return (num + den - 1) / den; }
 
@@ -51,6 +153,32 @@ __global__ void SignalLayerPDTransferReadyKernel(uint32_t* progress, uint32_t la
     // Stream order places this store after all preceding writes on the same CUDA stream;
     // system-scope release makes those writes visible to the CPU RDMA worker before layer_id.
     asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(progress), "r"(layer_id) : "memory");
+}
+
+__global__ void CheckDoorbellErrorKernel(
+    const uint64_t* __restrict__ doorbell_slot, int64_t* __restrict__ abort_flag) {
+    uint64_t observed = 0;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(observed) : "l"(doorbell_slot));
+    if (observed == kDoorbellError) {
+        *abort_flag = 1;
+    }
+}
+
+__global__ void WriteU64StridedKernel(uint64_t* __restrict__ dst, int64_t stride_u64,
+    int64_t offset_u64, int64_t count, uint64_t value, const int64_t* __restrict__ abort_flag,
+    bool has_abort_value, uint64_t abort_value) {
+    uint64_t write_val = value;
+    if (abort_flag != nullptr && *abort_flag != 0) {
+        if (!has_abort_value) return;
+        write_val = abort_value;
+    }
+    for (int64_t i = threadIdx.x; i < count; i += blockDim.x) {
+        uint64_t* target = dst + i * stride_u64 + offset_u64;
+        asm volatile("st.release.sys.global.u64 [%0], %1;"
+            :
+            : "l"(target), "l"(write_val)
+            : "memory");
+    }
 }
 
 __global__ void GatherPagedToContiguousKernel(const uint64_t* __restrict__ src_buf_ptrs,
@@ -109,7 +237,7 @@ __global__ void ScatterContiguousToPagedKernel(const uint64_t* __restrict__ dst_
     }
 }
 
-// Scatters heterogeneous strided pages from GPU ring slots into paged KV/indexer/SWA pools.
+// Scatters heterogeneous strided pages from GPU ring slots into arbitrary paged KV pools.
 // region_meta layout per region (5 x int64):
 //   [0] dst_base_ptr (0 skips the region)
 //   [1] dst_row_stride_bytes
@@ -120,7 +248,9 @@ __global__ void ScatterContiguousToPagedKernel(const uint64_t* __restrict__ dst_
 template <bool kMultiShard>
 __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_page_ptrs,
     const int64_t* __restrict__ dst_index_tables, const int64_t* __restrict__ region_meta,
-    int64_t num_regions, int64_t page_tokens, int64_t num_shards, int64_t rank_stride_bytes) {
+    int64_t num_regions, int64_t page_tokens, int64_t num_shards, int64_t rank_stride_bytes,
+    const int64_t* __restrict__ abort_flag) {
+    if (abort_flag != nullptr && *abort_flag != 0) return;
     const int64_t lane = threadIdx.x % kWarpSize;
     const int64_t warps_per_block = blockDim.x / kWarpSize;
     const int64_t worker = static_cast<int64_t>(blockIdx.x) * warps_per_block +
@@ -141,7 +271,7 @@ __global__ void ScatterStridedToPagedKernel(const uint64_t* __restrict__ src_pag
         const int64_t vec_items = row_bytes / kVec8Align;
 
         // Multi-shard layout splits each page's contiguous rows across num_shards with 16B
-        // alignment per shard (matching gather_paged_to_contiguous / TP AllGather packing).
+        // alignment per shard (matching gather_paged_to_contiguous / sharded AllGather packing).
         const int64_t shard_bytes = kMultiShard
             ? DivCeil(rows_per_page * row_bytes, num_shards * kVec16Align) * kVec16Align
             : 0;
@@ -287,9 +417,31 @@ void ScatterContiguousToPaged(torch::Tensor dst_buf_ptrs, torch::Tensor dst_page
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+int64_t* ValidateAbortFlag(const std::optional<torch::Tensor>& abort_flag, torch::Device device) {
+    if (!abort_flag.has_value()) return nullptr;
+    TORCH_CHECK(abort_flag->is_cuda() && abort_flag->is_contiguous() && abort_flag->dim() == 1 &&
+            IsPointerDtype(abort_flag->scalar_type()) && abort_flag->device() == device &&
+            abort_flag->numel() >= 1,
+        "abort_flag must be a non-empty 1D contiguous int64/uint64 CUDA tensor on the same device");
+    return static_cast<int64_t*>(abort_flag->data_ptr());
+}
+
+void ValidateU64Buffer1D(const torch::Tensor& buf, const char* name) {
+    TORCH_CHECK(
+        buf.is_cuda() && buf.is_contiguous() && buf.dim() == 1 && IsPointerDtype(buf.scalar_type()),
+        name, " must be a 1D contiguous int64/uint64 CUDA tensor");
+    TORCH_CHECK(
+        IsAligned(buf.data_ptr(), sizeof(uint64_t)), name, " data pointer must be 8-byte aligned");
+}
+
+cudaStream_t ResolveCudaStream(const std::optional<int64_t>& stream) {
+    return stream.has_value() ? reinterpret_cast<cudaStream_t>(*stream)
+                              : at::cuda::getCurrentCUDAStream().stream();
+}
+
 void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_tables,
     torch::Tensor region_meta, int64_t page_tokens, int64_t block_quota, int64_t num_shards,
-    int64_t rank_stride_bytes) {
+    int64_t rank_stride_bytes, std::optional<torch::Tensor> abort_flag) {
     TORCH_CHECK(src_page_ptrs.is_cuda() && src_page_ptrs.is_contiguous() &&
             src_page_ptrs.dim() == 2 && IsPointerDtype(src_page_ptrs.scalar_type()),
         "src_page_ptrs must be a 2D contiguous int64/uint64 CUDA tensor [num_pages, num_regions]");
@@ -310,6 +462,8 @@ void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_
             (num_shards == 1 || (rank_stride_bytes > 0 && rank_stride_bytes % kVec8Align == 0)),
         "invalid scatter_strided_to_paged dimensions or shard configuration");
 
+    const int64_t* abort_ptr = ValidateAbortFlag(abort_flag, device);
+
     if (num_pages == 0) return;
 
     const at::cuda::CUDAGuard device_guard(device);
@@ -323,14 +477,170 @@ void ScatterStridedToPaged(torch::Tensor src_page_ptrs, torch::Tensor dst_index_
             <<<static_cast<unsigned int>(blocks), kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t*>(src_page_ptrs.data_ptr()),
                 dst_index_tables.data_ptr<int64_t>(), region_meta.data_ptr<int64_t>(), num_regions,
-                page_tokens, num_shards, rank_stride_bytes);
+                page_tokens, num_shards, rank_stride_bytes, abort_ptr);
     } else {
         ScatterStridedToPagedKernel<true>
             <<<static_cast<unsigned int>(blocks), kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t*>(src_page_ptrs.data_ptr()),
                 dst_index_tables.data_ptr<int64_t>(), region_meta.data_ptr<int64_t>(), num_regions,
-                page_tokens, num_shards, rank_stride_bytes);
+                page_tokens, num_shards, rank_stride_bytes, abort_ptr);
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void PreloadStreamKernels(int device_index) {
+    auto& ops = GetCudaDriverMemOps();
+    if (device_index >= 0 && device_index < kMaxCachedCudaDevices &&
+        ops.kernels_preloaded[device_index].load(std::memory_order_acquire) == 1) {
+        return;
+    }
+    // Under CUDA_MODULE_LOADING=LAZY (default since CUDA 12), the first launch of a kernel
+    // triggers driver module loading which can deadlock if a stream in the context is already
+    // blocked on cuStreamWaitValue64. Preload every kernel in this TU beforehand.
+    cudaFuncAttributes attr{};
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, CheckDoorbellErrorKernel));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, WriteU64StridedKernel));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, ScatterStridedToPagedKernel<false>));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, ScatterStridedToPagedKernel<true>));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, SignalLayerPDTransferReadyKernel));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, GatherPagedToContiguousKernel));
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, ScatterContiguousToPagedKernel));
+    if (device_index >= 0 && device_index < kMaxCachedCudaDevices) {
+        ops.kernels_preloaded[device_index].store(1, std::memory_order_release);
+    }
+}
+
+bool SupportsStreamMemOps64(int device_index) {
+    auto& ops = GetCudaDriverMemOps();
+    if (device_index >= 0 && device_index < kMaxCachedCudaDevices) {
+        const int8_t cached = ops.memops64_support[device_index].load(std::memory_order_acquire);
+        if (cached >= 0) return cached != 0;
+    }
+    if (ops.device_get == nullptr || ops.device_get_attr == nullptr) return false;
+    CUdevice cu_dev = 0;
+    if (ops.device_get(&cu_dev, device_index) != CUDA_SUCCESS) return false;
+    int can_64 = 0;
+    if (ops.device_get_attr(&can_64, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, cu_dev) !=
+        CUDA_SUCCESS) {
+        return false;
+    }
+    if (device_index >= 0 && device_index < kMaxCachedCudaDevices) {
+        ops.memops64_support[device_index].store(can_64 ? 1 : 0, std::memory_order_release);
+    }
+    return can_64 != 0;
+}
+
+torch::Tensor AllocDoorbellU64(int64_t numel, int64_t device_index) {
+    TORCH_CHECK(numel > 0, "numel must be positive");
+    TORCH_CHECK(device_index >= 0, "device_index must be non-negative");
+    const auto device = torch::Device(torch::kCUDA, static_cast<c10::DeviceIndex>(device_index));
+    const at::cuda::CUDAGuard device_guard(device);
+    const size_t bytes = static_cast<size_t>(numel) * sizeof(int64_t);
+
+    // Allocate an isolated cudaMalloc buffer (outside PyTorch's shared small_pool / VMM) so
+    // CU_POINTER_ATTRIBUTE_SYNC_MEMOPS applies strictly to this doorbell/credit region.
+    void* raw_ptr = nullptr;
+    C10_CUDA_CHECK(cudaMalloc(&raw_ptr, bytes));
+    try {
+        const cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        C10_CUDA_CHECK(cudaMemsetAsync(raw_ptr, 0, bytes, stream));
+        auto& ops = GetCudaDriverMemOps();
+        TORCH_CHECK(ops.pointer_set_attr != nullptr,
+            "cuPointerSetAttribute is unavailable in libcuda.so.1; cannot enable SYNC_MEMOPS");
+        unsigned int enable = 1;
+        const CUresult rc = ops.pointer_set_attr(
+            &enable, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, reinterpret_cast<CUdeviceptr>(raw_ptr));
+        TORCH_CHECK(rc == CUDA_SUCCESS,
+            "cuPointerSetAttribute(CU_POINTER_ATTRIBUTE_SYNC_MEMOPS) failed with CUresult=",
+            static_cast<int>(rc));
+    } catch (...) {
+        cudaFree(raw_ptr);
+        throw;
+    }
+
+    // Non-throwing deleter so ~StorageImpl() never calls std::terminate() during Py_FinalizeEx
+    // when CUDA runtime is already unloading (e.g. freeing _QUARANTINED_BUFFERS at exit).
+    const int dev_idx = static_cast<int>(device_index);
+    auto deleter = [dev_idx](void* ptr) noexcept {
+        if (ptr == nullptr) return;
+        int prev_dev = -1;
+        const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!had_dev || prev_dev != dev_idx) {
+            if (cudaSetDevice(dev_idx) != cudaSuccess) return;
+        }
+        (void)cudaFree(ptr);
+        if (had_dev && prev_dev != dev_idx) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    };
+    const auto options = torch::TensorOptions().dtype(torch::kInt64).device(device);
+    return torch::from_blob(raw_ptr, {numel}, deleter, options);
+}
+
+void WaitDoorbell(torch::Tensor doorbell, int64_t slot_idx, int64_t target,
+    std::optional<int64_t> stream, std::optional<torch::Tensor> abort_flag) {
+    ValidateU64Buffer1D(doorbell, "doorbell");
+    TORCH_CHECK(
+        slot_idx >= 0 && slot_idx < doorbell.size(0), "slot_idx out of bounds for doorbell tensor");
+    TORCH_CHECK(target > 0, "target must be a positive int64");
+
+    int64_t* abort_ptr = ValidateAbortFlag(abort_flag, doorbell.device());
+
+    const at::cuda::CUDAGuard device_guard(doorbell.device());
+    PreloadStreamKernels(doorbell.device().index());
+    const unsigned int wait_flags = ResolveWaitFlags(doorbell.device().index());
+    const cudaStream_t cuda_stream = ResolveCudaStream(stream);
+    const CUdeviceptr addr = reinterpret_cast<CUdeviceptr>(doorbell.data_ptr()) +
+        static_cast<size_t>(slot_idx) * sizeof(uint64_t);
+    auto& ops = GetCudaDriverMemOps();
+    const CUresult rc = ops.wait_value64(
+        reinterpret_cast<CUstream>(cuda_stream), addr, static_cast<cuuint64_t>(target), wait_flags);
+    TORCH_CHECK(
+        rc == CUDA_SUCCESS, "cuStreamWaitValue64 failed with CUresult=", static_cast<int>(rc));
+
+    if (abort_ptr != nullptr) {
+        CheckDoorbellErrorKernel<<<1, 1, 0, cuda_stream>>>(
+            reinterpret_cast<const uint64_t*>(addr), abort_ptr);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
+void WriteU64Strided(torch::Tensor dst, int64_t stride_u64, int64_t offset_u64, int64_t count,
+    int64_t value, std::optional<int64_t> stream, std::optional<torch::Tensor> abort_flag,
+    std::optional<int64_t> abort_value) {
+    ValidateU64Buffer1D(dst, "dst");
+    TORCH_CHECK(count >= 0 && stride_u64 >= 0 && offset_u64 >= 0,
+        "count, stride_u64, and offset_u64 must be non-negative");
+
+    const int64_t* abort_ptr = ValidateAbortFlag(abort_flag, dst.device());
+
+    if (count == 0) return;
+    TORCH_CHECK(count == 1 || stride_u64 > 0, "stride_u64 must be positive when count > 1");
+    const int64_t numel = dst.size(0);
+    TORCH_CHECK(offset_u64 < numel &&
+            (count - 1) <= (numel - 1 - offset_u64) / std::max<int64_t>(1, stride_u64),
+        "strided uint64 write exceeds dst tensor bounds");
+
+    const at::cuda::CUDAGuard device_guard(dst.device());
+    const cudaStream_t cuda_stream = ResolveCudaStream(stream);
+
+    // Fast path: single unguarded write uses hardware cuStreamWriteValue64 (0 SMs + system fence).
+    auto& ops = GetCudaDriverMemOps();
+    if (abort_ptr == nullptr && count == 1 && ops.write_value64 != nullptr &&
+        SupportsStreamMemOps64(dst.device().index())) {
+        const CUdeviceptr addr = reinterpret_cast<CUdeviceptr>(dst.data_ptr()) +
+            static_cast<size_t>(offset_u64) * sizeof(uint64_t);
+        const CUresult rc = ops.write_value64(reinterpret_cast<CUstream>(cuda_stream), addr,
+            static_cast<cuuint64_t>(value), CU_STREAM_WRITE_VALUE_DEFAULT);
+        TORCH_CHECK(
+            rc == CUDA_SUCCESS, "cuStreamWriteValue64 failed with CUresult=", static_cast<int>(rc));
+        return;
+    }
+
+    const int threads = static_cast<int>(std::min<int64_t>(count, kBlockThreads));
+    WriteU64StridedKernel<<<1, threads, 0, cuda_stream>>>(static_cast<uint64_t*>(dst.data_ptr()),
+        stride_u64, offset_u64, count, static_cast<uint64_t>(value), abort_ptr,
+        abort_value.has_value(), static_cast<uint64_t>(abort_value.value_or(0)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -344,8 +654,7 @@ void SignalLayerPDTransferReady(
 
     // When an explicit stream is passed, the caller must already have selected its device
     // (guaranteed by PDLayerSignal.publish via device_module(stream.device).device(stream.device)).
-    const cudaStream_t cuda_stream = stream.has_value() ? reinterpret_cast<cudaStream_t>(*stream)
-                                                        : at::cuda::getCurrentCUDAStream().stream();
+    const cudaStream_t cuda_stream = ResolveCudaStream(stream);
     void* dev_ptr = nullptr;
     C10_CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, host_progress.data_ptr(), 0));
     SignalLayerPDTransferReadyKernel<<<1, 1, 0, cuda_stream>>>(
@@ -360,7 +669,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Rivus layer-agnostic CUDA KV memory/signaling primitives";
 
     m.def("gather_paged_to_contiguous", &rivus::GatherPagedToContiguous,
-        "Gather scattered GPU KV pages (optionally 1/TP sharded) into contiguous staging",
+        "Gather scattered GPU KV pages (full page or 1/N shard) into contiguous staging",
         py::arg("src_buf_ptrs"), py::arg("src_page_ids"), py::arg("dst_contiguous"),
         py::arg("full_page_bytes"), py::arg("shard_index") = 0);
 
@@ -370,12 +679,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("full_page_bytes"));
 
     m.def("scatter_strided_to_paged", &rivus::ScatterStridedToPaged,
-        "Scatter heterogeneous strided GPU ring pages back into paged KV/indexer/SWA pools",
+        "Scatter heterogeneous strided GPU ring pages back into arbitrary paged KV pools",
         py::arg("src_page_ptrs"), py::arg("dst_index_tables"), py::arg("region_meta"),
         py::arg("page_tokens"), py::arg("block_quota") = 32, py::arg("num_shards") = 1,
-        py::arg("rank_stride_bytes") = 0);
+        py::arg("rank_stride_bytes") = 0, py::arg("abort_flag") = std::nullopt);
 
     m.def("signal_layer_pd_transfer_ready", &rivus::SignalLayerPDTransferReady,
         "Publish a 1-based stream-ordered completed-layer count to pinned mapped host memory",
         py::arg("host_progress"), py::arg("layer_id"), py::arg("stream") = std::nullopt);
+
+    m.def("alloc_doorbell_u64", &rivus::AllocDoorbellU64,
+        "Allocate an isolated zeroed int64 CUDA doorbell buffer with SYNC_MEMOPS enabled",
+        py::arg("numel"), py::arg("device_index"));
+
+    m.def("wait_doorbell", &rivus::WaitDoorbell,
+        "Block a CUDA stream via cuStreamWaitValue64 until doorbell[slot_idx] >= target",
+        py::arg("doorbell"), py::arg("slot_idx"), py::arg("target"),
+        py::arg("stream") = std::nullopt, py::arg("abort_flag") = std::nullopt);
+
+    m.def("write_u64_strided", &rivus::WriteU64Strided,
+        "Write value (or abort_value when aborted) to count strided uint64 slots on a CUDA stream",
+        py::arg("dst"), py::arg("stride_u64"), py::arg("offset_u64"), py::arg("count"),
+        py::arg("value"), py::arg("stream") = std::nullopt, py::arg("abort_flag") = std::nullopt,
+        py::arg("abort_value") = std::nullopt);
 }

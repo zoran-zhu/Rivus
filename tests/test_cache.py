@@ -338,7 +338,7 @@ def test_layout_namespace_tp_key_isolation_and_advertised_rpc():
         page_tokens=4,
         num_layers=2,
         rank_replicated=True,
-        sharding_mode="replicated",
+        sharding_mode="direct",
     )
 
     # Same byte width but different dtypes must hash to distinct namespaces.
@@ -927,7 +927,7 @@ def test_prefer_local_resolution_and_replicate_config():
         page_tokens=2,
         num_layers=1,
         rank_replicated=True,
-        sharding_mode="replicated",
+        sharding_mode="direct",
     )
     gqa = KVPoolSpec("kv", [buf], page_tokens=2, num_layers=1, rank_replicated=False)
 

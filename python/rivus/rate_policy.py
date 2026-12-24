@@ -102,13 +102,18 @@ class UnlimitedRatePolicy:
 
 
 class ComputeRatePolicy:
-    """Compute-aware rate policy using a 4-feature least-squares layer-time model.
+    """Dynamic rate controller that paces KV transfers to match per-layer forward compute time.
 
-    Fits ``[1, q, sum(h * n), q^2]`` from either offline ``fit()`` calibration or online
-    ``needs_sample()`` / ``observe()`` runtime samples, then solves per-source Prefix load
-    rates and tightest-suffix PD transfer rates. Automatically freezes sampling once the
-    online fit converges and re-probes on out-of-domain batches. Falls back to ``None``
-    (unlimited) when unfitted, outside the fitted domain, or when the wait budget is spent.
+    Predicts per-layer compute duration from each batch's prefix and extend token counts (calibrated
+    offline via ``fit()`` or learned online via ``observe()``), then sets transfer rates so layers
+    arrive just in time without starving concurrent traffic. Falls back to unlimited rate before
+    calibration converges or when the wait budget is already spent.
+
+    Primary user knobs:
+        wait_budget_ms: Maximum acceptable startup stall on layer 0 before pacing kicks in.
+        rate_margin: Safety multiplier (>= 1.0) above the predicted minimum transfer rate.
+
+    Remaining keyword arguments tune online regression convergence and drift re-probing.
     """
 
     def __init__(

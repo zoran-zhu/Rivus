@@ -10,6 +10,7 @@ import torch
 from rivus.device import device_module, infer_active_device, stream_handle
 from rivus.kernels import load_kernels
 from rivus.kv_spec import align_up, compute_shard_bytes
+from rivus.prefix_load import DOORBELL_ERROR
 
 
 @pytest.fixture(scope="module")
@@ -316,18 +317,15 @@ def test_signal_layer_pd_transfer_ready_stream_order(active_device: torch.device
 
 def test_wait_doorbell_stream_order(active_device: torch.device):
     dev = active_device
-    if dev.type != "npu":
-        pytest.skip("wait_doorbell is an Ascend NPU HBM doorbell primitive")
-
     mod = device_module(dev)
-    ops = load_kernels("npu")
+    ops = load_kernels(dev.type)
     db = torch.zeros(16, dtype=torch.int64, device=dev)
     out = torch.zeros(16, dtype=torch.int64, device=dev)
     wait_stream = mod.Stream(device=dev)
     write_stream = mod.Stream(device=dev)
     mod.synchronize()
 
-    # Launch doorbell wait on slot 5 (tests non-32B slot_idx lane extraction: aligned_off=32, lane=1).
+    # Launch doorbell wait on slot 5 (exercises non-32B lane extraction on NPU and direct offset on CUDA).
     with mod.stream(wait_stream):
         ops.wait_doorbell(db, 5, 7, stream=stream_handle(wait_stream))
         out.fill_(99)
@@ -343,21 +341,37 @@ def test_wait_doorbell_stream_order(active_device: torch.device):
     wait_stream.synchronize()
     assert torch.all(out.cpu() == 99)
 
-    # Alignment and 32B-block OOB validation.
+    # Verify DOORBELL_ERROR (INT64_MAX) unblocks wait_doorbell and sets abort_flag = 1.
+    db.zero_()
+    abort_flag = torch.zeros(4, dtype=torch.int64, device=dev)
+    mod.synchronize()
+    with mod.stream(wait_stream):
+        ops.wait_doorbell(
+            db, 2, 1, stream=stream_handle(wait_stream), abort_flag=abort_flag
+        )
+    time.sleep(0.02)
+    assert not wait_stream.query()
+    with mod.stream(write_stream):
+        db[2] = DOORBELL_ERROR
+    write_stream.synchronize()
+    wait_stream.synchronize()
+    assert int(abort_flag[0].cpu().item()) == 1
+
+    # Bounds / alignment validation.
     with pytest.raises(RuntimeError):
-        ops.wait_doorbell(db.data_ptr() + 8, 0, 1)  # not 32-byte aligned
-    db_short = torch.zeros(6, dtype=torch.int64, device=dev)
-    with pytest.raises(RuntimeError):
-        ops.wait_doorbell(db_short, 5, 1)  # 32B block [4..7] exceeds numel=6
+        ops.wait_doorbell(db, 16, 1)  # slot_idx out of range
+    if dev.type == "npu":
+        with pytest.raises(RuntimeError):
+            ops.wait_doorbell(db.data_ptr() + 8, 0, 1)  # not 32-byte aligned
+        db_short = torch.zeros(6, dtype=torch.int64, device=dev)
+        with pytest.raises(RuntimeError):
+            ops.wait_doorbell(db_short, 5, 1)  # 32B block [4..7] exceeds numel=6
 
 
 def test_write_u64_strided_credit_broadcast(active_device: torch.device):
     dev = active_device
-    if dev.type != "npu":
-        pytest.skip("write_u64_strided is an Ascend NPU device-credit primitive")
-
     mod = device_module(dev)
-    ops = load_kernels("npu")
+    ops = load_kernels(dev.type)
     num_sources = 3
     stride_u64 = 12
     buf = torch.zeros((num_sources, stride_u64), dtype=torch.int64, device=dev)
@@ -373,8 +387,14 @@ def test_write_u64_strided_credit_broadcast(active_device: torch.device):
             if col != 9:
                 assert int(host[src, col].item()) == 0
 
-    # Verify abort_flag != 0 skips strided write without modifying destination.
+    # Single-element unguarded write exercises cuStreamWriteValue64 fast path on CUDA.
+    ops.write_u64_strided(buf.view(-1), stride_u64, 3, 1, 77, stream=stream_handle(stream))
+    stream.synchronize()
+    assert int(buf[0, 3].cpu().item()) == 77
+
+    # Verify abort_flag != 0 skips strided write when abort_value is None.
     abort_flag = torch.ones(4, dtype=torch.int64, device=dev)
+    mod.synchronize()
     ops.write_u64_strided(
         buf.view(-1),
         stride_u64,
@@ -386,6 +406,22 @@ def test_write_u64_strided_credit_broadcast(active_device: torch.device):
     )
     stream.synchronize()
     assert int(buf[0, 9].cpu().item()) == 42
+
+    # Verify abort_flag != 0 writes abort_value when specified (multi-source credit abort).
+    ops.write_u64_strided(
+        buf.view(-1),
+        stride_u64,
+        9,
+        num_sources,
+        999,
+        stream=stream_handle(stream),
+        abort_flag=abort_flag,
+        abort_value=DOORBELL_ERROR,
+    )
+    stream.synchronize()
+    host_after = buf.cpu()
+    for src in range(num_sources):
+        assert int(host_after[src, 9].item()) == DOORBELL_ERROR
 
     with pytest.raises(RuntimeError):
         ops.write_u64_strided(buf.view(-1), stride_u64, stride_u64, num_sources, 1)

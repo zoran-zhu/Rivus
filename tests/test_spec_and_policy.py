@@ -120,15 +120,26 @@ def test_kv_pool_spec_sharding_modes():
     )
     assert mha_auto.resolve_sharding(4) == (False, 1)
 
-    forced_replicated = KVPoolSpec(
-        name="rep",
+    forced_direct = KVPoolSpec(
+        name="direct",
         buffers=[buf],
         page_tokens=4,
         num_layers=4,
         rank_replicated=True,
-        sharding_mode="replicated",
+        sharding_mode="direct",
     )
-    assert forced_replicated.resolve_sharding(8) == (False, 1)
+    assert forced_direct.resolve_sharding(8) == (False, 1)
+
+    forced_sharded = KVPoolSpec(
+        name="sharded",
+        buffers=[buf],
+        page_tokens=4,
+        num_layers=4,
+        rank_replicated=False,
+        sharding_mode="sharded",
+    )
+    assert forced_sharded.resolve_sharding(4) == (True, 4)
+    assert forced_sharded.resolve_sharding(1) == (False, 1)
 
     # rows_per_page must divide page_tokens.
     with pytest.raises(ValueError, match="must divide page_tokens"):

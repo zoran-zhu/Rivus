@@ -374,7 +374,7 @@ class PDLayerSignal:
 
 
 class PDReceivePool:
-    """Single-rank contiguous GPU receive pool for PD transfers with optional TP AllGather."""
+    """Single-rank contiguous device receive pool for PD transfers with optional sharded AllGather."""
 
     def __init__(
         self,
@@ -531,7 +531,7 @@ class PDReceivePool:
         request: str | PDReservation,
         stream: DeviceStream | None = None,
     ) -> DeviceEvent:
-        """Restore received shards (with TP AllGather if sharded) into paged KV tensors."""
+        """Restore received pages (with collective AllGather in sharded mode) into paged KV tensors."""
         request_id = self._resolve_request_id(request)
         with self._lock:
             if self._closed:

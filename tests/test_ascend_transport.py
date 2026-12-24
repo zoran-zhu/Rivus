@@ -20,6 +20,7 @@ from rivus import (
     RivusTransport,
     create_ascend_urma_backend,
 )
+from rivus.prefix_load import DOORBELL_ERROR
 
 
 def _require_ascend(min_devices: int = 1) -> None:
@@ -63,7 +64,7 @@ def _make_kv_pool(
     num_pages: int,
     page_tokens: int,
     row_bytes: int,
-    sharding: str = "replicated",
+    sharding: str = "direct",
 ) -> tuple[KVPoolSpec, list[torch.Tensor]]:
     tensors = [
         torch.zeros((num_pages * page_tokens, row_bytes), dtype=torch.uint8, device=dev)
@@ -124,8 +125,7 @@ def _build_local_source_pages(
     return src
 
 
-@pytest.mark.parametrize("doorbell_mode", ["device", "host"])
-def test_ascend_prefix_load_credit_wrap_and_rate_policy(doorbell_mode: str):
+def test_ascend_prefix_load_credit_wrap_and_rate_policy():
     """Verify RivusTransport prefix load on Ascend 950DT with credit wrap and dynamic RatePolicy."""
     _require_ascend(1)
     dev = torch.device("npu", 0)
@@ -162,7 +162,6 @@ def test_ascend_prefix_load_credit_wrap_and_rate_policy(doorbell_mode: str):
         ring_bytes=4 * 1024 * 1024,
         ring_slots=2,  # Forces multi-wrap credit flow control (2 < 8 layers).
         max_pages=64,
-        doorbell_mode=doorbell_mode,
     )
 
     # Host source buffer registered as a GatherPush source region.
@@ -178,7 +177,6 @@ def test_ascend_prefix_load_credit_wrap_and_rate_policy(doorbell_mode: str):
         ring_config=ring_cfg,
     ) as tx:
         assert tx.nic == "npu0"
-        assert tx.receiver.doorbell_mode == doorbell_mode
         tx.runtime.register_source_region(src_flat.data_ptr(), src_flat.numel(), True)
         try:
             source_pages = _build_local_source_pages(
@@ -273,7 +271,6 @@ def test_ascend_device_doorbell_cancel_unblocks_cleanly():
             ring_bytes=1024 * 1024,
             ring_slots=2,
             max_pages=16,
-            doorbell_mode="device",
             transfer_timeout_s=5.0,
         ),
         rpc_client_factory=lambda _addr: stalled,
@@ -318,7 +315,7 @@ def test_ascend_device_doorbell_source_error_skips_kv_scatter():
             self._ring_desc = None
 
         def start_gather_push_session(self, req):
-            # Simulate source aborting at layer 0 by publishing DOORBELL_ERROR (-1) into HBM.
+            # Simulate source aborting at layer 0 by publishing DOORBELL_ERROR into HBM.
             self._ring_desc = req.target_ring
             return type("_Reply", (), {"session_id": 88})()
 
@@ -339,7 +336,6 @@ def test_ascend_device_doorbell_source_error_skips_kv_scatter():
             ring_bytes=1024 * 1024,
             ring_slots=2,
             max_pages=16,
-            doorbell_mode="device",
             transfer_timeout_s=5.0,
         ),
         rpc_client_factory=lambda _addr: err_client,
@@ -358,11 +354,11 @@ def test_ascend_device_doorbell_source_error_skips_kv_scatter():
         dst_idx = torch.arange(2 * page_tokens, dtype=torch.int64, device=dev)
         handle = tx.start_load([src], dst_idx)
         tx.wait_layer(handle, 0)
-        # Publish DOORBELL_ERROR (-1) into HBM doorbells from a side stream (simulating source
+        # Publish DOORBELL_ERROR into HBM doorbells from a side stream (simulating source
         # URMA error broadcast) without setting abort_flag from host — wait_doorbell must set it.
         side = torch.npu.Stream(device=dev)
         with torch.npu.stream(side):
-            tx.receiver._doorbell.flags_device[0, :num_layers].fill_(-1)
+            tx.receiver._doorbell.flags_device[0, :num_layers].fill_(DOORBELL_ERROR)
         side.synchronize()
 
         with pytest.raises(RuntimeError, match="DOORBELL_ERROR"):
@@ -410,7 +406,6 @@ def test_ascend_device_doorbell_timeout_and_multisource():
             ring_bytes=1024 * 1024,
             ring_slots=2,
             max_pages=16,
-            doorbell_mode="device",
             transfer_timeout_s=0.15,
         ),
         rpc_client_factory=lambda _addr: _SilentClient(),
@@ -439,7 +434,6 @@ def test_ascend_device_doorbell_timeout_and_multisource():
             ring_bytes=2 * 1024 * 1024,
             ring_slots=2,
             max_pages=16,
-            doorbell_mode="device",
         ),
     ) as tx:
         tx.runtime.register_source_region(src_a.data_ptr(), src_a.numel(), True)
@@ -552,7 +546,7 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _tp_sharded_worker(rank: int, world_size: int, master_port: int) -> None:
+def _sharded_worker(rank: int, world_size: int, master_port: int) -> None:
     import torch_npu  # noqa: F401
     from rivus.kv_spec import compute_shard_bytes
 
@@ -583,7 +577,7 @@ def _tp_sharded_worker(rank: int, world_size: int, master_port: int) -> None:
             num_pages=pool_pages,
             page_tokens=page_tokens,
             row_bytes=row_bytes,
-            sharding="tp_sharded",
+            sharding="sharded",
         )
 
         # Deterministic ground-truth full pages so both ranks hold identical expected truth,
@@ -608,7 +602,6 @@ def _tp_sharded_worker(rank: int, world_size: int, master_port: int) -> None:
                 ring_bytes=4 * 1024 * 1024,
                 ring_slots=2,  # Credit wrap + HCCL AllGather + device doorbell!
                 max_pages=32,
-                doorbell_mode="device",
             ),
         ) as tx:
             tx.runtime.register_source_region(src_flat.data_ptr(), src_flat.numel(), True)
@@ -648,11 +641,11 @@ def _tp_sharded_worker(rank: int, world_size: int, master_port: int) -> None:
         torch.distributed.destroy_process_group()
 
 
-def test_ascend_tp_sharded_hccl_prefix_load():
-    """Verify 2-rank tp_sharded prefix load (device doorbell + HCCL AllGather + credit wrap)."""
+def test_ascend_sharded_hccl_prefix_load():
+    """Verify 2-rank sharded prefix load (device doorbell + HCCL AllGather + credit wrap)."""
     _require_ascend(2)
     port = _find_free_port()
-    mp.spawn(_tp_sharded_worker, args=(2, port), nprocs=2, join=True)
+    mp.spawn(_sharded_worker, args=(2, port), nprocs=2, join=True)
 
 
 def test_ascend_sglang_rivus_linker_events_and_lifecycle(monkeypatch):
@@ -933,7 +926,6 @@ def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
             ring_bytes=4 * 1024 * 1024,
             ring_slots=2,
             max_pages=32,
-            doorbell_mode="device",
         ),
     )
     teardown_order.clear()  # ignore initial publish_peer pre-delete
@@ -995,7 +987,6 @@ def test_ascend_rivus_cache_decoupled_urma_offload_and_load():
                 ring_bytes=4 * 1024 * 1024,
                 ring_slots=2,
                 max_pages=32,
-                doorbell_mode="device",
             ),
         ) as shared_tx,
         RivusCache([pool], store_cfg, store_client=store_client, transport=shared_tx) as cache2,

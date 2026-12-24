@@ -14,7 +14,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 
@@ -42,10 +42,78 @@ _ASCEND_SEARCH_ROOTS = (
 )
 
 _LOCK = threading.Lock()
-_KERNELS: dict[str, Any] = {}
+_KERNELS: dict[str, KernelOps] = {}
 
 
-def load_kernels(device_type: str | None = None) -> Any:
+@runtime_checkable
+class KernelOps(Protocol):
+    """Cross-backend contract satisfied by both ``rivus._kernels`` (CUDA) and ``_NpuKernelModule``.
+
+    CUDA exposes this interface directly via a PyTorch pybind11 extension; Ascend exposes a
+    pure ``extern "C"`` library compiled by ``bisheng`` and adapted by ``_NpuKernelModule``.
+    """
+
+    def gather_paged_to_contiguous(
+        self,
+        src_buf_ptrs: torch.Tensor,
+        src_page_ids: torch.Tensor,
+        dst_contiguous: torch.Tensor,
+        full_page_bytes: int,
+        shard_index: int = 0,
+    ) -> None: ...
+
+    def scatter_contiguous_to_paged(
+        self,
+        dst_buf_ptrs: torch.Tensor,
+        dst_page_ids: torch.Tensor,
+        src_contiguous: torch.Tensor,
+        full_page_bytes: int,
+    ) -> None: ...
+
+    def scatter_strided_to_paged(
+        self,
+        src_page_ptrs: torch.Tensor,
+        dst_index_tables: torch.Tensor,
+        region_meta: torch.Tensor,
+        page_tokens: int,
+        block_quota: int = 32,
+        num_shards: int = 1,
+        rank_stride_bytes: int = 0,
+        abort_flag: Any = None,
+    ) -> None: ...
+
+    def signal_layer_pd_transfer_ready(
+        self,
+        host_progress: torch.Tensor,
+        layer_id: int,
+        stream: int | None = None,
+    ) -> None: ...
+
+    def alloc_doorbell_u64(self, numel: int, device_index: int) -> torch.Tensor: ...
+
+    def wait_doorbell(
+        self,
+        doorbell: Any,
+        slot_idx: int,
+        target: int,
+        stream: int | None = None,
+        abort_flag: Any = None,
+    ) -> None: ...
+
+    def write_u64_strided(
+        self,
+        dst: Any,
+        stride_u64: int,
+        offset_u64: int,
+        count: int,
+        value: int,
+        stream: int | None = None,
+        abort_flag: Any = None,
+        abort_value: int | None = None,
+    ) -> None: ...
+
+
+def load_kernels(device_type: str | None = None) -> KernelOps:
     """Import or JIT-compile layer-agnostic KV kernels for ``device_type`` (``cuda`` or ``npu``)."""
     resolved = _resolve_device_type(device_type)
     cached = _KERNELS.get(resolved)
@@ -56,7 +124,7 @@ def load_kernels(device_type: str | None = None) -> Any:
         cached = _KERNELS.get(resolved)
         if cached is not None:
             return cached
-        mod = _load_npu_kernels() if resolved == "npu" else _load_cuda_kernels()
+        mod: KernelOps = _load_npu_kernels() if resolved == "npu" else _load_cuda_kernels()  # type: ignore[assignment]
         _KERNELS[resolved] = mod
         return mod
 
@@ -171,7 +239,7 @@ def _jit_compile_npu_so(src: Path, bisheng: str) -> Path:
     if target_so.is_file():
         return target_so
 
-    # Serialize concurrent TP-rank JIT builds via flock and publish atomically via os.replace.
+    # Serialize concurrent multi-rank JIT builds via flock and publish atomically via os.replace.
     lock_path = cache_dir / f".lock_kernels_npu_{arch}_{cache_key}"
     with open(lock_path, "wb") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -494,16 +562,23 @@ class _NpuKernelModule:
             )
             _check(rc == 0, f"aclrtMemcpyAsync(D2H signal) failed with code {rc}")
 
+    def alloc_doorbell_u64(self, numel: int, device_index: int) -> torch.Tensor:
+        _check(numel > 0, "numel must be positive")
+        _check(device_index >= 0, "device_index must be non-negative")
+        dev = torch.device("npu", device_index)
+        with self._device_context(dev):
+            return torch.zeros(numel, dtype=torch.int64, device=dev)
+
     def wait_doorbell(
         self,
-        doorbell_hbm: torch.Tensor | int,
+        doorbell: torch.Tensor | int,
         slot_idx: int,
         target: int,
         stream: int | None = None,
         abort_flag: torch.Tensor | int | None = None,
     ) -> None:
         gm_base, device, numel = self._resolve_u64_buffer(
-            doorbell_hbm, _DOORBELL_ALIGN_BYTES, "doorbell_hbm"
+            doorbell, _DOORBELL_ALIGN_BYTES, "doorbell"
         )
         _check(0 <= slot_idx <= _UINT64_MAX, "slot_idx must fit in uint64")
         if numel is not None:
@@ -511,9 +586,9 @@ class _NpuKernelModule:
             _check(
                 slot_idx < numel and ((slot_idx & ~3) + 4) <= numel,
                 f"slot_idx {slot_idx} requires 32B-aligned block ending at "
-                f"{(slot_idx & ~3) + 4} <= doorbell_hbm.numel() ({numel})",
+                f"{(slot_idx & ~3) + 4} <= doorbell.numel() ({numel})",
             )
-        _check(0 <= target <= _UINT64_MAX, "target must fit in uint64")
+        _check(0 < target <= _UINT64_MAX, "target must be a positive uint64")
         abort_ptr = self._resolve_abort_flag_ptr(abort_flag, device)
 
         with self._device_context(device):
@@ -530,13 +605,17 @@ class _NpuKernelModule:
         value: int,
         stream: int | None = None,
         abort_flag: torch.Tensor | int | None = None,
+        abort_value: int | None = None,
     ) -> None:
         _check(0 <= count <= _UINT64_MAX, "count must fit in uint64")
         _check(0 <= stride_u64 <= _UINT64_MAX, "stride_u64 must fit in uint64")
         _check(0 <= offset_u64 <= _UINT64_MAX, "offset_u64 must fit in uint64")
         _check(0 <= value <= _UINT64_MAX, "value must fit in uint64")
+        if abort_value is not None:
+            _check(0 <= abort_value <= _UINT64_MAX, "abort_value must fit in uint64")
         if count == 0:
             return
+        _check(count == 1 or stride_u64 > 0, "stride_u64 must be positive when count > 1")
         gm_base, device, numel = self._resolve_u64_buffer(dst, _VEC8_ALIGN_BYTES, "dst")
         max_idx = (count - 1) * stride_u64 + offset_u64
         _check(max_idx <= _UINT64_MAX // 8, "strided uint64 byte offset overflows uint64")
@@ -550,7 +629,15 @@ class _NpuKernelModule:
         with self._device_context(device):
             stream_ptr = self._resolve_stream(device, stream)
             self._lib.rivus_ascend_write_u64_strided(
-                stream_ptr, gm_base, stride_u64, offset_u64, count, value, abort_ptr
+                stream_ptr,
+                gm_base,
+                stride_u64,
+                offset_u64,
+                count,
+                value,
+                abort_ptr,
+                1 if abort_value is not None else 0,
+                int(abort_value) if abort_value is not None else 0,
             )
             self._check_launch_error("write_u64_strided")
 
@@ -664,6 +751,8 @@ class _NpuKernelModule:
             ctypes.c_uint64,
             ctypes.c_uint64,
             ctypes.c_void_p,
+            ctypes.c_uint8,
+            ctypes.c_uint64,
         ]
 
     def _npu_module(self, device: torch.device) -> Any:

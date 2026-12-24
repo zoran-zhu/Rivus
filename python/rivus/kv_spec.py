@@ -15,8 +15,8 @@ _T = TypeVar("_T")
 ROW_ALIGNMENT_BYTES: int = 8
 SHARD_ALIGNMENT_BYTES: int = 16
 
-ShardingMode = Literal["auto", "tp_sharded", "replicated"]
-_VALID_SHARDING_MODES: frozenset[str] = frozenset({"auto", "tp_sharded", "replicated"})
+ShardingMode = Literal["auto", "sharded", "direct"]
+_VALID_SHARDING_MODES: frozenset[str] = frozenset({"auto", "sharded", "direct"})
 
 RegisterFn = Callable[[int, int], None]
 UnregisterFn = Callable[[int], None]
@@ -125,7 +125,20 @@ class KVBuffer:
 
 @dataclass(frozen=True)
 class KVPoolSpec:
-    """Engine-agnostic description of one named GPU KV pool (e.g. ``kv`` or ``swa``)."""
+    """Engine-agnostic description of one named device KV pool (e.g. ``kv``).
+
+    Attributes:
+        name: Logical pool identifier used to match sources and destination token indices.
+        buffers: One or more ``KVBuffer`` tensor groups belonging to this pool.
+        page_tokens: Number of tokens per KV page.
+        num_layers: Total number of logical model layers.
+        rank_replicated: Data-layout property — ``True`` when every rank in ``tp_group`` stores
+            identical KV bytes (shared KV), ``False`` when each rank stores distinct KV bytes.
+        sharding_mode: Transfer policy — ``"sharded"`` splits each page across ranks (1/N per
+            rail) and reconstructs via collective ``AllGather``; ``"direct"`` loads full target
+            pages per rank with no KV ``AllGather``; ``"auto"`` chooses ``"sharded"`` when
+            ``rank_replicated=True`` and ``tp_size > 1``, otherwise ``"direct"``.
+    """
 
     name: str
     buffers: list[KVBuffer]
@@ -173,12 +186,12 @@ class KVPoolSpec:
         return self.buffers[0].device
 
     def resolve_sharding(self, tp_size: int) -> tuple[bool, int]:
-        """Return ``(is_tp_sharded, num_shards)`` for a given TP group size."""
+        """Return ``(is_sharded, num_shards)`` for a given collective group size."""
         if tp_size <= 0:
             raise ValueError(f"tp_size must be positive, got {tp_size}")
         if self.sharding_mode == "auto":
             sharded = self.rank_replicated and tp_size > 1
-        elif self.sharding_mode == "tp_sharded":
+        elif self.sharding_mode == "sharded":
             sharded = tp_size > 1
         else:
             sharded = False

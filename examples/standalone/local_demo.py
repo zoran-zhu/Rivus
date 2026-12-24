@@ -301,7 +301,7 @@ class _FakeMooncakeStore:
 
 
 class _FakeTransportRuntime:
-    """Local fake ``TransportRuntime`` using CUDA copies and host doorbells (no RDMA/TCP)."""
+    """Local fake ``TransportRuntime`` using CUDA copies and device doorbells (no RDMA/TCP)."""
 
     def __init__(self) -> None:
         from rivus import _C
@@ -317,9 +317,6 @@ class _FakeTransportRuntime:
         self._next_sid += 1
         layout, ring = req.source.layout, req.target_ring
         num_layers = len(layout.layer_layouts)
-        flags = np.ctypeslib.as_array(
-            (ctypes.c_uint64 * (num_layers + ring.ring_slots)).from_address(ring.doorbell_base_addr)
-        )
         for layer in range(num_layers):
             slot = layer % ring.ring_slots
             dst_off = ring.ring_base_addr + slot * ring.slot_bytes + ring.layer_offsets[layer]
@@ -337,8 +334,9 @@ class _FakeTransportRuntime:
             if chunks:
                 payload = torch.cat(chunks)
                 _gpu_u8_view(dst_off, payload.numel()).copy_(payload.to("cuda"))
-            torch.cuda.synchronize()
-            flags[layer] = layer + 1
+            flag = torch.tensor([layer + 1], dtype=torch.int64, device="cuda").view(torch.uint8)
+            _gpu_u8_view(ring.doorbell_base_addr + layer * 8, 8).copy_(flag)
+        torch.cuda.synchronize()
         return type("_Reply", (), {"session_id": sid})()
 
     def start_direct_push_session(self, _cfg: Any) -> Any:

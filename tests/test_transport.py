@@ -30,6 +30,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 _CUDART = None
+_PIN_LOCK = threading.Lock()
+_PIN_U64: torch.Tensor | None = None
+_PIN_STAGING: torch.Tensor | None = None
 
 
 def _get_cudart():
@@ -43,32 +46,75 @@ def _get_cudart():
             ctypes.c_int,
         ]
         _CUDART.cudaMemcpy.restype = ctypes.c_int
+        _CUDART.cudaMemcpyAsync.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        _CUDART.cudaMemcpyAsync.restype = ctypes.c_int
+        _CUDART.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+        _CUDART.cudaStreamSynchronize.restype = ctypes.c_int
     return _CUDART
 
 
-def _cuda_memcpy_h2d(dst_gpu_addr: int, src_bytes: bytes) -> None:
+def _get_pinned_staging(nbytes: int) -> torch.Tensor:
+    global _PIN_STAGING
+    if _PIN_STAGING is None or _PIN_STAGING.numel() < nbytes:
+        _PIN_STAGING = torch.empty(max(nbytes, 64 * 1024), dtype=torch.uint8, pin_memory=True)
+    return _PIN_STAGING
+
+
+def _get_pinned_u64() -> torch.Tensor:
+    global _PIN_U64
+    if _PIN_U64 is None:
+        _PIN_U64 = torch.zeros(1, dtype=torch.int64, pin_memory=True)
+    return _PIN_U64
+
+
+def _cuda_memcpy_sync(
+    dst_ptr: Any, src_ptr: Any, nbytes: int, kind: int, stream_ptr: int = 0
+) -> None:
+    if nbytes == 0:
+        return
+    cudart = _get_cudart()
+    if stream_ptr:
+        rc = cudart.cudaMemcpyAsync(
+            dst_ptr, src_ptr, ctypes.c_size_t(nbytes), ctypes.c_int(kind), ctypes.c_void_p(stream_ptr)
+        )
+        assert rc == 0, f"cudaMemcpyAsync(kind={kind}) failed with rc={rc}"
+        rc = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream_ptr))
+        assert rc == 0, f"cudaStreamSynchronize(kind={kind}) failed with rc={rc}"
+        return
+    rc = cudart.cudaMemcpy(dst_ptr, src_ptr, ctypes.c_size_t(nbytes), ctypes.c_int(kind))
+    assert rc == 0, f"cudaMemcpy(kind={kind}) failed with rc={rc}"
+
+
+def _cuda_memcpy_h2d(dst_gpu_addr: int, src_bytes: bytes, stream_ptr: int = 0) -> None:
     if not src_bytes:
         return
-    buf = ctypes.create_string_buffer(src_bytes)
-    rc = _get_cudart().cudaMemcpy(
-        ctypes.c_void_p(dst_gpu_addr),
-        ctypes.cast(buf, ctypes.c_void_p),
-        ctypes.c_size_t(len(src_bytes)),
-        ctypes.c_int(1),  # cudaMemcpyHostToDevice
-    )
-    assert rc == 0, f"cudaMemcpy(H2D) failed with rc={rc}"
+    # Use pinned host staging so cudaMemcpyAsync is genuinely asynchronous and never synchronizes
+    # against another stream blocked in cuStreamWaitValue64 (pageable H2D serializes on CUDA).
+    with _PIN_LOCK:
+        staging = _get_pinned_staging(len(src_bytes))
+        ctypes.memmove(staging.data_ptr(), src_bytes, len(src_bytes))
+        _cuda_memcpy_sync(
+            ctypes.c_void_p(dst_gpu_addr),
+            ctypes.c_void_p(staging.data_ptr()),
+            len(src_bytes),
+            1,  # cudaMemcpyHostToDevice
+            stream_ptr,
+        )
 
 
 def _cuda_memcpy_d2d(dst_gpu_addr: int, src_gpu_addr: int, size_bytes: int) -> None:
-    if size_bytes == 0:
-        return
-    rc = _get_cudart().cudaMemcpy(
+    _cuda_memcpy_sync(
         ctypes.c_void_p(dst_gpu_addr),
         ctypes.c_void_p(src_gpu_addr),
-        ctypes.c_size_t(size_bytes),
-        ctypes.c_int(3),  # cudaMemcpyDeviceToDevice
+        size_bytes,
+        3,  # cudaMemcpyDeviceToDevice
     )
-    assert rc == 0, f"cudaMemcpy(D2D) failed with rc={rc}"
 
 
 def _copy_packed_pages(ptrs: list[int], sizes: list[int], device: torch.device) -> torch.Tensor:
@@ -81,12 +127,30 @@ def _copy_packed_pages(ptrs: list[int], sizes: list[int], device: torch.device) 
     return out
 
 
-def _read_u64(addr: int) -> int:
-    return ctypes.c_uint64.from_address(addr).value
+def _read_device_u64(gpu_addr: int, stream_ptr: int) -> int:
+    with _PIN_LOCK:
+        pinned = _get_pinned_u64()
+        _cuda_memcpy_sync(
+            ctypes.c_void_p(pinned.data_ptr()),
+            ctypes.c_void_p(gpu_addr),
+            8,
+            2,  # cudaMemcpyDeviceToHost
+            stream_ptr,
+        )
+        return ctypes.c_uint64.from_address(pinned.data_ptr()).value
 
 
-def _write_u64(addr: int, value: int) -> None:
-    ctypes.c_uint64.from_address(addr).value = value
+def _write_device_u64(gpu_addr: int, value: int, stream_ptr: int) -> None:
+    with _PIN_LOCK:
+        pinned = _get_pinned_u64()
+        ctypes.c_uint64.from_address(pinned.data_ptr()).value = value
+        _cuda_memcpy_sync(
+            ctypes.c_void_p(gpu_addr),
+            ctypes.c_void_p(pinned.data_ptr()),
+            8,
+            1,  # cudaMemcpyHostToDevice
+            stream_ptr,
+        )
 
 
 def _make_rivus_error(code: Any, message: str):
@@ -153,12 +217,14 @@ class _SimulatedGatherRuntime:
         self,
         *,
         abort_at_layer: int | None = None,
+        abort_at_layer_by_session: dict[int, int] | None = None,
         end_session_error_code: Any = None,
         remaining_bytes_per_sec: int = 12_500_000_000,
         layer_delay_s: float = 0.0,
     ) -> None:
         self.source_epoch = _FakeEpoch()
         self.abort_at_layer = abort_at_layer
+        self.abort_at_layer_by_session = dict(abort_at_layer_by_session or {})
         self.end_session_error_code = end_session_error_code
         self.remaining_bytes_per_sec = remaining_bytes_per_sec
         self.layer_delay_s = layer_delay_s
@@ -168,6 +234,7 @@ class _SimulatedGatherRuntime:
         self._direct_cancelled: dict[int, threading.Event] = {}
         self._direct_peers: dict[int, str] = {}
         self.ended_sessions: list[int] = []
+        self.credit_aborted_sessions: list[int] = []
         self.rate_updates: list[tuple[int, int]] = []
         self.pd_pushes: list[tuple[str, list[int], list[int], list[int]]] = []
 
@@ -180,9 +247,10 @@ class _SimulatedGatherRuntime:
             self._next_sid += 1
         cancel_ev = threading.Event()
         terminal_code: list[Any] = [None]
+        nic_stream = torch.cuda.Stream()
         thread = threading.Thread(
             target=self._run_gather_session,
-            args=(request, cancel_ev, terminal_code),
+            args=(sid, request, cancel_ev, terminal_code, nic_stream),
             daemon=True,
         )
         with self._lock:
@@ -191,7 +259,12 @@ class _SimulatedGatherRuntime:
         return _FakeReply(session_id=sid)
 
     def _run_gather_session(
-        self, request: Any, cancel_ev: threading.Event, terminal_code: list[Any]
+        self,
+        sid: int,
+        request: Any,
+        cancel_ev: threading.Event,
+        terminal_code: list[Any],
+        nic_stream: Any,
     ) -> None:
         from rivus import _C
 
@@ -200,17 +273,19 @@ class _SimulatedGatherRuntime:
         num_layers = layout.num_layers
         ring_slots = ring.ring_slots
         credited_layers = ring_slots
+        nic_stream_ptr = int(nic_stream.cuda_stream)
+        abort_layer = self.abort_at_layer_by_session.get(sid, self.abort_at_layer)
 
         for layer in range(num_layers):
             if cancel_ev.is_set():
                 terminal_code[0] = _C.ErrorCode.CANCELLED
                 return
-            if self.abort_at_layer is not None and layer == self.abort_at_layer:
+            if abort_layer is not None and layer == abort_layer:
                 terminal_code[0] = _C.ErrorCode.TRANSFER_FAILED
-                _write_u64(
-                    ring.doorbell_base_addr + (num_layers - 1) * 8,
-                    DOORBELL_ERROR,
-                )
+                for err_l in range(layer, num_layers):
+                    _write_device_u64(
+                        ring.doorbell_base_addr + err_l * 8, DOORBELL_ERROR, nic_stream_ptr
+                    )
                 return
 
             while layer >= credited_layers:
@@ -218,9 +293,19 @@ class _SimulatedGatherRuntime:
                     terminal_code[0] = _C.ErrorCode.CANCELLED
                     return
                 slot = credited_layers % ring_slots
-                credit = _read_u64(ring.doorbell_base_addr + (num_layers + slot) * 8)
+                credit = _read_device_u64(
+                    ring.doorbell_base_addr + (num_layers + slot) * 8, nic_stream_ptr
+                )
                 if credit == DOORBELL_ERROR:
                     terminal_code[0] = _C.ErrorCode.CANCELLED
+                    with self._lock:
+                        self.credit_aborted_sessions.append(sid)
+                    # Mirror C++ gather_push.cpp: broadcast DOORBELL_ERROR across unpublished
+                    # layer slots so device wait_doorbell unblocks without waiting for timeout.
+                    for err_l in range(layer, num_layers):
+                        _write_device_u64(
+                            ring.doorbell_base_addr + err_l * 8, DOORBELL_ERROR, nic_stream_ptr
+                        )
                     return
                 if credit >= credited_layers - ring_slots + 1:
                     credited_layers += 1
@@ -238,8 +323,8 @@ class _SimulatedGatherRuntime:
 
             slot = layer % ring_slots
             dst_addr = ring.ring_base_addr + slot * ring.slot_bytes + ring.layer_offsets[layer]
-            _cuda_memcpy_h2d(dst_addr, bytes(payload))
-            _write_u64(ring.doorbell_base_addr + layer * 8, layer + 1)
+            _cuda_memcpy_h2d(dst_addr, bytes(payload), nic_stream_ptr)
+            _write_device_u64(ring.doorbell_base_addr + layer * 8, layer + 1, nic_stream_ptr)
 
     def set_session_rate(self, session_id: int, rate_bytes_per_sec: int) -> None:
         with self._lock:
@@ -358,7 +443,7 @@ def test_page_packer_single_sharded_multi_buffer_and_lazy():
         row_bytes,
         random_fill=True,
         rank_replicated=True,
-        sharding_mode="tp_sharded",
+        sharding_mode="sharded",
     )
 
     page_ids = torch.tensor([9, 2, 7, 0, 11], dtype=torch.int64, device=device)
@@ -519,7 +604,7 @@ def test_pd_receive_pool_reserve_coalesce_and_restore():
     assert mr_log == ["reg", "unreg"]
 
 
-def test_pd_receive_pool_tp_sharded_allgather_contiguous_scratch():
+def test_pd_receive_pool_sharded_allgather_contiguous_scratch():
     """Verify restore with num_pages < capacity_pages passes contiguous scratch across streams."""
     device = torch.device("cuda")
     num_shards, num_layers, page_tokens, row_bytes, total_pages = 4, 4, 4, 40, 12
@@ -531,7 +616,7 @@ def test_pd_receive_pool_tp_sharded_allgather_contiguous_scratch():
         row_bytes,
         random_fill=True,
         rank_replicated=True,
-        sharding_mode="tp_sharded",
+        sharding_mode="sharded",
     )
     dst_pool, dst_layers = _make_pool(
         "mla",
@@ -540,7 +625,7 @@ def test_pd_receive_pool_tp_sharded_allgather_contiguous_scratch():
         page_tokens,
         row_bytes,
         rank_replicated=True,
-        sharding_mode="tp_sharded",
+        sharding_mode="sharded",
     )
 
     src_ids = torch.tensor([10, 2, 7], dtype=torch.int64, device=device)
@@ -693,8 +778,8 @@ def test_prefix_receiver_multi_source_hybrid_and_credit_wraparound():
             assert torch.equal(got, expected)
 
 
-def test_prefix_receiver_tp_sharded_allgather_and_mid_layer_cancel():
-    """End-to-end coverage of LoadReceiver's tp_sharded (num_shards=4) path and cancellation."""
+def test_prefix_receiver_sharded_allgather_and_mid_layer_cancel():
+    """End-to-end coverage of LoadReceiver's sharded (num_shards=4) path and cancellation."""
     pytest.importorskip("rivus._C")
 
     device = torch.device("cuda")
@@ -710,7 +795,7 @@ def test_prefix_receiver_tp_sharded_allgather_and_mid_layer_cancel():
         page_tokens,
         row_bytes,
         rank_replicated=True,
-        sharding_mode="tp_sharded",
+        sharding_mode="sharded",
     )
 
     # Ground-truth full pages and their 4 sharded host representations.
@@ -804,7 +889,7 @@ def test_prefix_receiver_tp_sharded_allgather_and_mid_layer_cancel():
         assert handle2.done and handle2.cancelled and not handle2.ok
         assert not receiver.quarantined
 
-        # Asymmetric transfer error in tp_sharded: wait_layer must still participate in
+        # Asymmetric transfer error in sharded mode: wait_layer must still participate in
         # all_gather_into_tensor for every layer (without scattering) so sibling ranks do not
         # deadlock on NCCL, and finish_load must still raise the transfer error.
         for layer_t in dst_layers:
@@ -925,11 +1010,12 @@ def test_prefix_receiver_abort_drained_vs_quarantine_and_page_validation():
         [pool], receiver_endpoint="recv", local_runtime=sim, ring_config=small_ring
     ) as receiver:
         handle = receiver.start_load([src], {"kv": dst_tokens})
-        with pytest.raises(RuntimeError, match="aborted"):
-            for layer in range(num_layers):
-                receiver.wait_layer(handle, layer)
+        for layer in range(num_layers):
+            receiver.wait_layer(handle, layer)
         with pytest.raises(RuntimeError, match="aborted"):
             receiver.finish_load(handle)
+        torch.cuda.synchronize()
+        assert torch.all(layers[num_layers - 1] == 0)
         assert not receiver.quarantined
 
         # Incomplete destination page coverage rejected before kernel launch.
@@ -961,8 +1047,6 @@ def test_prefix_receiver_abort_drained_vs_quarantine_and_page_validation():
         ring_config=small_ring,
         register_gpu_memory=lambda ptr, _sz: reg_calls.append(ptr),
         unregister_gpu_memory=lambda ptr: unreg_calls.append(ptr),
-        register_host_memory=lambda ptr, _sz: reg_calls.append(ptr),
-        unregister_host_memory=lambda ptr: unreg_calls.append(ptr),
     )
     assert len(reg_calls) == 2
     handle = receiver.start_load([src], {"kv": dst_tokens})
@@ -1116,14 +1200,12 @@ def test_load_receiver_startup_failure_raises_and_unregisters_mrs(monkeypatch):
             ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
             register_gpu_memory=lambda ptr, _sz: reg_calls.append(ptr),
             unregister_gpu_memory=lambda ptr: unreg_calls.append(ptr),
-            register_host_memory=lambda ptr, _sz: reg_calls.append(ptr),
-            unregister_host_memory=lambda ptr: unreg_calls.append(ptr),
         )
     assert len(reg_calls) == 2
     assert set(unreg_calls) == set(reg_calls)
 
 
-def test_load_receiver_multisource_tp_sharded_canonical_and_close_no_deadlock(monkeypatch):
+def test_load_receiver_multisource_sharded_canonical_and_close_no_deadlock(monkeypatch):
     pytest.importorskip("rivus._C")
 
     device = torch.device("cuda")
@@ -1137,7 +1219,7 @@ def test_load_receiver_multisource_tp_sharded_canonical_and_close_no_deadlock(mo
         page_tokens,
         row_bytes,
         rank_replicated=True,
-        sharding_mode="tp_sharded",
+        sharding_mode="sharded",
     )
     # Build 2 pages split across 2 sources in reversed dst_page_positions ([1] and [0]).
     full_pages = [
@@ -1294,3 +1376,273 @@ def test_rivus_transport_pd_session_and_register_memory():
     ]
     assert rate_updates == [(10, 2_000_000)]
     assert ended == [10]
+
+
+def test_cuda_device_doorbell_credit_wrap_error_and_cancel():
+    """Verify CUDA cuStreamWaitValue64 device doorbell: credit wrap, source error, and cancel."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 6, 4, 64
+    page_bytes = page_tokens * row_bytes
+    num_pages = 3
+
+    # 1) Normal multi-layer load with credit wrap-around (6 layers > ring_slots=2).
+    pool, layers = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    host_pages = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(num_pages)
+    ]
+    src = _make_source_pages(
+        "local",
+        [host_pages],
+        [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)],
+    )
+    sim_rt = _SimulatedGatherRuntime()
+    with LoadReceiver(
+        [pool],
+        receiver_endpoint="recv-dev",
+        local_runtime=sim_rt,
+        ring_config=RingConfig(
+            ring_bytes=4 * 1024 * 1024,
+            ring_slots=2,
+            max_pages=16,
+        ),
+    ) as receiver:
+        page_slots = [5, 1, 7]
+        dst_tokens = torch.tensor(
+            [p * page_tokens + t for p in page_slots for t in range(page_tokens)],
+            dtype=torch.int64,
+            device=device,
+        )
+        handle = receiver.start_load([src], {"kv": dst_tokens})
+        try:
+            for layer in range(num_layers):
+                receiver.wait_layer(handle, layer)
+        finally:
+            receiver.finish_load(handle)
+        assert handle.done and handle.ok
+        torch.cuda.synchronize()
+        for layer in range(num_layers):
+            for idx, slot in enumerate(page_slots):
+                expected = host_pages[idx][layer * page_bytes : (layer + 1) * page_bytes].to(device)
+                actual = layers[layer][slot * page_tokens : (slot + 1) * page_tokens].reshape(-1)
+                assert torch.equal(actual, expected)
+
+    # 2) Source DOORBELL_ERROR at layer 2 must unblock cleanly without corrupting layers 2..5.
+    pool_err, layers_err = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    err_rt = _SimulatedGatherRuntime(abort_at_layer=2)
+    with LoadReceiver(
+        [pool_err],
+        receiver_endpoint="recv-err",
+        local_runtime=err_rt,
+        ring_config=RingConfig(
+            ring_bytes=4 * 1024 * 1024,
+            ring_slots=2,
+            max_pages=16,
+        ),
+    ) as receiver:
+        receiver._ring.fill_(0xCD)
+        torch.cuda.synchronize()
+        dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
+        handle = receiver.start_load([src], {"kv": dst_tokens})
+        receiver.wait_layer(handle, 0)
+        with pytest.raises(RuntimeError, match="DOORBELL_ERROR|TRANSFER_FAILED"):
+            receiver.finish_load(handle)
+        torch.cuda.synchronize()
+        # Layers 2..5 must remain zero (abort_flag skipped scatter on device).
+        for layer in range(2, num_layers):
+            assert torch.all(layers_err[layer] == 0)
+        assert not receiver.quarantined
+
+    # 3) Mid-load cancel must unblock cuStreamWaitValue64 cleanly without quarantine.
+    pool_can, _ = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    slow_rt = _SimulatedGatherRuntime(layer_delay_s=0.1)
+    with LoadReceiver(
+        [pool_can],
+        receiver_endpoint="recv-cancel",
+        local_runtime=slow_rt,
+        ring_config=RingConfig(
+            ring_bytes=4 * 1024 * 1024,
+            ring_slots=2,
+            max_pages=16,
+        ),
+    ) as receiver:
+        dst_tokens = torch.arange(num_pages * page_tokens, dtype=torch.int64, device=device)
+        handle = receiver.start_load([src], {"kv": dst_tokens})
+        time.sleep(0.02)
+        receiver.cancel_load(handle)
+        receiver.finish_load(handle)
+        assert handle.done and not handle.ok
+        assert not receiver.quarantined
+
+
+def test_cuda_device_doorbell_multisource_partial_abort_fast_fail():
+    """One aborting source must write DOORBELL_ERROR to sibling credit slots and fail fast."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 6, 4, 64
+    page_bytes = page_tokens * row_bytes
+    pool, layers = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    pages_a = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(2)
+    ]
+    pages_b = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(2)
+    ]
+    slices = [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)]
+    src0 = _make_source_pages("local", [pages_a], slices)
+    src1 = _make_source_pages("local", [pages_b], slices)
+
+    # Session 1 (src0) is healthy and wraps ring_slots=2; session 2 (src1) aborts at layer 0.
+    sim_rt = _SimulatedGatherRuntime(abort_at_layer_by_session={2: 0})
+    with LoadReceiver(
+        [pool],
+        receiver_endpoint="recv-partial-abort",
+        local_runtime=sim_rt,
+        ring_config=RingConfig(
+            ring_bytes=4 * 1024 * 1024,
+            ring_slots=2,
+            max_sources=4,
+            max_pages=16,
+            transfer_timeout_s=10.0,
+        ),
+    ) as receiver:
+        dst_tokens = torch.arange(4 * page_tokens, dtype=torch.int64, device=device)
+        t0 = time.perf_counter()
+        handle = receiver.start_load([src0, src1], {"kv": dst_tokens})
+        with pytest.raises(RuntimeError, match="DOORBELL_ERROR|aborted"):
+            receiver.finish_load(handle)
+        elapsed_s = time.perf_counter() - t0
+        assert elapsed_s < 3.0, f"multi-source partial abort stalled for {elapsed_s:.2f}s"
+        assert 1 in sim_rt.credit_aborted_sessions
+        torch.cuda.synchronize()
+        for layer in range(num_layers):
+            assert torch.all(layers[layer] == 0)
+        assert not receiver.quarantined
+
+
+def test_cuda_device_doorbell_pipelined_handles_isolated_event_banks():
+    """Queued handles must acquire distinct event banks until finish_load releases them."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_layers, page_tokens, row_bytes = 4, 4, 64
+    page_bytes = page_tokens * row_bytes
+    pool, layers = _make_pool("kv", num_layers, 8, page_tokens, row_bytes)
+    slices = [[(0, layer * page_bytes, page_bytes)] for layer in range(num_layers)]
+
+    pages_1 = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(2)
+    ]
+    pages_2 = [
+        torch.randint(1, 250, (num_layers * page_bytes,), dtype=torch.uint8, pin_memory=True)
+        for _ in range(2)
+    ]
+    src1 = _make_source_pages("local", [pages_1], slices)
+    src2 = _make_source_pages("local", [pages_2], slices)
+
+    sim_rt = _SimulatedGatherRuntime(layer_delay_s=0.002)
+    with LoadReceiver(
+        [pool],
+        receiver_endpoint="recv-event-banks",
+        local_runtime=sim_rt,
+        ring_config=RingConfig(ring_bytes=4 * 1024 * 1024, ring_slots=2, max_pages=16),
+    ) as receiver:
+        dst1 = torch.arange(0, 2 * page_tokens, dtype=torch.int64, device=device)
+        dst2 = torch.arange(2 * page_tokens, 4 * page_tokens, dtype=torch.int64, device=device)
+        h1 = receiver.start_load([src1], {"kv": dst1})
+        h2 = receiver.start_load([src2], {"kv": dst2})
+        # Consume both handles before calling finish_load(h1) so h1 and h2 overlap bank ownership.
+        for layer in range(num_layers):
+            receiver.wait_layer(h1, layer)
+        for layer in range(num_layers):
+            receiver.wait_layer(h2, layer)
+        bank1 = h1._event_bank
+        bank2 = h2._event_bank
+        assert bank1 is not None and bank2 is not None and bank1 is not bank2
+        receiver.finish_load(h1)
+        receiver.finish_load(h2)
+        assert h1._event_bank is None and h2._event_bank is None
+        torch.cuda.synchronize()
+
+        for layer in range(num_layers):
+            for idx in range(2):
+                exp1 = pages_1[idx][layer * page_bytes : (layer + 1) * page_bytes].to(device)
+                exp2 = pages_2[idx][layer * page_bytes : (layer + 1) * page_bytes].to(device)
+                got1 = layers[layer][idx * page_tokens : (idx + 1) * page_tokens].reshape(-1)
+                got2 = layers[layer][
+                    (idx + 2) * page_tokens : (idx + 3) * page_tokens
+                ].reshape(-1)
+                assert torch.equal(got1, exp1)
+                assert torch.equal(got2, exp2)
+
+        # Next load must reuse a pooled event bank rather than allocating endlessly.
+        h3 = receiver.start_load([src1], {"kv": dst1})
+        for layer in range(num_layers):
+            receiver.wait_layer(h3, layer)
+        assert h3._event_bank is bank1 or h3._event_bank is bank2
+        receiver.finish_load(h3)
+
+
+def test_cuda_device_doorbell_sharded_slow_source_cancel_no_deadlock():
+    """Cancelling a sharded load while a slow source stalls must abort cleanly without deadlock."""
+    pytest.importorskip("rivus._C")
+
+    device = torch.device("cuda")
+    num_shards, num_layers, page_tokens, row_bytes = 2, 6, 4, 32
+    full_page_bytes = page_tokens * row_bytes
+    shard_bytes = compute_shard_bytes(full_page_bytes, num_shards)
+    pool, _ = _make_pool(
+        "mla",
+        num_layers,
+        8,
+        page_tokens,
+        row_bytes,
+        rank_replicated=True,
+        sharding_mode="sharded",
+    )
+    shard_page = torch.randint(
+        1, 250, (num_layers * shard_bytes,), dtype=torch.uint8, pin_memory=True
+    )
+    src = _make_source_pages(
+        "local",
+        [[shard_page]],
+        [[(0, layer * shard_bytes, shard_bytes)] for layer in range(num_layers)],
+    )
+    dst_tokens = torch.arange(page_tokens, dtype=torch.int64, device=device)
+
+    def _noop_all_gather(output_tensor, input_tensor, group=None):
+        output_tensor.zero_()
+
+    # Slow source (0.2s/layer) ensures _load_stream is actively blocked in wait_doorbell when
+    # finish_load cancels mid-transfer; without _doorbell.abort() this would deadlock forever.
+    slow_rt = _SimulatedGatherRuntime(layer_delay_s=0.2)
+    with (
+        patch("torch.distributed.get_world_size", return_value=num_shards),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=_noop_all_gather),
+        LoadReceiver(
+            [pool],
+            receiver_endpoint="recv-sharded-slow-cancel",
+            local_runtime=slow_rt,
+            tp_group=object(),
+            ring_config=RingConfig(
+                ring_bytes=4 * 1024 * 1024,
+                ring_slots=2,
+                max_pages=16,
+                transfer_timeout_s=5.0,
+            ),
+        ) as receiver,
+    ):
+        t0 = time.perf_counter()
+        handle = receiver.start_load([src], {"mla": dst_tokens})
+        receiver.wait_layer(handle, 0)
+        receiver.finish_load(handle)
+        elapsed_s = time.perf_counter() - t0
+        assert elapsed_s < 2.0, f"sharded mid-load cancel stalled for {elapsed_s:.2f}s"
+        assert handle.done and handle.cancelled and not handle.ok
+        assert not receiver.quarantined

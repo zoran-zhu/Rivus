@@ -277,10 +277,23 @@ TEST_F(AscendUrmaBackendTest, SplitLargeWrAndValidationErrors) {
         TransferOpCode::kWrite, host_src, *seg, reinterpret_cast<uint64_t>(npu_buf), 4096, -1};
     EXPECT_EQ(backend->SubmitTransfers({&unreg_op, 1}).error(), ErrorCode::kInvalidArgument);
 
-    // Local HBM-to-HBM direct copy must be rejected.
+    // Local HBM-to-HBM write succeeds via the backend's host-staged 2-hop path.
     TransferOp hbm2hbm{
         TransferOpCode::kWrite, npu_buf, *seg, reinterpret_cast<uint64_t>(npu_buf), 4096, -1};
-    EXPECT_EQ(backend->SubmitTransfers({&hbm2hbm, 1}).error(), ErrorCode::kInvalidArgument);
+    auto hbm_bh = backend->SubmitTransfers({&hbm2hbm, 1});
+    ASSERT_TRUE(hbm_bh.has_value()) << hbm_bh.status().message();
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (true) {
+            auto st = backend->PollBatch(*hbm_bh);
+            ASSERT_TRUE(st.has_value()) << st.status().message();
+            if (*st == TransferPollState::kCompleted) break;
+            ASSERT_NE(*st, TransferPollState::kFailed);
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(backend->FreeBatch(*hbm_bh).ok());
+    }
 
     ASSERT_TRUE(backend->RegisterMemory(host_src, kLargeBytes, "cpu", false).ok());
     ASSERT_TRUE(backend->RegisterMemory(host_dst, kLargeBytes, "cpu", false).ok());
@@ -420,7 +433,7 @@ TEST_F(AscendUrmaBackendTest, UnifiedLocalAndRemoteOverUB) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (flags[l].load(std::memory_order_acquire) != l + 1) {
             const uint64_t fv = flags[l].load(std::memory_order_acquire);
-            ASSERT_NE(fv, 0xFFFFFFFFFFFFFFFFULL) << "source signaled DOORBELL_ERROR at layer " << l;
+            ASSERT_NE(fv, kDoorbellError) << "source signaled kDoorbellError at layer " << l;
             ASSERT_LT(std::chrono::steady_clock::now(), deadline)
                 << "timed out at layer " << l << " flag=" << fv;
             std::this_thread::sleep_for(std::chrono::microseconds(50));

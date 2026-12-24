@@ -225,13 +225,13 @@ TEST(TransportRuntimeTest, CancelMidFlight) {
     // ResetPeer must reject while session is active.
     EXPECT_EQ(runtime.ResetPeer("127.0.0.1:16000").code(), ErrorCode::kInvalidArgument);
 
-    // Cancel via EndSession: must drain cleanly and broadcast abort doorbell UINT64_MAX across
+    // Cancel via EndSession: must drain cleanly and broadcast kDoorbellError across
     // all unpublished layers (layers 2..kNumLayers-1) while keeping published layers intact.
     EXPECT_TRUE(runtime.EndSession(reply->session_id).ok());
     EXPECT_EQ(flags[0].load(std::memory_order_acquire), 1u);
     EXPECT_EQ(flags[1].load(std::memory_order_acquire), 2u);
     for (uint32_t l = 2; l < kNumLayers; ++l) {
-        EXPECT_EQ(flags[l].load(std::memory_order_acquire), std::numeric_limits<uint64_t>::max());
+        EXPECT_EQ(flags[l].load(std::memory_order_acquire), kDoorbellError);
     }
     EXPECT_EQ(backend->active_batches(), 0u);
 
@@ -432,7 +432,7 @@ TEST(TransportRuntimeTest, DmaFailureCleanup) {
     ASSERT_TRUE(reply.has_value());
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (flags[1].load(std::memory_order_acquire) != std::numeric_limits<uint64_t>::max()) {
+    while (flags[1].load(std::memory_order_acquire) != kDoorbellError) {
         ASSERT_LT(std::chrono::steady_clock::now(), deadline);
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }

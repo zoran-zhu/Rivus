@@ -8,7 +8,8 @@ constexpr uint32_t kBufferNum = 2;
 constexpr uint32_t kUBAlignBytes = 32;
 constexpr uint32_t kTileBytes = 64U * 1024U;
 constexpr uint64_t kVec16AlignBytes = 16ULL;
-constexpr uint64_t kDoorbellError = ~0ULL;
+// Matches rivus::kDoorbellError (INT64_MAX) in include/rivus/protocol.h.
+constexpr uint64_t kDoorbellError = 0x7FFFFFFFFFFFFFFFULL;
 
 // Reads a 32B-aligned uint64_t abort flag from GM via UB DataCopy (bypassing scalar cache).
 __aicore__ inline bool IsDeviceAborted(__gm__ uint64_t* abort_flag) {
@@ -216,7 +217,7 @@ private:
     uint64_t rank_stride_bytes_{0};
 };
 
-// Scatters heterogeneous strided ring pages into paged KV/indexer/SWA pools.
+// Scatters heterogeneous strided ring pages into arbitrary paged KV pools.
 // Matches src/kernels/cuda/kv_ops.cu region_meta [num_regions, 5] and dst_index_tables
 // [num_regions, 2] layouts bit-for-bit, with a whole-page burst fast path when a page's
 // destination rows are contiguous in HBM.
@@ -405,8 +406,8 @@ extern "C" __global__ __aicore__ void rivus_ascend_scatter_strided_to_paged_kern
 }
 
 // Stream-ordered HBM doorbell spin-wait bypassing scalar cache via 32B-aligned GM -> UB DataCopy.
-// If the observed value equals DOORBELL_ERROR (~0ULL) and abort_flag is non-null, sets *abort_flag
-// to 1 so downstream stream kernels skip without corrupting KV pools or credit slots.
+// If the observed value equals kDoorbellError (INT64_MAX) and abort_flag is non-null, sets
+// *abort_flag to 1 so downstream stream kernels skip without corrupting KV pools or credit slots.
 extern "C" __global__ __aicore__ void rivus_ascend_wait_doorbell_kernel(
     GM_ADDR gm_base, uint64_t slot_idx, uint64_t target, __gm__ uint64_t* abort_flag) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -463,21 +464,25 @@ extern "C" __global__ __aicore__ void rivus_ascend_write_u32_kernel(
     q.FreeTensor(ub);
 }
 
-// Writes uint64_t `value` to `dst + (i * stride_u64 + offset_u64) * sizeof(uint64_t)`
-// for each `i in [0, count)` on stream (skipped immediately if abort_flag is non-zero).
+// Writes uint64_t `value` (or `abort_value` when aborted and `has_abort_value` is non-zero)
+// to `dst + (i * stride_u64 + offset_u64) * sizeof(uint64_t)` for each `i in [0, count)`.
 extern "C" __global__ __aicore__ void rivus_ascend_write_u64_strided_kernel(GM_ADDR dst,
     uint64_t stride_u64, uint64_t offset_u64, uint64_t count, uint64_t value,
-    __gm__ uint64_t* abort_flag) {
+    __gm__ uint64_t* abort_flag, uint8_t has_abort_value, uint64_t abort_value) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if (AscendC::GetBlockIdx() != 0 || count == 0) return;
-    if (IsDeviceAborted(abort_flag)) return;
+    uint64_t write_val = value;
+    if (IsDeviceAborted(abort_flag)) {
+        if (!has_abort_value) return;
+        write_val = abort_value;
+    }
 
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::QuePosition::VECOUT, 1> q;
     pipe.InitBuffer(q, 1, 64);
 
     AscendC::LocalTensor<uint64_t> ub = q.AllocTensor<uint64_t>();
-    ub.SetValue(0, value);
+    ub.SetValue(0, write_val);
     AscendC::PipeBarrier<PIPE_ALL>();
 
     AscendC::LocalTensor<uint8_t> ub_bytes = ub.ReinterpretCast<uint8_t>();
@@ -532,8 +537,9 @@ extern "C" void rivus_ascend_write_u32(void* stream, uint32_t* dst, uint32_t val
 }
 
 extern "C" void rivus_ascend_write_u64_strided(void* stream, void* dst, uint64_t stride_u64,
-    uint64_t offset_u64, uint64_t count, uint64_t value, uint64_t* abort_flag) {
+    uint64_t offset_u64, uint64_t count, uint64_t value, uint64_t* abort_flag,
+    uint8_t has_abort_value, uint64_t abort_value) {
     if (count == 0) return;
-    rivus_ascend_write_u64_strided_kernel<<<1, nullptr, stream>>>(
-        reinterpret_cast<uint8_t*>(dst), stride_u64, offset_u64, count, value, abort_flag);
+    rivus_ascend_write_u64_strided_kernel<<<1, nullptr, stream>>>(reinterpret_cast<uint8_t*>(dst),
+        stride_u64, offset_u64, count, value, abort_flag, has_abort_value, abort_value);
 }
