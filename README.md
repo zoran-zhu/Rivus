@@ -1,5 +1,8 @@
 # Rivus: Fastest KV Cache Transport for LLM Serving
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.40458-b31b1b.svg)](https://arxiv.org/abs/2612.40458)
+
 Rivus is a high-performance KV cache data-plane library that makes cluster-wide CPU memory (local and remote DRAM) fast enough to act like GPU memory during inference.
 It provides a unified, high-throughput transfer layer for core LLM serving workflows: KV loading, offloading, and disaggregated Prefill/Decode (PD) transfer.
 
@@ -102,4 +105,20 @@ ctest --test-dir build --output-on-failure
 
 # Python & device tests (requires a CUDA GPU or Ascend NPU for kernel and transport suites)
 pytest -v tests/
+```
+
+## Citation
+
+If you find Rivus helpful, please cite our paper:
+
+```bibtex
+@misc{zhu2026rivus,
+  title={Rivus: Out of HBM? Serving Infinite Remote CPU KV Cache at Local GPU Speed},
+  author={Zhuoran Zhu and Hao Lin and Yida Wang and Yiming Zhou and Quanlu Zhang and Xiuhong Li and Zhenhua Li and Kangdi Chen and Jinming Ma and Chenghao Zhou and Xu Fu and Jialing Zhang and Ke Hong and Chao Yu and Boxun Li and Guohao Dai and Yu Wang},
+  year={2026},
+  eprint={2612.40458},
+  archivePrefix={arXiv},
+  primaryClass={cs.DC},
+  url={https://arxiv.org/abs/2612.40458},
+}
 ```

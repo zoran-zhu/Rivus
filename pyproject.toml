@@ -7,6 +7,7 @@ name = "rivus"
 version = "0.1.0"
 description = "High-performance KV cache data-plane library for LLM serving"
 readme = "README.md"
+license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
